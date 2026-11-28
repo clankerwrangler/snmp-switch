@@ -2,12 +2,13 @@
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
+import ipaddress
 import time
 import uuid
 
 from pysnmp.proto import rfc1902 as a, rfc1905 as exceptions
 
-from .models import Configuration, Vlan
+from .models import Configuration, Vlan, effective_management_ip
 
 
 def oid(value):
@@ -20,6 +21,8 @@ SYS_UPTIME = oid("1.3.6.1.2.1.1.3.0")
 
 ENTITY = oid("1.3.6.1.2.1.47")
 PAE = oid("1.0.8802.1.1.1.1")
+LLDP = oid("1.0.8802.1.1.2")
+LLDP_PORT_ADMIN = {"txOnly": 1, "rxOnly": 2, "txAndRx": 3, "disabled": 4}
 
 
 def octets(value):
@@ -347,6 +350,80 @@ class Projection:
         self.table(PAE+(2,2,1), (1,2,3,4,5,6,7,8,11,12), lambda: pae_rows()[2])
         self.table(PAE+(2,3,1), (3,4,5,6), lambda: pae_rows()[3])
         self.table(PAE+(2,4,1), (1,3,5,6,7,8), lambda: pae_rows()[4])
+
+        # LLDP-MIB (IEEE 802.1AB, 1.0.8802.1.1.2)
+        lldp_stats = getattr(s, "lldp_stats", None) or {"last_change": 0, "inserts": 0, "deletes": 0, "drops": 0, "ageouts": 0}
+        self.table(LLDP + (1, 1, 6, 1), (2,), lambda: [
+            ((p.bridge_port,), {2: I(LLDP_PORT_ADMIN[p.lldp_mode] if sw.lldp_enabled else 4)})
+            for p in s.cfg.ports.values()
+        ])
+        self.put(LLDP + (1, 2, 1), (0,), T(lldp_stats["last_change"] % 2**32))
+        self.put(LLDP + (1, 2, 2), (0,), G(lldp_stats["inserts"] % 2**32))
+        self.put(LLDP + (1, 2, 3), (0,), G(lldp_stats["deletes"] % 2**32))
+        self.put(LLDP + (1, 2, 4), (0,), G(lldp_stats["drops"] % 2**32))
+        self.put(LLDP + (1, 2, 5), (0,), G(lldp_stats["ageouts"] % 2**32))
+
+        self.put(LLDP + (1, 3, 1), (0,), I(4))  # macAddress(4)
+        self.put(LLDP + (1, 3, 2), (0,), O(bytes.fromhex(sw.base_mac.replace(":", ""))))
+        self.put(LLDP + (1, 3, 3), (0,), O(sw.name))
+        self.put(LLDP + (1, 3, 4), (0,), O(sw.identity.sys_descr))
+        self.put(LLDP + (1, 3, 5), (0,), O(b"\x20"))  # bridge(2)
+        self.put(LLDP + (1, 3, 6), (0,), O(b"\x20"))  # bridge(2)
+
+        self.table(LLDP + (1, 3, 7, 1), (2, 3, 4), lambda: [
+            ((p.bridge_port,), {2: I(5), 3: O(p.name), 4: O(p.alias or p.name)})
+            for p in s.cfg.ports.values()
+        ])
+
+        def lldp_loc_man_addr():
+            ip = effective_management_ip(s.cfg)
+            if not ip:
+                return []
+            octs = tuple(ipaddress.IPv4Address(ip).packed)
+            # Variable-length LldpManAddress index: subtype(1=ipV4), length(4), 4 IPv4 octets
+            return [((1, 4) + octs, {3: I(5), 4: I(1), 5: I(0), 6: D((0, 0))})]
+        self.table(LLDP + (1, 3, 8, 1), (3, 4, 5, 6), lldp_loc_man_addr)
+
+        def lldp_rem_rows():
+            peers = getattr(s, "link_peers", None)
+            if not peers:
+                return []
+            rows = []
+            for pid, peer in peers.items():
+                neighbor = peer.get("lldp_neighbor")
+                port = s.cfg.ports.get(pid)
+                if neighbor is None or port is None:
+                    continue
+                index = (0, port.bridge_port, neighbor["rem_index"])
+                rows.append((index, {
+                    4: I(4),
+                    5: O(bytes.fromhex(neighbor["chassis_mac"].replace(":", ""))),
+                    6: I(5),
+                    7: O(neighbor["port_name"]),
+                    8: O(neighbor["port_desc"]),
+                    9: O(neighbor["sys_name"]),
+                    10: O(neighbor["sys_descr"]),
+                    11: O(b"\x20"),
+                    12: O(b"\x20"),
+                }))
+            return rows
+        self.table(LLDP + (1, 4, 1, 1), (4, 5, 6, 7, 8, 9, 10, 11, 12), lldp_rem_rows)
+
+        def lldp_rem_man_addr():
+            peers = getattr(s, "link_peers", None)
+            if not peers:
+                return []
+            rows = []
+            for pid, peer in peers.items():
+                neighbor = peer.get("lldp_neighbor")
+                port = s.cfg.ports.get(pid)
+                if neighbor is None or port is None or not neighbor.get("management_ip"):
+                    continue
+                octs = tuple(ipaddress.IPv4Address(neighbor["management_ip"]).packed)
+                index = (0, port.bridge_port, neighbor["rem_index"], 1, 4) + octs
+                rows.append((index, {3: I(1), 4: I(0), 5: D((0, 0))}))
+            return rows
+        self.table(LLDP + (1, 4, 2, 1), (3, 4, 5), lldp_rem_man_addr)
 
     def current(self, cutoff):
         if cutoff in self.filtered:

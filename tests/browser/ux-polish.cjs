@@ -1,0 +1,277 @@
+// Runs inside the maintained synthetic loopback browser launcher after topology checks.
+const assert = require('node:assert/strict');
+
+module.exports = async function uxPolishChecks({page, screenshot}) {
+  const url = path => new URL('/api/v1' + path, page.url()).href;
+  const state = async () => (await page.request.get(url('/state'))).json();
+  const dialog = page.locator('dialog');
+
+  // 1. SNMP page: readiness banner, SNMPv3 inline VACM group creation, secret toggle,
+  //    copyable snmpwalk (placeholder secrets only), OID MIB chips, delete reference list,
+  //    Quick Setup SNMPv3 mode, and section filter pills.
+  await page.locator('nav button[data-id=snmp]').click();
+  await page.getByRole('heading', {name: 'SNMP', exact: true, level: 1}).waitFor();
+  await page.locator('#snmp-readiness-banner').waitFor();
+  assert.ok((await page.locator('#snmp-readiness-banner').textContent()).includes('Enable the SNMP UDP listener'));
+  await page.locator('#snmp-readiness-banner').getByRole('button', {name: 'Enable listener', exact: true}).waitFor();
+
+  // Ensure default 'all' OID view exists for inline group creation.
+  if (!(await state()).views.all) {
+    await page.getByRole('button', {name: '+ View', exact: true}).click();
+    await page.getByLabel('Name', {exact: true}).fill('iso');
+    await page.getByRole('button', {name: 'Apply', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+  }
+
+  // Test OID view standard MIB subtree quick-chips.
+  await page.getByRole('button', {name: '+ View', exact: true}).click();
+  await page.getByLabel('Name', {exact: true}).fill('LLDP + IF-MIB view');
+  await dialog.getByRole('button', {name: 'IF-MIB (.2 / .31)', exact: true}).click();
+  await dialog.getByRole('button', {name: 'LLDP-MIB (1.0.8802.1.1.2)', exact: true}).click();
+  assert.equal(await dialog.locator('input[name=includes]').inputValue(), '1.3.6.1.2.1.2, 1.3.6.1.2.1.31, 1.0.8802.1.1.2');
+  await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  const createdView = Object.values((await state()).views).find(v => v.name === 'LLDP + IF-MIB view');
+  assert.deepEqual(createdView.includes, ['1.3.6.1.2.1.2', '1.3.6.1.2.1.31', '1.0.8802.1.1.2']);
+
+  // Test one-step SNMPv3 user + inline Read-Write VACM group creation + Show/Hide toggle.
+  await page.getByRole('button', {name: '+ User', exact: true}).click();
+  assert.equal(await dialog.locator('select[name=group_choice]').inputValue(), 'create:read');
+  await dialog.getByLabel('Label', {exact: true}).fill('NetOps v3');
+  await dialog.getByLabel('Username', {exact: true}).fill('netops');
+  const authInput = dialog.getByLabel('Authentication passphrase', {exact: true});
+  const privInput = dialog.getByLabel('Privacy passphrase', {exact: true});
+  await authInput.fill('netops-auth-1234');
+  await privInput.fill('netops-priv-5678');
+  assert.equal(await authInput.getAttribute('type'), 'password');
+  const authToggle = dialog.locator('[data-security=auth] .secret-toggle');
+  await authToggle.click();
+  assert.equal(await authInput.getAttribute('type'), 'text');
+  assert.equal(await authToggle.textContent(), 'Hide');
+  await authToggle.click();
+  assert.equal(await authInput.getAttribute('type'), 'password');
+  await dialog.locator('select[name=group_choice]').selectOption('create:read-write');
+  await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+
+  const afterV3 = await state();
+  const v3User = Object.values(afterV3.credentials).find(c => c.label === 'NetOps v3');
+  assert.ok(v3User && v3User.version === '3' && v3User.group_id);
+  const v3Group = afterV3.groups[v3User.group_id];
+  assert.ok(v3Group && v3Group.polling.enabled && v3Group.writing.enabled);
+  assert.equal(v3Group.minimum_security_level, 'authPriv');
+
+  // Verify Copy snmpwalk button on enabled SNMPv3 user has accurate flags and zero leaked secrets.
+  const userRow = page.locator('.setting-row').filter({has: page.locator('b', {hasText: 'NetOps v3'})});
+  const copyBtn = userRow.getByRole('button', {name: 'Copy snmpwalk', exact: true});
+  const cmd = await copyBtn.getAttribute('data-copy');
+  assert.ok(cmd.startsWith('snmpwalk -v3 -l authPriv -u netops -a SHA-256 -A \'<AUTH_PASS>\' -x AES -X \'<PRIV_PASS>\''), cmd);
+  assert.equal(cmd.includes('netops-auth-1234'), false);
+  assert.equal(cmd.includes('netops-priv-5678'), false);
+  await copyBtn.click();
+  await page.locator('#toast.show').filter({hasText: 'Copied snmpwalk'}).waitFor();
+
+  // Verify blocked delete modal lists exact referencing records.
+  const groupRow = page.locator('.setting-row').filter({has: page.locator('b', {hasText: v3Group.label})});
+  await groupRow.getByRole('button', {name: 'Delete', exact: true}).click();
+  await dialog.locator('.ref-warning').filter({hasText: 'NetOps v3'}).waitFor();
+  await dialog.getByRole('button', {name: 'Cancel', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+
+  // Verify SNMP section filter pills work and reset to All sections.
+  await page.locator('[data-snmp-tab=views]').click();
+  assert.equal(await page.getByRole('heading', {name: 'SNMPv3 users', exact: true}).count(), 0);
+  await page.getByRole('heading', {name: 'OID views', exact: true}).waitFor();
+  await page.locator('[data-snmp-tab=all]').click();
+  await page.getByRole('heading', {name: 'SNMPv3 users', exact: true}).waitFor();
+
+  // Verify Quick Setup supports SNMPv3 authPriv (mock listener bind only, real API for group/user/save).
+  const settingsRoute = async route => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    const cur = await state();
+    return route.fulfill({json: {configuration_revision: cur.configuration_revision}});
+  };
+  const statusRoute = route => route.fulfill({json: {ready: true, listener_ready: true, reason: 'ready'}});
+  await page.route(url('/snmp/settings'), settingsRoute);
+  await page.route(url('/snmp/status'), statusRoute);
+  try {
+    await page.locator('#snmp-quick-setup').getByRole('button', {name: 'Set up SNMP', exact: true}).click();
+    await dialog.locator('select[name=quick_version]').selectOption('3');
+    await dialog.getByLabel('System object ID (sysObjectID)').fill('1.3.6.1.4.1.55555.1');
+    await dialog.getByLabel('Username', {exact: true}).fill('quickv3');
+    await dialog.getByLabel('Authentication passphrase (SHA-256)', {exact: true}).fill('quickv3-auth-pass');
+    await dialog.getByLabel('Privacy passphrase (AES-128)', {exact: true}).fill('quickv3-priv-pass');
+    await dialog.getByRole('button', {name: 'Set up SNMP', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+    const quickState = await state();
+    const qUser = Object.values(quickState.credentials).find(c => c.username === 'quickv3');
+    assert.ok(qUser && qUser.group_id && quickState.groups[qUser.group_id].polling.enabled);
+  } finally {
+    await page.unroute(url('/snmp/settings'), settingsRoute);
+    await page.unroute(url('/snmp/status'), statusRoute);
+  }
+
+  await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
+  await screenshot('ux-snmp-desktop.png');
+
+  // 2. Top-bar persistent Reboot switch works from Overview.
+  await page.locator('nav button[data-id=overview]').click();
+  await page.locator('#reboot-switch').waitFor();
+  const beforeReboot = await state();
+  await page.locator('#reboot-switch').click();
+  await dialog.getByText(/Discard unsaved switch settings/).waitFor();
+  const rebootResp = page.waitForResponse(r => r.url().endsWith('/api/v1/switch/reboot') && r.request().method() === 'POST');
+  await dialog.getByRole('button', {name: 'Reboot switch', exact: true}).click();
+  assert.equal((await rebootResp).status(), 200);
+  await dialog.waitFor({state: 'hidden'});
+  const afterReboot = await state();
+  assert.notEqual(afterReboot.epoch, beforeReboot.epoch, 'Reboot must rotate switch boot epoch');
+  assert.ok(afterReboot.configuration_revision > beforeReboot.configuration_revision);
+  assert.equal(afterReboot.configuration_status.unsaved, false);
+
+  // 3. Port Config visual 802.1Q VLAN editor, speed presets, conditional sections,
+  //    inline Admin/Fault quick toggles, Bulk configure ports, and Create & attach endpoint.
+  await page.locator('nav button[data-id=vlans]').click();
+  for (const [vid, name] of [['100', 'Staff'], ['200', 'Voice']]) {
+    if (!(await state()).vlans[vid]) {
+      await page.getByRole('button', {name: '+ Add VLAN', exact: true}).click();
+      await dialog.getByLabel('VLAN ID', {exact: true}).fill(vid);
+      await dialog.getByLabel('Name', {exact: true}).fill(name);
+      await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
+      await dialog.waitFor({state: 'hidden'});
+    }
+  }
+
+  await page.locator('nav button[data-id=overview]').click();
+  // Ensure we have at least 3 ports for bulk edit + topology screenshot.
+  while (Object.keys((await state()).ports).length < 3) {
+    await page.getByRole('button', {name: '+ Add port', exact: true}).click();
+    await dialog.getByRole('button', {name: 'Add port', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+  }
+  const ports = Object.values((await state()).ports);
+  const targetPort = ports[0];
+  await page.locator(`button[data-action=select-port][data-id="${targetPort.id}"]`).click();
+
+  // Inline quick Admin down / Admin up and Force link fault / Clear link fault toggles.
+  const patchPort = async selector => {
+    const resp = page.waitForResponse(r => r.url().endsWith(`/api/v1/ports/${targetPort.id}`) && r.request().method() === 'PATCH');
+    await page.locator(selector).click();
+    assert.equal((await resp).status(), 200);
+  };
+  await patchPort('.port-quick-bar button[data-action=port-toggle-admin]');
+  assert.equal((await state()).ports[targetPort.id].admin_up, false);
+  await patchPort('.port-quick-bar button[data-action=port-toggle-admin]');
+  assert.equal((await state()).ports[targetPort.id].admin_up, true);
+  await patchPort('.port-quick-bar button[data-action=port-toggle-fault]');
+  assert.equal((await state()).ports[targetPort.id].forced_down, true);
+  await patchPort('.port-quick-bar button[data-action=port-toggle-fault]');
+  assert.equal((await state()).ports[targetPort.id].forced_down, false);
+
+  // Configure port: grouped sections, speed presets, visual 802.1Q matrix, conditional fields.
+  await page.locator('.port-detail').getByRole('button', {name: 'Configure port', exact: true}).click();
+  assert.equal(await dialog.locator('#port-shared-wrap').isVisible(), false);
+  assert.equal(await dialog.locator('#port-auth-details').isVisible(), false);
+  await dialog.locator('select[name=mode]').selectOption('shared');
+  assert.equal(await dialog.locator('#port-shared-wrap').isVisible(), true);
+  await dialog.locator('select[name=mode]').selectOption('direct');
+  assert.equal(await dialog.locator('#port-shared-wrap').isVisible(), false);
+  await dialog.locator('select[name=speed_preset]').selectOption('10000000000');
+  assert.equal(await dialog.locator('input[name=speed]').inputValue(), '10000000000');
+  await dialog.locator('[data-vlan-mode=trunk]').click();
+  await dialog.locator('input[name=_matrix_pvid][value="100"]').check();
+  await dialog.locator('button[data-vid="200"][data-vlan-state="forbidden"]').click();
+  await screenshot('ux-port-config-desktop.png', false);
+  await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  const editedPort = (await state()).ports[targetPort.id];
+  assert.equal(editedPort.speed, 10000000000);
+  assert.equal(editedPort.pvid, 100);
+  assert.deepEqual(editedPort.untagged, [100]);
+  assert.deepEqual(editedPort.forbidden, [200]);
+  assert.ok(editedPort.admitted.includes(1) && editedPort.admitted.includes(100) && !editedPort.admitted.includes(200));
+
+  // Bulk configure ports on Interfaces page.
+  await page.locator('nav button[data-id=interfaces]').click();
+  const bulkTargets = ports.slice(1, 3);
+  for (const p of bulkTargets) {
+    await page.locator(`input.port-select-cb[data-port-id="${p.id}"]`).check();
+  }
+  await page.locator('#bulk-configure-ports').click();
+  await dialog.locator('select[name=bulk_speed]').selectOption('2500000000');
+  await dialog.locator('select[name=bulk_lldp]').selectOption('txOnly');
+  await dialog.locator('select[name=bulk_vlan_mode]').selectOption('access');
+  await dialog.locator('select[name=bulk_access_vid]').selectOption('100');
+  await dialog.getByRole('button', {name: 'Apply to selected ports', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  const afterBulk = await state();
+  for (const p of bulkTargets) {
+    assert.equal(afterBulk.ports[p.id].speed, 2500000000);
+    assert.equal(afterBulk.ports[p.id].lldp_mode, 'txOnly');
+    assert.equal(afterBulk.ports[p.id].pvid, 100);
+    assert.deepEqual(afterBulk.ports[p.id].admitted, [100]);
+    assert.deepEqual(afterBulk.ports[p.id].untagged, [100]);
+  }
+
+  // Create & attach new endpoint in one flow with Generate MAC + VLAN tag dropdown.
+  await page.locator('nav button[data-id=overview]').click();
+  const freePort = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
+  assert.ok(freePort, 'Expected a free port for create-and-attach');
+  await page.locator(`button[data-action=select-port][data-id="${freePort.id}"]`).click();
+  await page.locator('.port-detail').getByRole('button', {name: '+ Attach endpoint', exact: true}).click();
+  const epOptionTexts = await dialog.locator('select[name=endpoint] option').allTextContents();
+  assert.ok(epOptionTexts.some(t => t.includes('Unattached') || t.includes('will move')));
+  await dialog.locator('#create-and-attach-btn').click();
+  await dialog.getByLabel('Display name', {exact: true}).fill('One-Step Workstation');
+  await dialog.locator('.gen-mac').click();
+  const generatedMac = await dialog.getByLabel('MAC address', {exact: true}).inputValue();
+  assert.match(generatedMac, /^02:[0-9a-f]{2}(:[0-9a-f]{2}){4}$/);
+  await dialog.locator('select[name=tag_preset]').selectOption('100');
+  assert.equal(await dialog.locator('details.metadata-drawer').evaluate(el => el.open), false);
+  await dialog.getByRole('button', {name: 'Create & attach endpoint', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  const afterAttach = await state();
+  const createdEp = Object.values(afterAttach.endpoints).find(e => e.name === 'One-Step Workstation');
+  assert.ok(createdEp);
+  assert.equal(createdEp.sources[0].mac, generatedMac);
+  assert.equal(createdEp.sources[0].tag, 100);
+  assert.equal(afterAttach.attachments[createdEp.id], freePort.id);
+
+  // Capture polished Overview & 2-switch Topology screenshots for visual review.
+  await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
+  await screenshot('ux-overview-desktop.png');
+
+  await page.locator('nav button[data-id=topology]').click();
+  await page.getByRole('button', {name: '+ Add switch', exact: true}).first().click();
+  await dialog.getByLabel('Switch name', {exact: true}).fill('Edge-SW-2');
+  await dialog.getByLabel('Switch ID (optional)', {exact: true}).fill('ux-sw-2');
+  await dialog.getByLabel('Management IP (IPv4, optional)', {exact: true}).fill('10.10.0.12');
+  await dialog.getByRole('button', {name: 'Create switch', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  // Connect default and Edge-SW-2 for a clean Topology screenshot with live LLDP neighbors.
+  const freeOnDefault = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
+  if (freeOnDefault) {
+    await page.getByRole('button', {name: '+ Connect switches', exact: true}).first().click();
+    await dialog.getByRole('button', {name: 'Connect link', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+    await page.locator('#active-switch').selectOption('default');
+    await page.locator('#topology-lldp').getByText('Edge-SW-2').first().waitFor();
+  }
+  await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
+  await screenshot('ux-topology-desktop.png');
+
+  // Verify mobile viewport fits cleanly without horizontal overflow on SNMP & Overview.
+  await page.setViewportSize({width: 390, height: 844});
+  for (const dest of ['overview', 'snmp', 'interfaces', 'topology']) {
+    await page.locator(`nav button[data-id=${dest}]`).click();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
+  }
+  await page.setViewportSize({width: 1440, height: 1100});
+
+  // Clean up temporary secondary switch.
+  await page.locator('nav button[data-id=topology]').click();
+  await page.locator('button[data-action=delete-switch][data-id=ux-sw-2]').click();
+  await dialog.getByRole('button', {name: 'Delete switch', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, mobile fit.');
+};

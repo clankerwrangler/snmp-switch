@@ -23,3 +23,70 @@
 @media(max-width:680px){.sidebar-bottom{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;padding:14px 0 0}.sidebar-bottom .mini-status{display:none}.sidebar-bottom .session-role{width:100%;margin:0}.sidebar-bottom>button{font-size:12px;padding:8px 0}.auth-form select{background:white}}
 
 .credential-keys{grid-column:1/-1;min-width:0}.credential-keys .form-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.credential-keys [hidden]{display:none}.credential-keys .security-warning{margin:0 0 16px;color:#956929}#credential-protocol>label,.inline-protocol>label{min-width:0}#credential-protocol select,.inline-protocol select{min-width:0}@media(max-width:680px){.credential-keys .form-grid{grid-template-columns:minmax(0,1fr)}}
+.workspace-multi{align-items:flex-start}.workspace-select{min-width:0;flex:1}.workspace-select select{background:#232b24;color:#e7efe3;border:1px solid #3c473d;padding:5px 7px;font-size:12px;font-weight:600;width:100%}.topology-map-wrap{padding:12px 18px 20px;background:#fafbf8;border-top:1px solid #edf0e9}.topology-svg{display:block;width:100%;max-width:100%;height:auto}.topo-node-name{font-size:12px;font-weight:650;fill:#2c3e2a}.topo-node-meta{font-size:10px;fill:#7b8876;font-family:"Cascadia Code","SFMono-Regular",Consolas,monospace}.topo-edge-label{font-size:10px;fill:#566651;font-weight:500}
+
+/* UX polish: SNMP readiness, copy controls, secret toggles, 802.1Q VLAN matrix, port quick actions, bulk select */
+.span-all{grid-column:1/-1}
+.readiness-banner{flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:14px}
+.readiness-body{flex:1 1 260px;min-width:0}
+.readiness-list{margin:8px 0 0;padding-left:18px;font-size:11px;line-height:1.65;color:#4f5f3b}
+.readiness-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.readiness-actions button{margin-left:0;font-size:11px;padding:7px 11px}
+.snmp-section-bar{display:flex;flex-wrap:wrap;gap:8px;padding:2px 0 4px}
+.tab-pill{padding:7px 12px;font-size:11px;border-radius:999px;border:1px solid #dce2d8;background:#fff;color:#4d5f47}
+.tab-pill.active{background:#edf5e4;border-color:#9fc077;color:#2c4720;font-weight:600}
+.copy-inline{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;min-width:0}
+.copy-btn{font-size:10px;padding:4px 8px;border-color:#d8e2cf;background:#f7faf3;color:#455d36}
+.copy-btn:hover{background:#eaf2df}
+.copy-btn.compact{padding:2px 7px;font-size:9px}
+.field-wrap{display:flex;flex-direction:column;gap:6px;margin-bottom:16px;min-width:0}
+.field-wrap>label{margin-bottom:0}
+.secret-input{display:flex;gap:6px;align-items:stretch;min-width:0}
+.secret-input input{flex:1;min-width:0}
+.secret-toggle{flex-shrink:0;padding:0 10px;font-size:11px;background:#f6f8f2;color:#4a5d3d}
+.field-hint{display:block;font-size:10px;color:var(--muted);line-height:1.4}
+.mib-chips-wrap{margin:-4px 0 14px}
+.mib-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{padding:5px 9px;font-size:10px;border-radius:999px;border:1px solid #d8e2d0;background:#fafcf7;color:#475c3b}
+.chip.active{background:#e7f3d5;border-color:#8eb55f;color:#274019;font-weight:600}
+.ref-warning{background:#fcf2e1;border:1px solid #ead6b5;border-radius:7px;padding:12px 14px;margin-top:12px;color:#7a531a;font-size:11px}
+.ref-warning ul{margin:6px 0 8px;padding-left:18px}
+.ref-warning small{display:block;color:#956929}
+.port-quick-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:14px 0;border-bottom:1px solid var(--line)}
+.port-quick-status{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.port-quick-bar .actions{flex-wrap:wrap;gap:8px}
+.port-quick-bar .actions button{padding:6px 10px;font-size:11px}
+.form-section{border:1px solid #e4ebdc;border-radius:8px;padding:14px 16px 6px;margin:0 0 16px;background:#fcfdf9}
+.form-section legend{font-size:11px;font-weight:650;letter-spacing:.4px;color:#3d5333;padding:0 6px}
+.inline-check-slot{display:flex;align-items:center;padding-top:14px}
+.vlan-mode-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.mode-btn{padding:6px 11px;font-size:11px;border-radius:6px;border:1px solid #d5dfd0;background:#fff;color:#4a5d3f}
+.mode-btn.active{background:#edf5e4;border-color:#88af5b;color:#264219;font-weight:650}
+.vlan-matrix{max-height:195px;overflow:auto;border:1px solid #e5ecde;border-radius:6px;background:#fff;margin-bottom:14px}
+.vlan-matrix-table{width:100%;border-collapse:collapse;font-size:11px;white-space:nowrap}
+.vlan-matrix-table th{padding:7px 10px;font-size:9px;background:#f7f9f4;border-top:0}
+.vlan-matrix-table td{padding:7px 10px}
+.vlan-matrix-table input[type=radio]{width:auto;margin:0;accent-color:#698f41}
+.seg-group{display:inline-flex;gap:4px;flex-wrap:wrap}
+.seg-btn{padding:3px 7px;font-size:10px;border-radius:4px;border:1px solid #dce3d5;background:#fafbf8;color:#5a6b51}
+.seg-btn.active{background:#e7f3d5;border-color:#85ad57;color:#264118;font-weight:650}
+.seg-btn.seg-danger.active{background:#fae9e4;border-color:#cf8f7f;color:#8e392c}
+.seg-btn:disabled{opacity:.4;cursor:not-allowed}
+.vlan-raw-grid{margin-top:4px}
+.col-check{width:32px;padding-right:4px!important}
+.col-check input[type=checkbox]{width:15px;height:15px;margin:0;accent-color:#698f41;cursor:pointer}
+.mac-field{display:flex;flex-direction:column;gap:5px;min-width:0;margin-bottom:7px}
+.mac-field>label{font-size:9px;margin-bottom:0}
+.mac-input-row{display:flex;gap:4px;align-items:stretch;min-width:0}
+.mac-input-row input{flex:1;min-width:0}
+.mac-input-row .gen-mac{flex-shrink:0;padding:4px 7px;font-size:10px;margin-bottom:0;background:#f5f8f0;color:#465d35}
+.tag-field{display:flex;flex-direction:column;gap:5px;min-width:0;margin-bottom:7px}
+.tag-field>label{margin-bottom:0}
+.tag-field select{padding:7px 6px;font-size:10px}
+.tag-field input[name=tag_custom]{padding:6px;font-size:10px}
+.metadata-drawer{margin-top:16px;border:1px solid #e5ecde;border-radius:6px;padding:10px 12px;background:#fafcf7}
+.metadata-drawer summary{cursor:pointer;font-size:11px;font-weight:600;color:#4f6343}
+.metadata-drawer .metadata{margin-top:10px}
+.inline-callout{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 12px;margin:10px 0 4px;border:1px dashed #cdd9c2;border-radius:7px;background:#f8fbf3;font-size:11px;color:#516446}
+.inline-callout button{padding:6px 10px;font-size:11px}
+@media(max-width:680px){.setting-row{flex-wrap:wrap}.row-buttons{flex-wrap:wrap}.readiness-actions{width:100%}.port-quick-bar{align-items:flex-start}.vlan-matrix-table{white-space:normal}.source-row{grid-template-columns:1fr 1fr}.mac-field,.tag-field{grid-column:1/-1}}

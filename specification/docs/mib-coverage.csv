@@ -128,3 +128,43 @@ IEEE8021-PAE-MIB,dot1xAuthSessionId,1.0.8802.1.1.1.1.2.4.1.5,"SnmpAdminString (p
 IEEE8021-PAE-MIB,dot1xAuthSessionAuthenticMethod,1.0.8802.1.1.1.1.2.4.1.6,INTEGER (1..2),read-only,read-only,ifIndex,remoteAuthServer(1); not the EAP/MAB method code; before any session and auto/multi-auth omitted,outside-core,IEEE8021-PAE-MIB 200406220000Z
 IEEE8021-PAE-MIB,dot1xAuthSessionTime,1.0.8802.1.1.1.1.2.4.1.7,TimeTicks,read-only,read-only,ifIndex,Simulated session duration in centiseconds modulo2^32; not SNMP uptime; before any session and auto/multi-auth omitted,outside-core,IEEE8021-PAE-MIB 200406220000Z
 IEEE8021-PAE-MIB,dot1xAuthSessionTerminateCause,1.0.8802.1.1.1.1.2.4.1.8,"INTEGER (1..7,999)",read-only,read-only,ifIndex,notTerminatedYet999 or exact PAE cause; unrepresentable ended causes omitted; before any session and auto/multi-auth omitted,outside-core,IEEE8021-PAE-MIB 200406220000Z
+LLDP-MIB,lldpPortConfigPortNum,1.0.8802.1.1.2.1.1.6.1.1,LldpPortNumber (Integer32),not-accessible,not-readable-index,bridgePort,Index only; bridge port number,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpPortConfigAdminStatus,1.0.8802.1.1.2.1.1.6.1.2,INTEGER (1..4),read-write,read-only,bridgePort,Effective per-port LLDP mode (txOnly1/rxOnly2/txAndRx3/disabled4); disabled when switch LLDP is off,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpStatsRemTablesLastChangeTime,1.0.8802.1.1.2.1.2.1,TimeStamp (TimeTicks),read-only,read-only,0,Management uptime when lldpRemTable last changed; zero at boot,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpStatsRemTablesInserts,1.0.8802.1.1.2.1.2.2,ZeroBasedCounter32 (Gauge32),read-only,read-only,0,Cumulative remote neighbor insertions since boot,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpStatsRemTablesDeletes,1.0.8802.1.1.2.1.2.3,ZeroBasedCounter32 (Gauge32),read-only,read-only,0,Cumulative remote neighbor deletions since boot,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpStatsRemTablesDrops,1.0.8802.1.1.2.1.2.4,ZeroBasedCounter32 (Gauge32),read-only,read-only,0,Cumulative remote neighbor drops since boot,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpStatsRemTablesAgeouts,1.0.8802.1.1.2.1.2.5,ZeroBasedCounter32 (Gauge32),read-only,read-only,0,Cumulative remote neighbor ageouts since boot,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocChassisIdSubtype,1.0.8802.1.1.2.1.3.1,LldpChassisIdSubtype (INTEGER),read-only,read-only,0,macAddress(4),outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocChassisId,1.0.8802.1.1.2.1.3.2,LldpChassisId (OCTET STRING),read-only,read-only,0,Six-octet switch base MAC address,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocSysName,1.0.8802.1.1.2.1.3.3,SnmpAdminString (0..255 octets),read-only,read-only,0,Configured switch system name,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocSysDesc,1.0.8802.1.1.2.1.3.4,SnmpAdminString (0..255 octets),read-only,read-only,0,Configured switch system description,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocSysCapSupported,1.0.8802.1.1.2.1.3.5,LldpSystemCapabilitiesMap (BITS),read-only,read-only,0,bridge(2): 0x20,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocSysCapEnabled,1.0.8802.1.1.2.1.3.6,LldpSystemCapabilitiesMap (BITS),read-only,read-only,0,bridge(2): 0x20,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocPortNum,1.0.8802.1.1.2.1.3.7.1.1,LldpPortNumber (Integer32),not-accessible,not-readable-index,bridgePort,Index only; bridge port number,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocPortIdSubtype,1.0.8802.1.1.2.1.3.7.1.2,LldpPortIdSubtype (INTEGER),read-only,read-only,bridgePort,interfaceName(5),outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocPortId,1.0.8802.1.1.2.1.3.7.1.3,LldpPortId (OCTET STRING),read-only,read-only,bridgePort,Configured port interface name,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocPortDesc,1.0.8802.1.1.2.1.3.7.1.4,SnmpAdminString (0..255 octets),read-only,read-only,bridgePort,Port alias if set else port name,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocManAddrSubtype,1.0.8802.1.1.2.1.3.8.1.1,AddressFamilyNumbers (INTEGER),not-accessible,not-readable-index,addrSubtype.addrLen.ipv4[4],Index only; ipV4(1),outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocManAddr,1.0.8802.1.1.2.1.3.8.1.2,LldpManAddress (OCTET STRING),not-accessible,not-readable-index,addrSubtype.addrLen.ipv4[4],Index only; explicit management IP or specific IPv4 SNMP listen host,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocManAddrLen,1.0.8802.1.1.2.1.3.8.1.3,Integer32,read-only,read-only,addrSubtype.addrLen.ipv4[4],5 (subtype + 4 IPv4 octets),outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocManAddrIfSubtype,1.0.8802.1.1.2.1.3.8.1.4,LldpManAddrIfSubtype (INTEGER),read-only,read-only,addrSubtype.addrLen.ipv4[4],unknown(1),outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocManAddrIfId,1.0.8802.1.1.2.1.3.8.1.5,Integer32,read-only,read-only,addrSubtype.addrLen.ipv4[4],0,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpLocManAddrOID,1.0.8802.1.1.2.1.3.8.1.6,OBJECT IDENTIFIER,read-only,read-only,addrSubtype.addrLen.ipv4[4],0.0,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemTimeMark,1.0.8802.1.1.2.1.4.1.1.1,TimeFilter (TimeTicks),not-accessible,not-readable-index,0.localBridgePort.remIndex,Index only; timeMark 0,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemLocalPortNum,1.0.8802.1.1.2.1.4.1.1.2,LldpPortNumber (Integer32),not-accessible,not-readable-index,0.localBridgePort.remIndex,Index only; local bridge port number,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemIndex,1.0.8802.1.1.2.1.4.1.1.3,Integer32 (1..2147483647),not-accessible,not-readable-index,0.localBridgePort.remIndex,Index only; per-port remote neighbor index,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemChassisIdSubtype,1.0.8802.1.1.2.1.4.1.1.4,LldpChassisIdSubtype (INTEGER),read-only,read-only,0.localBridgePort.remIndex,macAddress(4) of active peer switch,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemChassisId,1.0.8802.1.1.2.1.4.1.1.5,LldpChassisId (OCTET STRING),read-only,read-only,0.localBridgePort.remIndex,Six-octet base MAC of active peer switch,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemPortIdSubtype,1.0.8802.1.1.2.1.4.1.1.6,LldpPortIdSubtype (INTEGER),read-only,read-only,0.localBridgePort.remIndex,interfaceName(5) of active peer port,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemPortId,1.0.8802.1.1.2.1.4.1.1.7,LldpPortId (OCTET STRING),read-only,read-only,0.localBridgePort.remIndex,Interface name of active peer port,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemPortDesc,1.0.8802.1.1.2.1.4.1.1.8,SnmpAdminString (0..255 octets),read-only,read-only,0.localBridgePort.remIndex,Alias or interface name of active peer port,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemSysName,1.0.8802.1.1.2.1.4.1.1.9,SnmpAdminString (0..255 octets),read-only,read-only,0.localBridgePort.remIndex,System name of active peer switch,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemSysDesc,1.0.8802.1.1.2.1.4.1.1.10,SnmpAdminString (0..255 octets),read-only,read-only,0.localBridgePort.remIndex,System description of active peer switch,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemSysCapSupported,1.0.8802.1.1.2.1.4.1.1.11,LldpSystemCapabilitiesMap (BITS),read-only,read-only,0.localBridgePort.remIndex,bridge(2): 0x20,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemSysCapEnabled,1.0.8802.1.1.2.1.4.1.1.12,LldpSystemCapabilitiesMap (BITS),read-only,read-only,0.localBridgePort.remIndex,bridge(2): 0x20,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemManAddrSubtype,1.0.8802.1.1.2.1.4.2.1.1,AddressFamilyNumbers (INTEGER),not-accessible,not-readable-index,0.localBridgePort.remIndex.addrSubtype.addrLen.ipv4[4],Index only; ipV4(1),outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemManAddr,1.0.8802.1.1.2.1.4.2.1.2,LldpManAddress (OCTET STRING),not-accessible,not-readable-index,0.localBridgePort.remIndex.addrSubtype.addrLen.ipv4[4],Index only; advertised IPv4 management address of active peer switch,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemManAddrIfSubtype,1.0.8802.1.1.2.1.4.2.1.3,LldpManAddrIfSubtype (INTEGER),read-only,read-only,0.localBridgePort.remIndex.addrSubtype.addrLen.ipv4[4],unknown(1),outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemManAddrIfId,1.0.8802.1.1.2.1.4.2.1.4,Integer32,read-only,read-only,0.localBridgePort.remIndex.addrSubtype.addrLen.ipv4[4],0,outside-core,IEEE802.1AB-2005
+LLDP-MIB,lldpRemManAddrOID,1.0.8802.1.1.2.1.4.2.1.5,OBJECT IDENTIFIER,read-only,read-only,0.localBridgePort.remIndex.addrSubtype.addrLen.ipv4[4],0.0,outside-core,IEEE802.1AB-2005

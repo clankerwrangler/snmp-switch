@@ -96,6 +96,9 @@ class Identity(Record):
     _oid = field_validator("sys_object_id")(numeric_oid)
 
 
+LldpMode = Literal["txAndRx", "txOnly", "rxOnly", "disabled"]
+
+
 class Switch(Record):
     id: str = Field(default_factory=uid)
     name: str = Field(default="Switch Lab", max_length=255)
@@ -104,6 +107,8 @@ class Switch(Record):
     location: str = Field(default="", max_length=255)
     identity: Identity = Field(default_factory=Identity)
     base_mac: str = "02:00:00:00:00:01"
+    management_ip: str | None = None
+    lldp_enabled: bool = True
     port_count: int = Field(default=0, ge=0, le=256)
     next_bridge_port: int = Field(default=1, ge=1, le=65536, strict=True)
     next_if_index: int = Field(default=101, ge=1, le=2147483648, strict=True)
@@ -115,6 +120,16 @@ class Switch(Record):
     queue_limit: int = Field(default=1024, ge=1, le=10000)
 
     _mac = field_validator("base_mac")(mac)
+
+    @field_validator("management_ip")
+    @classmethod
+    def valid_management_ip(cls, value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        addr = ipaddress.IPv4Address(value.strip())
+        if addr.is_unspecified:
+            raise ValueError("Management IP must be a specific IPv4 address")
+        return str(addr)
 
 
 class PortAuthentication(Record):
@@ -366,6 +381,7 @@ class Port(Record):
     untagged: list[int] = Field(default_factory=lambda: [1], max_length=4094)
     forbidden: list[int] = Field(default_factory=list, max_length=4094)
     link_notifications: bool = True
+    lldp_mode: LldpMode = "txAndRx"
     authentication: PortAuthentication = Field(default_factory=PortAuthentication)
 
     @model_validator(mode="before")
@@ -778,6 +794,37 @@ class Configuration(Record):
     def check_snmp_limit(self, family):
         if len(getattr(self, family)) > 100:
             configuration_error("At most 100 credentials, groups, targets and views")
+
+
+class Link(Record):
+    id: str = Field(default_factory=uid)
+    a_switch_id: str = Field(min_length=1, max_length=64)
+    a_port_id: str = Field(min_length=1, max_length=128)
+    b_switch_id: str = Field(min_length=1, max_length=64)
+    b_port_id: str = Field(min_length=1, max_length=128)
+    speed_mbps: int = Field(default=1000, ge=1, le=400000)
+    admin_up: bool = True
+    stp_blocked: bool = False
+    label: str = Field(default="", max_length=128)
+
+    @model_validator(mode="after")
+    def distinct_switches(self):
+        if self.a_switch_id == self.b_switch_id:
+            raise ValueError("Link endpoints must belong to different switches")
+        return self
+
+
+def effective_management_ip(cfg: Configuration) -> str | None:
+    """Return the switch's advertised IPv4 management address for LLDP-MIB."""
+    if cfg.switch.management_ip:
+        return cfg.switch.management_ip
+    try:
+        addr = ipaddress.ip_address(cfg.snmp.host)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv4Address) and not addr.is_unspecified:
+        return str(addr)
+    return None
 
 
 def initial_configuration(port_count: int = 24) -> Configuration:

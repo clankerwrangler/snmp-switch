@@ -64,22 +64,34 @@ def _complete_shape(value, normalized):
             _complete_shape(child, expected)
 
 
+_ADDITIVE_SWITCH_FIELDS = {"management_ip": None, "lldp_enabled": True}
+_ADDITIVE_PORT_FIELDS = {"lldp_mode": "txAndRx"}
+
+
 def compose_configuration(lab, startup, *, legacy=False):
     _shape(lab, ("switch", "ports", "radius", "endpoints", "attachments", "paused"))
     _shape(startup, ("schema_version", "switch", "ports", "radius", "vlans", "snmp", "views", "credentials", "groups", "targets"))
     _shape(lab["switch"], set(LAB_SWITCH_FIELDS) - ({"next_bridge_port", "next_if_index"} if legacy else set()))
     if type(startup["schema_version"]) is not int or startup["schema_version"] != (4 if legacy else 5):
         raise ValueError("Invalid stored configuration schema")
-    _shape(startup["switch"], set(Switch.model_fields) - set(LAB_SWITCH_FIELDS))
+    if not isinstance(startup["switch"], dict):
+        raise ValueError("Invalid stored configuration fragment")
+    startup_switch = {**_ADDITIVE_SWITCH_FIELDS, **startup["switch"]}
+    _shape(startup_switch, set(Switch.model_fields) - set(LAB_SWITCH_FIELDS))
     _shape(lab["radius"], ("materials", "templates"))
     _shape(startup["radius"], set(RadiusSettings.model_fields) - {"materials", "templates"})
     if not isinstance(lab["ports"], dict) or not isinstance(startup["ports"], dict):
         raise ValueError("Invalid stored port configuration")
     for port in lab["ports"].values():
         _shape(port, LAB_PORT_FIELDS)
-    for policy in startup["ports"].values():
-        _shape(policy, set(Port.model_fields) - set(LAB_PORT_FIELDS))
-    logical = reconciled_startup(startup, lab["ports"])
+    startup_ports = {}
+    for pid, policy in startup["ports"].items():
+        if not isinstance(policy, dict):
+            raise ValueError("Invalid stored configuration fragment")
+        normalized_policy = {**_ADDITIVE_PORT_FIELDS, **policy}
+        _shape(normalized_policy, set(Port.model_fields) - set(LAB_PORT_FIELDS))
+        startup_ports[pid] = normalized_policy
+    logical = reconciled_startup({**startup, "switch": startup_switch, "ports": startup_ports}, lab["ports"])
     raw = {**logical, **{key: lab[key] for key in ("endpoints", "attachments", "paused")},
            "switch": {**lab["switch"], **logical["switch"]},
            "radius": {**lab["radius"], **logical["radius"]},
@@ -131,6 +143,8 @@ class Store:
             self.db.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS radius_das (fingerprint TEXT PRIMARY KEY, value BLOB NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS switch_events (switch_id TEXT NOT NULL, id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (switch_id, id))")
+            self.db.execute("CREATE TABLE IF NOT EXISTS switch_radius_das (switch_id TEXT NOT NULL, fingerprint TEXT NOT NULL, value BLOB NOT NULL, PRIMARY KEY (switch_id, fingerprint))")
             self.db.execute("DELETE FROM kv WHERE key = ?", ("setup_token",))
             self.db.commit()
             self.last_event = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
@@ -139,6 +153,7 @@ class Store:
             self._format_v2 = False
             self._auth_version = self._data_version()
             self._committed_kv = {}
+            self._rollback_epoch = 0
         except BaseException:
             self.db.close()
             raise
@@ -250,6 +265,7 @@ class Store:
     def _rollback(self, failure):
         self._format_v2 = False
         self._committed_kv.clear()
+        self._rollback_epoch += 1
         try:
             self.db.rollback()
         except Exception as undo:
@@ -270,6 +286,7 @@ class Store:
         except Exception as failure:
             self._format_v2 = False
             self._committed_kv.clear()
+            self._rollback_epoch += 1
             if not self.db.in_transaction:
                 self._fault("storage_commit_unknown")
                 raise CommitUncertain("Storage commit outcome is unknown") from failure
@@ -348,6 +365,181 @@ class Store:
             self.put("engine_boots", boots)
         return bytes.fromhex(identity), boots
 
+    def delete_switch_data(self, switch_id: str):
+        """Remove all persisted state for a secondary switch inside the active transaction."""
+        self.require_healthy()
+        prefix = f"sw:{switch_id}:"
+        self.db.execute("DELETE FROM kv WHERE key LIKE ?", (prefix + "%",))
+        self.db.execute("DELETE FROM switch_events WHERE switch_id = ?", (switch_id,))
+        self.db.execute("DELETE FROM switch_radius_das WHERE switch_id = ?", (switch_id,))
+
+    def scoped(self, switch_id: str):
+        """Return a Store view for a switch ('default' returns this Store unchanged)."""
+        return self if switch_id == "default" else ScopedStore(self, switch_id)
+
     def close(self):
         self.db.close()
         self.closed = True
+
+
+class ScopedStore:
+    """Per-switch encrypted SQLite namespace backed by the shared Store connection."""
+
+    def __init__(self, parent: Store, switch_id: str):
+        self.parent = parent
+        self.switch_id = switch_id
+        self.prefix = f"sw:{switch_id}:"
+        self._format_v2 = False
+        self._committed_kv = {}
+        self._seen_rollback = parent._rollback_epoch
+        self.last_event = parent.db.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM switch_events WHERE switch_id = ?", (switch_id,)
+        ).fetchone()[0]
+
+    @property
+    def db(self):
+        return self.parent.db
+
+    @property
+    def cipher(self):
+        return self.parent.cipher
+
+    @property
+    def fault_reason(self):
+        return self.parent.fault_reason
+
+    @property
+    def closed(self):
+        return self.parent.closed
+
+    def _sync_cache(self):
+        if self._seen_rollback != self.parent._rollback_epoch:
+            self._format_v2 = False
+            self._committed_kv.clear()
+            self._seen_rollback = self.parent._rollback_epoch
+
+    def require_healthy(self):
+        self.parent.require_healthy()
+
+    def get(self, key, default=None):
+        return self.parent.get(self.prefix + key, default)
+
+    def put(self, key, value):
+        self._sync_cache()
+        if key in ("configuration_format", "lab_configuration", "startup_configuration", "startup_revision"):
+            self._format_v2 = False
+        self._committed_kv.pop(key, None)
+        self.parent.put(self.prefix + key, value)
+
+    @contextmanager
+    def transaction(self):
+        with self.parent.transaction():
+            yield
+
+    def configuration_format(self):
+        names = tuple(self.prefix + k for k in (
+            "configuration_format", "lab_configuration", "startup_configuration", "startup_revision"
+        ))
+        placeholders = ",".join("?" for _ in names)
+        keys = {row[0][len(self.prefix):] for row in self.db.execute(
+            f"SELECT key FROM kv WHERE key IN ({placeholders})", names
+        )}
+        if not keys:
+            return None
+        if keys != {"configuration_format", "lab_configuration", "startup_configuration", "startup_revision"}:
+            raise ValueError("Incomplete stored configuration")
+        version = self.get("configuration_format")
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("Invalid stored configuration format")
+        return version
+
+    def load(self):
+        self.require_healthy()
+        version = self.configuration_format()
+        if version is not None:
+            revision = self.get("startup_revision")
+            if type(revision) is not int or revision < 0:
+                raise ValueError("Invalid startup revision")
+            return compose_configuration(self.get("lab_configuration"), self.get("startup_configuration"), legacy=version == 1)
+        return None
+
+    def commit(self, state, idempotency, durable=True, radius_metadata=None, save_startup=False):
+        self._sync_cache()
+        encoded_updates = {}
+        with self.transaction():
+            initial = (not self._format_v2) and (self.configuration_format() != 2)
+            if initial or durable:
+                lab, logical = split_configuration(state.cfg)
+                self.put("lab_configuration", lab)
+            if initial or save_startup:
+                self.put("startup_configuration", state.startup if state.startup else logical)
+                self.put("startup_revision", state.startup_revision)
+            if initial:
+                self.put("configuration_format", 2)
+            kv_pairs = (
+                ("configuration_revision", state.configuration_revision),
+                ("revision", state.revision),
+                ("idempotency", idempotency),
+                ("outbox", state.outbox),
+                ("radius_accounting_outbox", state.accounting_outbox),
+                ("radius_accounting_sequence", state.accounting_sequence),
+                ("radius_accounting_drops", state.accounting_drops),
+            )
+            for key, value in kv_pairs:
+                encoded = json.dumps(value)
+                if initial or durable or self._committed_kv.get(key) != encoded:
+                    self.put(key, value)
+                    encoded_updates[key] = encoded
+            if radius_metadata:
+                self._radius_metadata(radius_metadata)
+            new_events = [(self.switch_id, e["id"], json.dumps(e)) for e in state.events if e["id"] > self.last_event]
+            if new_events:
+                self.db.executemany("INSERT INTO switch_events VALUES (?, ?, ?)", new_events)
+                self.db.execute(
+                    "DELETE FROM switch_events WHERE switch_id = ? AND id < ?",
+                    (self.switch_id, max(0, state.event_id - 2000)),
+                )
+        self._format_v2 = True
+        self._committed_kv.update(encoded_updates)
+        self.last_event = state.event_id
+
+    def radius_decisions(self):
+        rows = self.db.execute(
+            "SELECT fingerprint, value FROM switch_radius_das WHERE switch_id = ? LIMIT 4097", (self.switch_id,)
+        ).fetchall()
+        if len(rows) > 4096:
+            raise ValueError("Dynamic authorization receipt capacity exceeded")
+        return {fingerprint: json.loads(self.cipher.decrypt(value)) for fingerprint, value in rows}
+
+    def _radius_metadata(self, changes):
+        for name in ("radius_sender_generations", "radius_replay_high_water"):
+            if name in changes:
+                self.put(name, changes[name])
+        for fingerprint, value in changes.get("das_put", {}).items():
+            encrypted = self.cipher.encrypt(json.dumps(value).encode())
+            self.db.execute("INSERT INTO switch_radius_das VALUES (?, ?, ?)", (self.switch_id, fingerprint, encrypted))
+        self.db.executemany(
+            "DELETE FROM switch_radius_das WHERE switch_id = ? AND fingerprint = ?",
+            [(self.switch_id, key) for key in changes.get("das_delete", ())],
+        )
+
+    def events(self):
+        return [json.loads(r[0]) for r in self.db.execute(
+            "SELECT data FROM switch_events WHERE switch_id = ? ORDER BY id", (self.switch_id,)
+        )]
+
+    def engine_boot(self, increment=1):
+        with self.transaction():
+            identity = self.get("engine_identity")
+            if identity is None:
+                identity = (bytes([0x40]) + os.urandom(11)).hex()
+            boots = self.get("engine_boots", 0) + increment
+            if boots >= 2147483647:
+                raise RuntimeError("SNMP engine boot counter exhausted; replace engine identity administratively")
+            self.put("engine_identity", identity)
+            self.put("engine_boots", boots)
+        return bytes.fromhex(identity), boots
+
+    def close(self):
+        # Secondary scopes do not close the shared parent SQLite connection.
+        pass

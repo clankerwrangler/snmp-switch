@@ -275,7 +275,7 @@ class Responder(cmdrsp.CommandResponderBase):
 
 
 class SnmpAdapter:
-    def __init__(self, engine, store):
+    def __init__(self, engine, store, *, io_lock=None, on_set_commit=None):
         self.engine, self.store = engine, store
         self.snmp = None
         self.listening = False
@@ -287,7 +287,8 @@ class SnmpAdapter:
         self.listener = None
         self.listener_domain = None
         self.cold_sent = False
-        self.io_lock = asyncio.Lock()
+        self.io_lock = io_lock if io_lock is not None else asyncio.Lock()
+        self._on_set_commit = on_set_commit
         self.boots = None
         self.engine_id = None
         self.inbound = None
@@ -363,6 +364,7 @@ class SnmpAdapter:
                     notifications_ready=bool(self.snmp and self.engine.state.gate() and self.send_transports and not fault),
                     storage_status=self.engine.storage_status(),
                     engine_id=self.engine_id.hex() if self.engine_id else None, engine_boots=self.boots,
+                    binding=(f"[{self.binding[0]}]:{self.binding[1]}" if ":" in self.binding[0] else f"{self.binding[0]}:{self.binding[1]}") if self.binding else None,
                     documentation_identity=c.switch.identity.sys_object_id == "1.3.6.1.4.1.32473.1")
 
     def _initialize(self):
@@ -635,7 +637,17 @@ class SnmpAdapter:
             domain = module.DOMAIN_NAME + (100, index)
             transport = _manage_transport(module.Udp6Transport() if module is udp6 else module.UdpTransport())
             try:
-                transport.open_client_mode((t["source_address"] or ("::" if module is udp6 else "0.0.0.0"), 0))
+                source_ip = t["source_address"]
+                if not source_ip:
+                    try:
+                        host_addr = ipaddress.ip_address(s.cfg.snmp.host)
+                        dest_addr = ipaddress.ip_address(t["address"])
+                        if (not host_addr.is_unspecified and host_addr.version == dest_addr.version
+                                and host_addr.is_loopback == dest_addr.is_loopback):
+                            source_ip = str(host_addr)
+                    except ValueError:
+                        source_ip = None
+                transport.open_client_mode((source_ip or ("::" if module is udp6 else "0.0.0.0"), 0))
                 await transport._lport
                 self._ensure_dispatcher()
                 config.add_transport(self.snmp, domain, transport)
@@ -806,6 +818,8 @@ class SnmpAdapter:
                     # Current identity/view/generation, size and final candidate
                     # are checked. No await can split claim/commit/send/finalize.
                     owner.complete(request.ticket, commit_and_respond)
+                if committed and self._on_set_commit is not None:
+                    await self._on_set_commit()
         except asyncio.CancelledError:
             raise
         except CommitUncertain:

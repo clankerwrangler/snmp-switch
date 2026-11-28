@@ -1,6 +1,6 @@
 # Switch Lab
 
-An SNMP switch simulator with a web UI for ports, endpoints, VLANs, MAC learning, and RADIUS access. It simulates switch management state without forwarding Ethernet frames.
+An SNMP switch simulator with a web UI for single-switch and multi-switch topologies, inter-switch links, `LLDP-MIB`, VLANs, MAC learning, and RADIUS access. It simulates switch management state without forwarding Ethernet frames.
 
 ![Switch overview with eight ports and selected-port link, VLAN, and endpoint details](docs/screenshots/overview.png)
 
@@ -25,6 +25,44 @@ Compose publishes HTTP TCP 8000, SNMP UDP 161, and CoA/Disconnect UDP 3799 on lo
 An administrator can optionally enable a shared read-only viewer under **Settings → Manage viewer access**; it starts disabled. See [management access](specification/docs/MANAGEMENT.md). Physical lab edits persist automatically. Switch settings apply to the running configuration; the page header shows **Unsaved changes** until you choose **Save configuration**, which keeps them across reboot or restart.
 
 For SNMPv3, write access, views and trap destinations, use the detailed sections on the **SNMP** page and the [identity and listener setup guide](specification/docs/IDENTITY_SETUP.md). CoA/Disconnect starts disabled; configure and save its listener and trusted clients using the [RADIUS setup guide](specification/docs/RADIUS.md#coa-and-disconnect).
+
+### Multi-switch topologies and multiple static IPs on Linux
+
+Switch Lab runs multiple virtual switches and inter-switch links inside one container. Each virtual switch owns its own ports, VLANs, FDB, `LLDP-MIB` (`1.0.8802.1.1.2`) agent, `snmpEngineID`, `snmpEngineBoots`, and UDP SNMP listener. Inter-switch links couple physical carrier on both ports, populate bidirectional `LLDP-MIB` neighbor tables, propagate learned MAC addresses across matching VLAN trunks, and apply deterministic spanning-tree blocking on ring topologies so loops do not flap MAC entries.
+
+To give each virtual switch its own IP address on UDP 161 from one Linux host (such as a Debian VM with secondary static IPv4 addresses on one NIC):
+
+1. Assign static secondary IPv4 addresses on the host interface. On Debian using `ifupdown`, create `/etc/network/interfaces.d/switchlab-ips` (replace `ens192` and the example addresses with your interface and allocated subnet):
+
+   ```text
+   iface ens192 inet static
+       address 192.0.2.11/24
+   iface ens192 inet static
+       address 192.0.2.12/24
+   iface ens192 inet static
+       address 192.0.2.13/24
+   ```
+
+   Apply the addresses with `sudo ifup ens192` (or add temporary addresses with `sudo ip addr add 192.0.2.11/24 dev ens192`).
+
+2. Allow unprivileged users on the host to bind UDP 161 (container-scoped `sysctls` do not apply with `network_mode: host`), or assign SNMP ports `1024` or higher per switch:
+
+   ```sh
+   echo 'net.ipv4.ip_unprivileged_port_start=161' | sudo tee /etc/sysctl.d/99-switchlab.conf
+   sudo sysctl --system
+   ```
+
+3. Start Switch Lab with the [`compose.host.yaml`](compose.host.yaml) profile:
+
+   ```sh
+   SWITCHLAB_BIND_ADDRESS=192.0.2.10 docker compose -f compose.host.yaml up --build -d
+   ```
+
+   The web UI listens on `http://192.0.2.10:8000`, and container-side SNMP and CoA port pinning is disabled so each switch uses its configured IP and UDP port.
+
+4. Open **Topology** in the web UI, create additional switches with distinct SNMP listen IPs (for example `192.0.2.11`, `192.0.2.12`, and `192.0.2.13` on UDP 161), and connect switch ports with **Connect switches**. Each switch responds independently on its own IP address and advertises connected peers through `LLDP-MIB`.
+
+   If you prefer Docker bridge mode without `network_mode: host`, map additional host IP:port pairs to distinct container UDP ports (for example `192.0.2.11:161:1161/udp` and `192.0.2.12:161:1162/udp`), set `SWITCHLAB_SNMP_LISTEN_PORT=""`, and assign each switch `0.0.0.0:1161`, `0.0.0.0:1162`, and a matching **Management IP** for `LLDP-MIB`.
 
 ### Upgrading from a version with `secrets/config.key`
 

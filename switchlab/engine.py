@@ -143,6 +143,9 @@ class Runtime(AccessState):
     accounting_drops: dict = field(default_factory=dict)
     pae: dict = field(default_factory=dict)
     last_auth_sessions: dict = field(default_factory=dict, repr=False)
+    link_peers: dict = field(default_factory=dict)
+    lldp_stats: dict = field(default_factory=lambda: {"last_change": 0, "inserts": 0, "deletes": 0, "drops": 0, "ageouts": 0})
+    lldp_next_rem_index: dict = field(default_factory=dict, repr=False)
 
     def uptime(self):
         return int((time.monotonic() - self.boot_start) * 100) % 2**32
@@ -151,6 +154,9 @@ class Runtime(AccessState):
         return [eid for eid, pid in self.cfg.attachments.items() if pid == port_id]
 
     def carrier(self, port_id):
+        link = self.link_peers.get(port_id)
+        if link is not None:
+            return bool(link["link_admin_up"] and link["peer_admin_up"] and not link["peer_forced_down"] and link["peer_switch_up"])
         p = self.cfg.ports[port_id]
         return p.shared_partner if p.mode == "shared" else bool(self.attached(port_id))
 
@@ -256,7 +262,7 @@ class Runtime(AccessState):
                     self.pgens.get(job.port_id) == job.port_generation and src.mac == job.mac and
                     (self.cfg.ports[job.port_id].pvid if src.tag == "untagged" else src.tag) == job.vid)
 
-    def observe(self, job, *, _sources=None, _up_ports=None, _fdb_heap=None):
+    def observe(self, job, *, _sources=None, _up_ports=None, _fdb_heap=None, _emitted=None):
         if not self.valid(job, _sources=_sources, _up_ports=_up_ports):
             self.event("invalidated-work", endpoint_id=job.endpoint_id)
             return False
@@ -315,6 +321,8 @@ class Runtime(AccessState):
             heapq.heappush(_fdb_heap, (expires_at, key))
         if old is None or old["port_id"] != p.id:
             self.event("mac-learn" if old is None else "mac-move", mac=job.mac, vid=vid, port_id=p.id)
+        if _emitted is not None:
+            _emitted.append((self.sim_ms, p.id, job.mac, vid, src.octets))
         return True
 
     def expire(self):
@@ -336,11 +344,19 @@ class Runtime(AccessState):
                 candidates.append(deadline)
         return min(candidates) if candidates else None
 
-    def advance(self, duration):
+    def advance(self, duration, *, _emitted=None):
         target = self.sim_ms + duration
         attached_ports = set(self.cfg.attachments.values())
-        up_ports = {pid for pid, p in self.cfg.ports.items()
-                    if p.admin_up and not p.forced_down and (p.shared_partner if p.mode == "shared" else pid in attached_ports)}
+        up_ports = set()
+        for pid, p in self.cfg.ports.items():
+            if not p.admin_up or p.forced_down:
+                continue
+            link = self.link_peers.get(pid)
+            if link is not None:
+                if link["link_admin_up"] and link["peer_admin_up"] and not link["peer_forced_down"] and link["peer_switch_up"]:
+                    up_ports.add(pid)
+            elif p.shared_partner if p.mode == "shared" else pid in attached_ports:
+                up_ports.add(pid)
         sources = {(eid, src.id): src for eid, ep in self.cfg.endpoints.items() for src in ep.sources}
         # Guard the transaction before it does any work; rejected advances publish nothing.
         estimated = 0
@@ -396,7 +412,7 @@ class Runtime(AccessState):
                 return False
             while heap and heap[0][0] == deadline:
                 _, eid, sid, job = heapq.heappop(heap)
-                self.observe(job, _sources=sources, _up_ports=up_ports, _fdb_heap=fdb_heap)
+                self.observe(job, _sources=sources, _up_ports=up_ports, _fdb_heap=fdb_heap, _emitted=_emitted)
                 if self.valid(job, _sources=sources, _up_ports=up_ports):
                     source = sources[(eid, sid)]
                     following = replace(job, due=deadline + source.interval_ms)
@@ -435,6 +451,13 @@ class Runtime(AccessState):
             self.entity_last_change = 0
             self.vlan_deletes = 0
             self.vlan_times = {vid: [0, 0] for vid in self.cfg.vlans}
+            self.lldp_stats = {"last_change": 0, "inserts": 0, "deletes": 0, "drops": 0, "ageouts": 0}
+            self.lldp_next_rem_index.clear()
+            for pid, peer in list(self.link_peers.items()):
+                if pid not in self.cfg.ports:
+                    del self.link_peers[pid]
+                elif peer.get("lldp_neighbor") is not None:
+                    self.link_peers[pid] = {**peer, "lldp_neighbor": None}
         self.learned_discards = 0
         self.counters = {pid: dict(in_octets=0, in_ucast=0, in_discards=0, last_change=0 if reboot else self.uptime(),
                                    discontinuity=0 if reboot else self.uptime()) for pid in self.cfg.ports}
@@ -579,6 +602,41 @@ class Engine:
             by_port[pid].append(eid)
         return by_port
 
+    @staticmethod
+    def _public_link(peer):
+        if peer is None:
+            return None
+        return {
+            "link_id": peer["link_id"],
+            "peer_switch_id": peer["peer_switch_id"],
+            "peer_switch_name": peer.get("peer_switch_name", peer["peer_switch_id"]),
+            "peer_port_id": peer["peer_port_id"],
+            "peer_port_name": peer.get("peer_port_name", peer["peer_port_id"]),
+            "speed_mbps": peer["speed_mbps"],
+            "admin_up": peer["link_admin_up"],
+            "stp_state": peer.get("stp_state", "down"),
+            "stp_blocked": bool(peer.get("stp_blocked", False)),
+            "lldp_neighbor": copy.deepcopy(peer["lldp_neighbor"]) if peer.get("lldp_neighbor") else None,
+        }
+
+    def lldp_snapshot(self):
+        s = self.state
+        neighbors = []
+        for pid, peer in s.link_peers.items():
+            nb = peer.get("lldp_neighbor")
+            port = s.cfg.ports.get(pid)
+            if nb is not None and port is not None:
+                neighbors.append({
+                    "local_port_id": pid,
+                    "local_port_name": port.name,
+                    "local_bridge_port": port.bridge_port,
+                    "peer_switch_id": peer["peer_switch_id"],
+                    "peer_port_id": peer["peer_port_id"],
+                    **nb,
+                })
+        neighbors.sort(key=lambda r: (r["local_bridge_port"], r["rem_index"]))
+        return neighbors
+
     def resource_snapshot(self, key, item_id=None):
         s = self.state
         cfg = s.cfg
@@ -588,21 +646,23 @@ class Engine:
                 if port is None:
                     return None
                 attachments = [eid for eid, pid in cfg.attachments.items() if pid == item_id]
-                carrier = port.shared_partner if port.mode == "shared" else bool(attachments)
+                carrier = s.carrier(item_id)
                 learned = sum(1 for r in s.fdb.values() if r["port_id"] == item_id)
                 data = port.model_dump(mode="json")
                 data.update(carrier=carrier, operational_up=port.admin_up and not port.forced_down and carrier,
-                            attachments=attachments, learned_count=learned, counters=s.counters[item_id].copy())
+                            attachments=attachments, link=self._public_link(s.link_peers.get(item_id)),
+                            learned_count=learned, counters=s.counters[item_id].copy())
                 return {"revision": s.revision, "data": data}
             by_port = self._attachments_by_port(cfg)
             learned_counts = Counter(r["port_id"] for r in s.fdb.values())
             ports = {}
             for pid, port in cfg.ports.items():
                 attachments = by_port.get(pid, [])
-                carrier = port.shared_partner if port.mode == "shared" else bool(attachments)
+                carrier = s.carrier(pid)
                 p = port.model_dump(mode="json")
                 p.update(carrier=carrier, operational_up=port.admin_up and not port.forced_down and carrier,
-                         attachments=list(attachments), learned_count=learned_counts[pid], counters=s.counters[pid].copy())
+                         attachments=list(attachments), link=self._public_link(s.link_peers.get(pid)),
+                         learned_count=learned_counts[pid], counters=s.counters[pid].copy())
                 ports[pid] = p
             return {"revision": s.revision, "data": ports}
         if key == "endpoints":
@@ -692,9 +752,12 @@ class Engine:
         for pid, p in data["ports"].items():
             port_obj = s.cfg.ports[pid]
             attachments = by_port.get(pid, [])
-            carrier = port_obj.shared_partner if port_obj.mode == "shared" else bool(attachments)
+            carrier = s.carrier(pid)
             p.update(carrier=carrier, operational_up=port_obj.admin_up and not port_obj.forced_down and carrier,
-                     attachments=list(attachments), learned_count=learned_counts[pid], counters=s.counters[pid].copy())
+                     attachments=list(attachments), link=self._public_link(s.link_peers.get(pid)),
+                     learned_count=learned_counts[pid], counters=s.counters[pid].copy())
+        data["lldp_neighbors"] = self.lldp_snapshot()
+        data["lldp_stats"] = s.lldp_stats.copy()
         return data
 
     def export(self):
@@ -709,10 +772,10 @@ class Engine:
                 "attachments": c["attachments"], "paused": c["paused"],
                 "lab_settings": {k: c["switch"][k] for k in ("legacy_vlan", "aging_seconds")}}
 
-    async def execute(self, action, payload=None, expected=None, key=None, expected_config=None):
+    async def execute(self, action, payload=None, expected=None, key=None, expected_config=None, *, _emitted=None):
         payload = payload or {}
         async with self.lock:
-            return self._execute(action, payload, expected, key, expected_config)
+            return self._execute(action, payload, expected, key, expected_config, _emitted=_emitted)
 
     async def close_radius(self, deadline_seconds=5):
         """Shut RADIUS down in one order: stop authentication so no grant can follow,
@@ -757,9 +820,10 @@ class Engine:
         "notification-result", "radius-dynamic", "accounting-prune", "accounting-event",
         "accounting-result", "radius-shutdown", "source-authentication", "radius-session-action",
         "radius-begin", "radius-discover", "radius-pae-events", "radius-result",
+        "sync-topology", "propagate-frames",
     })
 
-    def _execute(self, action, payload, expected=None, key=None, expected_config=None, radius_updates=None):
+    def _execute(self, action, payload, expected=None, key=None, expected_config=None, radius_updates=None, *, _emitted=None):
         self.require_storage()
         if action in ("accounting-event", "accounting-result") and not any(item["id"] == payload["id"] for item in self.state.accounting_outbox):
             return {"current": False, "revision": self.state.revision, "configuration_revision": self.state.configuration_revision, "simulation_ms": self.state.sim_ms}
@@ -813,15 +877,18 @@ class Engine:
             id(old.credential_generations): old.credential_generations.copy(),
             id(old.counters): {k: v.copy() for k, v in old.counters.items()},
             id(old.vlan_times): {k: v.copy() for k, v in old.vlan_times.items()},
+            id(old.link_peers): {k: v.copy() for k, v in old.link_peers.items()},
+            id(old.lldp_stats): old.lldp_stats.copy(),
+            id(old.lldp_next_rem_index): old.lldp_next_rem_index.copy(),
         }
         if action in self._CFG_READONLY_ACTIONS:
             memo[id(old.cfg)] = old.cfg
         s = copy.deepcopy(old, memo)
         affected_e, affected_p = set(), set()
-        result = self._apply(s, action, payload, affected_e, affected_p)
+        result = self._apply(s, action, payload, affected_e, affected_p, _emitted=_emitted)
         # Published cfg is known-valid. _apply validates changed inputs and
         # their dependency closure before reconciliation or durable publication.
-        if action in ("snmp-set", "port-edit", "switch-edit", "vlan-create", "vlan-edit", "vlan-delete"):
+        if action in ("snmp-set", "port-edit", "port-bulk-edit", "switch-edit", "vlan-create", "vlan-edit", "vlan-delete"):
             s.configuration_events(old.cfg)
         s.reconcile_authentication(old)
         s.reconcile_accounting(old)
@@ -847,18 +914,20 @@ class Engine:
                     else old.credential_generations[cid])
         if cfg_changed and entity_inventory(s.cfg) != entity_inventory(old.cfg):
             s.entity_last_change = s.uptime()
-        if action not in ("advance", "job", "reboot", "notification-result", "coldStart", "test-notification"):
+        if action not in ("advance", "job", "reboot", "notification-result", "coldStart", "test-notification", "propagate-frames"):
+            boot_sync = action == "sync-topology" and bool(payload.get("boot"))
             for pid in old.cfg.ports.keys() | s.cfg.ports.keys():
                 before = pid in old.cfg.ports and old.up(pid)
                 after = pid in s.cfg.ports and s.up(pid)
                 if before != after:
                     affected_p.add(pid)
-                    if pid in s.counters:
-                        s.counters[pid]["last_change"] = s.uptime()
-                    p = s.cfg.ports.get(pid) or old.cfg.ports[pid]
-                    s.notify("linkUp" if after else "linkDown", enabled=p.link_notifications,
-                             port_id=pid, if_index=p.if_index, admin=1 if p.admin_up else 2,
-                             before=1 if before else 2, after=1 if after else 2)
+                    if not boot_sync:
+                        if pid in s.counters:
+                            s.counters[pid]["last_change"] = s.uptime()
+                        p = s.cfg.ports.get(pid) or old.cfg.ports[pid]
+                        s.notify("linkUp" if after else "linkDown", enabled=p.link_notifications,
+                                 port_id=pid, if_index=p.if_index, admin=1 if p.admin_up else 2,
+                                 before=1 if before else 2, after=1 if after else 2)
             for fkey, row in list(s.fdb.items()):
                 if row["port_id"] not in s.cfg.ports or row["vid"] not in s.cfg.vlans or not s.up(row["port_id"]) or (row["vid"] not in s.cfg.ports[row["port_id"]].admitted and not any(session.port_id == row["port_id"] and s.session_vid(session) == row["vid"] for session in s.radius_sessions.values())):
                     del s.fdb[fkey]
@@ -895,7 +964,7 @@ class Engine:
         if not s.gate() or (cfg_changed and (s.cfg.credentials != old.cfg.credentials or s.cfg.targets != old.cfg.targets)):
             s.cancel_outbox("canceled-on-configuration")
         s.revision += 1
-        durable = action not in ("advance", "job", "notification-result", "coldStart", "test-notification", "radius-begin", "radius-result", "radius-pae-events", "radius-discover", "source-authentication", "radius-session-action", "accounting-prune", "accounting-event", "accounting-result", "radius-shutdown", "radius-dynamic", "advance-continue", "advance-cancel", "advance-fail")
+        durable = action not in ("advance", "job", "notification-result", "coldStart", "test-notification", "radius-begin", "radius-result", "radius-pae-events", "radius-discover", "source-authentication", "radius-session-action", "accounting-prune", "accounting-event", "accounting-result", "radius-shutdown", "radius-dynamic", "advance-continue", "advance-cancel", "advance-fail", "sync-topology", "propagate-frames")
         if durable:
             s.configuration_revision += 1
         if action == "save-startup":
@@ -939,7 +1008,7 @@ class Engine:
         self._cancel_inactive_work()
         return result
 
-    def _apply(self, s, action, d, es, ps):
+    def _apply(self, s, action, d, es, ps, *, _emitted=None):
         cfg = s.cfg
 
         def get(collection, ident):
@@ -1023,6 +1092,7 @@ class Engine:
             elif action == "attach":
                 pid = d["port_id"]
                 p = get(cfg.ports, pid)
+                require(pid not in s.link_peers, "Disconnect the inter-switch link before attaching an endpoint")
                 require(p.mode == "shared" or not [e for e in s.attached(pid) if e != eid], "Direct port already has an endpoint")
                 cfg.attachments[eid] = pid
                 es.add(eid)
@@ -1067,7 +1137,7 @@ class Engine:
             s.event("port-delete", port_id=pid)
             del cfg.ports[pid]
             cfg.switch.port_count -= 1
-            for rows in (s.counters, s.pgens, s.pae, s.last_auth_sessions):
+            for rows in (s.counters, s.pgens, s.pae, s.last_auth_sessions, s.link_peers, s.lldp_next_rem_index):
                 rows.pop(pid, None)
             for rows in (s.radius_status, s.renewal_budget):
                 for key in [key for key in rows if key[0] == pid]:
@@ -1077,7 +1147,7 @@ class Engine:
         if action == "port-edit":
             pid, patch = d["id"], d["patch"]
             p = get(cfg.ports, pid)
-            require(not set(patch) - {"name", "alias", "admin_up", "mode", "shared_partner", "forced_down", "speed", "mtu", "pvid", "admitted", "untagged", "forbidden", "link_notifications", "authentication"}, "Unsupported port field", 422)
+            require(not set(patch) - {"name", "alias", "admin_up", "mode", "shared_partner", "forced_down", "speed", "mtu", "pvid", "admitted", "untagged", "forbidden", "link_notifications", "lldp_mode", "authentication"}, "Unsupported port field", 422)
             if patch.get("mode") == "shared" and p.mode != "shared":
                 patch = {**patch, "shared_partner": True}
             if patch.get("mode") == "direct":
@@ -1088,8 +1158,34 @@ class Engine:
             if {"pvid", "admitted", "untagged", "forbidden"} & patch.keys():
                 cfg.check_port(pid, cfg.ports[pid])
             changed = {name for name in patch if getattr(cfg.ports[pid], name) != getattr(p, name)}
-            if changed - {"name", "alias", "link_notifications"}:
+            if changed - {"name", "alias", "link_notifications", "lldp_mode"}:
                 ps.add(pid)
+        elif action == "port-bulk-edit":
+            port_ids, base_patch = d["port_ids"], d["patch"]
+            require(bool(port_ids), "Select at least one port", 422)
+            allowed = {"admin_up", "mode", "shared_partner", "forced_down", "speed", "mtu", "pvid", "admitted", "untagged", "forbidden", "link_notifications", "lldp_mode", "authentication"}
+            require(not set(base_patch) - allowed, "Unsupported bulk port field", 422)
+            require(bool(base_patch), "Choose at least one setting to update", 422)
+            seen = []
+            for pid in port_ids:
+                if pid not in seen:
+                    seen.append(pid)
+            for pid in seen:
+                p = get(cfg.ports, pid)
+                patch = dict(base_patch)
+                if patch.get("mode") == "shared" and p.mode != "shared":
+                    patch["shared_partner"] = True
+                if patch.get("mode") == "direct":
+                    require(len(s.attached(pid)) <= 1, f"Disconnect extra endpoints on {p.name} before selecting direct mode")
+                if "pvid" in patch and patch["pvid"] != p.pvid and "untagged" not in patch:
+                    patch["untagged"] = sorted((set(p.untagged) - {p.pvid}) | {patch["pvid"]})
+                cfg.ports[pid] = Port.model_validate({**p.model_dump(), **patch})
+                if {"pvid", "admitted", "untagged", "forbidden"} & patch.keys():
+                    cfg.check_port(pid, cfg.ports[pid])
+                changed = {name for name in patch if getattr(cfg.ports[pid], name) != getattr(p, name)}
+                if changed - {"link_notifications", "lldp_mode"}:
+                    ps.add(pid)
+            return {"updated": len(seen), "port_ids": seen}
         elif action == "vlan-create":
             v = Vlan.model_validate({"fdb_id": 1000+d["vid"], **d})
             require(v.vid not in cfg.vlans, "VLAN already exists")
@@ -1124,7 +1220,7 @@ class Engine:
                     cfg.switch.legacy_vlan = 1
                 es.update(e.id for e in cfg.endpoints.values() if any(x.tag == vid for x in e.sources))
         elif action == "switch-edit":
-            require(not set(d) - {"name", "description", "contact", "location", "identity", "base_mac", "legacy_vlan", "aging_seconds", "fdb_limit", "endpoint_limit", "source_limit", "queue_limit"}, "Unsupported switch field", 422)
+            require(not set(d) - {"name", "description", "contact", "location", "identity", "base_mac", "management_ip", "lldp_enabled", "legacy_vlan", "aging_seconds", "fdb_limit", "endpoint_limit", "source_limit", "queue_limit"}, "Unsupported switch field", 422)
             previous_age = cfg.switch.aging_seconds
             cfg.switch = type(cfg.switch).model_validate({**cfg.switch.model_dump(), **d})
             if "legacy_vlan" in d and cfg.switch.legacy_vlan not in cfg.vlans:
@@ -1161,7 +1257,7 @@ class Engine:
             require(d.get("automatic", False) or cfg.paused, "Pause the clock before manual advancement")
             require(type(d["duration_ms"]) is int and 0 < d["duration_ms"] <= 86400000, "Duration must be 1–86400000 ms", 422)
             start = s.sim_ms
-            if not s.advance(d["duration_ms"]):
+            if not s.advance(d["duration_ms"], _emitted=_emitted):
                 s.advance_operation = dict(id=uid(), epoch=s.epoch, status="waiting", start_ms=start,
                     target_ms=start + d["duration_ms"], reached_ms=s.sim_ms, waiting_reason="authentication")
                 return {"advance": {k:v for k,v in s.advance_operation.items() if k != "epoch"}}
@@ -1291,5 +1387,93 @@ class Engine:
                 if "destination" in item:
                     d = {**d, "destination":item["destination"]}
             s.event("notification", **d)
+        elif action == "sync-topology":
+            new_peers = {}
+            old_peers = s.link_peers
+            boot_sync = bool(d.get("boot"))
+            raw_peers = d.get("link_peers", {})
+            for pid, peer in raw_peers.items():
+                if pid not in cfg.ports:
+                    continue
+                peer_copy = copy.deepcopy(peer)
+                old_nb = old_peers.get(pid, {}).get("lldp_neighbor")
+                new_nb = peer_copy.get("lldp_neighbor")
+                if old_nb is None and new_nb is not None:
+                    rem_idx = s.lldp_next_rem_index.get(pid, 1)
+                    s.lldp_next_rem_index[pid] = rem_idx + 1
+                    new_nb["rem_index"] = rem_idx
+                    s.lldp_stats["inserts"] += 1
+                    s.lldp_stats["last_change"] = 0 if boot_sync else s.uptime()
+                    if not boot_sync:
+                        s.event("lldp-neighbor-add", port_id=pid, remote_sys_name=new_nb["sys_name"], remote_port=new_nb["port_name"])
+                elif old_nb is not None and new_nb is None:
+                    s.lldp_stats["deletes"] += 1
+                    s.lldp_stats["last_change"] = s.uptime()
+                    if not boot_sync:
+                        s.event("lldp-neighbor-remove", port_id=pid, remote_sys_name=old_nb["sys_name"], remote_port=old_nb["port_name"])
+                elif old_nb is not None and new_nb is not None:
+                    same_id = (old_nb["chassis_mac"] == new_nb["chassis_mac"] and old_nb["port_name"] == new_nb["port_name"])
+                    if same_id:
+                        new_nb["rem_index"] = old_nb["rem_index"]
+                        if new_nb != old_nb:
+                            s.lldp_stats["last_change"] = s.uptime()
+                    else:
+                        s.lldp_stats["deletes"] += 1
+                        rem_idx = s.lldp_next_rem_index.get(pid, 1)
+                        s.lldp_next_rem_index[pid] = rem_idx + 1
+                        new_nb["rem_index"] = rem_idx
+                        s.lldp_stats["inserts"] += 1
+                        s.lldp_stats["last_change"] = s.uptime()
+                        if not boot_sync:
+                            s.event("lldp-neighbor-remove", port_id=pid, remote_sys_name=old_nb["sys_name"], remote_port=old_nb["port_name"])
+                            s.event("lldp-neighbor-add", port_id=pid, remote_sys_name=new_nb["sys_name"], remote_port=new_nb["port_name"])
+                new_peers[pid] = peer_copy
+            for pid, old_peer in old_peers.items():
+                if pid not in new_peers and old_peer.get("lldp_neighbor") is not None:
+                    old_nb = old_peer["lldp_neighbor"]
+                    s.lldp_stats["deletes"] += 1
+                    s.lldp_stats["last_change"] = s.uptime()
+                    if not boot_sync and pid in cfg.ports:
+                        s.event("lldp-neighbor-remove", port_id=pid, remote_sys_name=old_nb["sys_name"], remote_port=old_nb["port_name"])
+            s.link_peers = new_peers
+            flush_ports = set(d.get("flush_ports", ()))
+            flush_port_vlans = {pid: set(vids) for pid, vids in d.get("flush_port_vlans", {}).items()}
+            if flush_ports or flush_port_vlans:
+                for fkey, row in list(s.fdb.items()):
+                    rpid = row["port_id"]
+                    if rpid in flush_ports or row["vid"] in flush_port_vlans.get(rpid, ()):
+                        del s.fdb[fkey]
+        elif action == "propagate-frames":
+            for pid, octets in d.get("discards", ()):
+                if pid in s.counters:
+                    s.counters[pid]["in_octets"] += octets
+                    s.counters[pid]["in_discards"] += 1
+            for frame_ms, pid, address, vid, octets in d.get("arrivals", ()):
+                port = cfg.ports.get(pid)
+                if port is None or not s.up(pid):
+                    continue
+                ctr = s.counters[pid]
+                ctr["in_octets"] += octets
+                if vid not in cfg.vlans or vid not in port.admitted or vid in port.forbidden or port.authentication.control == "force-unauthorized":
+                    ctr["in_discards"] += 1
+                    continue
+                ctr["in_ucast"] += 1
+                expires_at = frame_ms + cfg.switch.aging_seconds * 1000
+                if expires_at <= s.sim_ms:
+                    continue
+                key = (cfg.vlans[vid].fdb_id, address)
+                old = s.fdb.get(key)
+                if old is None and len(s.fdb) >= cfg.switch.fdb_limit:
+                    s.learned_discards += 1
+                    if s.learned_discards == 1:
+                        s.event("learning-capacity", limit=cfg.switch.fdb_limit)
+                    continue
+                if old is not None and old["last_seen_ms"] > frame_ms:
+                    continue
+                s.fdb[key] = dict(fdb_id=key[0], mac=address, vid=vid, port_id=port.id,
+                                  bridge_port=port.bridge_port, if_index=port.if_index,
+                                  last_seen_ms=frame_ms, expires_at_ms=expires_at)
+                if old is None or old["port_id"] != port.id:
+                    s.event("mac-learn" if old is None else "mac-move", mac=address, vid=vid, port_id=port.id)
         else:
             raise CommandError(404, "Unknown command")

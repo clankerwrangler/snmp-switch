@@ -6,18 +6,35 @@ type AccessResponse = {nas_code:number;attributes:{name:string;status:'absent'|'
 type AuthClient = {port_id:string;mac:string;status:string;reason?:string;method?:string;session_id?:string;response?:AccessResponse|null};
 type Source = {id?:string;mac:string;tag:number|'untagged';initial_delay_ms:number;interval_ms:number;octets:number;supplicant?:any};
 type Endpoint = {id:string;name:string;active:boolean;sources:Source[];metadata:Record<string,string>};
-type Port = {authentication:PortAuthentication;id:string;name:string;alias:string;bridge_port:number;if_index:number;admin_up:boolean;mode:string;shared_partner:boolean;forced_down:boolean;speed:number;mtu:number;pvid:number;admitted:number[];untagged:number[];forbidden:number[];link_notifications:boolean;carrier:boolean;operational_up:boolean;attachments:string[];learned_count:number;counters:Record<string,number>};
+type PortLink = {link_id:string;peer_switch_id:string;peer_switch_name:string;peer_port_id:string;peer_port_name:string;speed_mbps:number;admin_up:boolean;stp_state:'forwarding'|'blocking'|'down';stp_blocked:boolean;lldp_neighbor:any|null};
+type Port = {authentication:PortAuthentication;id:string;name:string;alias:string;bridge_port:number;if_index:number;admin_up:boolean;mode:string;shared_partner:boolean;forced_down:boolean;speed:number;mtu:number;pvid:number;admitted:number[];untagged:number[];forbidden:number[];link_notifications:boolean;lldp_mode:'txAndRx'|'txOnly'|'rxOnly'|'disabled';carrier:boolean;operational_up:boolean;attachments:string[];link:PortLink|null;learned_count:number;counters:Record<string,number>};
+type LldpNeighbor = {local_port_id:string;local_port_name:string;local_bridge_port:number;peer_switch_id:string;peer_port_id:string;rem_index:number;chassis_mac:string;port_name:string;port_desc:string;sys_name:string;sys_descr:string;management_ip:string|null};
+type TopologySwitch = {id:string;primary:boolean;name:string;description:string;base_mac:string;management_ip:string|null;effective_management_ip:string|null;lldp_enabled:boolean;sys_object_id:string|null;snmp:any;snmp_status:any;port_count:number;ports_up:number;vlan_count:number;endpoint_count:number;fdb_count:number;lldp_neighbor_count:number;stp_root_switch_id:string;is_stp_root:boolean;revision:number;configuration_revision:number;unsaved:boolean;uptime:number};
+type TopologyLink = {id:string;a_switch_id:string;a_port_id:string;a_switch_name:string;a_port_name:string;b_switch_id:string;b_port_id:string;b_switch_name:string;b_port_name:string;speed_mbps:number;admin_up:boolean;stp_blocked:boolean;label:string;operational_up:boolean;stp_state:'forwarding'|'blocking'|'down';auto_stp_blocked:boolean;lldp_a_sees_b:boolean;lldp_b_sees_a:boolean};
+type TopologyState = {switches:TopologySwitch[];links:TopologyLink[];paused:boolean;simulation_ms:number};
 type AdvanceOperation = {id:string;status:string;start_ms:number;target_ms:number;reached_ms:number;waiting_reason:string|null};
-type State = {configuration_status:{unsaved:boolean;startup_revision:number};radius:any;advance:AdvanceOperation|null;authentication_sessions:AuthSession[];authentication_clients:AuthClient[];revision:number;configuration_revision:number;simulation_ms:number;uptime:number;paused:boolean;ports:Record<string,Port>;endpoints:Record<string,Endpoint>;vlans:Record<string,{vid:number;name:string;fdb_id:number}>;attachments:Record<string,string>;fdb:any[];switch:any;snmp:any;snmp_status:any;credentials:Record<string,any>;groups:Record<string,any>;targets:Record<string,any>;views:Record<string,any>;counters:any;warning:string|null;fixed_ports:{snmp:number|null;coa:number|null}};
+type State = {switch_id:string;configuration_status:{unsaved:boolean;startup_revision:number};radius:any;advance:AdvanceOperation|null;authentication_sessions:AuthSession[];authentication_clients:AuthClient[];lldp_neighbors:LldpNeighbor[];lldp_stats:Record<string,number>;topology_summary:{switch_count:number;link_count:number};revision:number;configuration_revision:number;simulation_ms:number;uptime:number;paused:boolean;ports:Record<string,Port>;endpoints:Record<string,Endpoint>;vlans:Record<string,{vid:number;name:string;fdb_id:number}>;attachments:Record<string,string>;fdb:any[];switch:any;snmp:any;snmp_status:any;credentials:Record<string,any>;groups:Record<string,any>;targets:Record<string,any>;views:Record<string,any>;counters:any;warning:string|null;fixed_ports:{snmp:number|null;coa:number|null}};
 type ManagementAuth = {authenticated:boolean;setup_required?:boolean;csrf_token:string|null;provider:'local-admin'|'local-viewer'|null;role:'admin'|'viewer'|null;permissions:string[];providers?:string[]};
-let state:State, csrf='', page='overview', selected='', events:any[]=[], search='', ready=false;
+let state:State, topology:TopologyState={switches:[],links:[],paused:false,simulation_ms:0}, activeSwitch='default', csrf='', page='overview', selected='', events:any[]=[], search='', ready=false;
 let role:ManagementAuth['role']=null, permissions=new Set<string>(), sessionEpoch=0;
-let quickSetupCredential:string|undefined;
+let quickSetupCredential:string|undefined, quickSetupGroup:string|undefined;
+let snmpSection:'all'|'credentials'|'traps'|'views'='all';
+let selectedPorts=new Set<string>();
+let fieldSeq=0;
+const SPEED_PRESETS:readonly [number,string][]=[[10e6,'10 Mbps'],[100e6,'100 Mbps'],[1e9,'1 Gbps'],[2.5e9,'2.5 Gbps'],[10e9,'10 Gbps'],[25e9,'25 Gbps'],[40e9,'40 Gbps'],[100e9,'100 Gbps']];
+const MIB_CHIPS:readonly {label:string;oids:string[]}[]=[
+  {label:'iso (1)',oids:['1']},
+  {label:'mib-2 (1.3.6.1.2.1)',oids:['1.3.6.1.2.1']},
+  {label:'IF-MIB (.2 / .31)',oids:['1.3.6.1.2.1.2','1.3.6.1.2.1.31']},
+  {label:'BRIDGE-MIB (.17)',oids:['1.3.6.1.2.1.17']},
+  {label:'Q-BRIDGE-MIB (.17.7)',oids:['1.3.6.1.2.1.17.7']},
+  {label:'LLDP-MIB (1.0.8802.1.1.2)',oids:['1.0.8802.1.1.2']},
+];
 const can=(permission:string)=>ready&&permissions.has(permission);
-const readActions=new Set(['nav','select-port','event-port','event-client','event-endpoint','event-latest','event-next','event-previous']);
+const readActions=new Set(['nav','select-port','select-switch','event-port','event-client','event-endpoint','event-latest','event-next','event-previous']);
 const simulationActions=new Set(['pause','resume','advance1','advance','cancel-advance']);
 function actionAllowed(action:string){return action==='logout'?ready:can(action==='export'?'scenario:export':readActions.has(action)?'state:read':action==='viewer-access'?'security:write':simulationActions.has(action)?'simulation:write':'configuration:write');}
-function clearSession(){ready=false;csrf='';role=null;permissions.clear();sessionEpoch++;quickSetupCredential=undefined;dismissForm();app.replaceChildren();}
+function clearSession(){ready=false;csrf='';role=null;permissions.clear();activeSwitch='default';topology={switches:[],links:[],paused:false,simulation_ms:0};selectedPorts.clear();snmpSection='all';sessionEpoch++;quickSetupCredential=undefined;quickSetupGroup=undefined;dismissForm();app.replaceChildren();}
 function acceptSession(auth:ManagementAuth){
   const changed=csrf!==auth.csrf_token||role!==auth.role||JSON.stringify([...permissions])!==JSON.stringify(auth.permissions);
   if(changed){clearSession();csrf=auth.csrf_token??'';role=auth.role;permissions=new Set(auth.permissions);}
@@ -34,17 +51,51 @@ const duration=(ms:number)=>`${Math.floor(ms/3600000).toString().padStart(2,'0')
 const pill=(label:string,style='')=>`<span class="pill ${style}">${esc(label)}</span>`;
 const button=(label:string,action:string,id='',style='')=>!actionAllowed(action)?'':`<button id="control-${esc(action)}-${esc(id||'new')}" class="${style}" data-action="${action}" data-id="${esc(id)}">${label}</button>`;
 const input=(label:string,name:string,value:unknown='',type='text',extra='')=>`<label>${label}<input name="${name}" type="${type}" value="${esc(value)}" ${extra}></label>`;
+const secretInput=(label:string,name:string,extra='',hint='')=>{const id=`sec-${++fieldSeq}`;return `<div class="field-wrap"><label for="${id}">${label}</label><div class="secret-input"><input id="${id}" name="${name}" type="password" value="" ${extra}><button type="button" class="secret-toggle" aria-label="Toggle secret visibility" aria-pressed="false">Show</button></div>${hint?`<small class="field-hint">${hint}</small>`:''}</div>`;};
 const check=(label:string,name:string,value:boolean)=>`<label class="check"><input name="${name}" type="checkbox" ${value?'checked':''}>${label}</label>`;
 const select=(label:string,name:string,options:string)=>`<label>${label}<select name="${name}">${options}</select></label>`;
-const opt=(value:unknown,label:unknown,chosen=false)=>`<option value="${esc(value)}" ${chosen?'selected':''}>${esc(label)}</option>`;
+const opt=(value:unknown,label:unknown,chosen=false,disabled=false)=>`<option value="${esc(value)}" ${chosen?'selected':''} ${disabled?'disabled':''}>${esc(label)}</option>`;
 const blank=(title:string,detail:string,action='')=>`<div class="empty"><div class="empty-icon">⌁</div><h3>${title}</h3><p>${detail}</p>${action}</div>`;
+async function copyText(text:string,message='Copied to clipboard'){
+  try{
+    if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);toast(message);return;}
+  }catch{/* fallback below */}
+  const area=document.createElement('textarea');
+  area.value=text;area.setAttribute('readonly','');area.style.position='fixed';area.style.opacity='0';
+  document.body.append(area);area.select();
+  try{document.execCommand('copy');toast(message);}catch{toast('Copy failed — select and copy manually.',true);}finally{area.remove();}
+}
+function formatSpeed(bps:number){
+  const preset=SPEED_PRESETS.find(([v])=>v===bps);
+  if(preset)return preset[1];
+  if(bps>=1e9)return `${+(bps/1e9).toFixed(2)} Gbit/s`;
+  if(bps>=1e6)return `${+(bps/1e6).toFixed(2)} Mbit/s`;
+  return `${bps.toLocaleString()} bit/s`;
+}
+function generateMac(){
+  const used=new Set<string>([state.switch.base_mac.toLowerCase()]);
+  for(const ep of values(state.endpoints))for(const s of ep.sources)used.add(s.mac.toLowerCase());
+  for(const el of dialog.querySelectorAll<HTMLInputElement>('[name=mac]'))if(el.value)used.add(el.value.trim().toLowerCase());
+  const bytes=new Uint8Array(6);
+  for(let i=0;i<64;i++){
+    crypto.getRandomValues(bytes);
+    bytes[0]=0x02;
+    const mac=[...bytes].map(b=>b.toString(16).padStart(2,'0')).join(':');
+    if(!used.has(mac))return mac;
+  }
+  return '02:00:00:00:00:99';
+}
 
+function scopedPath(path:string){
+  if(activeSwitch==='default'||path.startsWith('/auth/')||path.startsWith('/management/')||path.startsWith('/topology')||path.startsWith('/switches')||path.startsWith('/links')||path==='/scenarios/export')return path;
+  return path+(path.includes('?')?'&':'?')+'switch_id='+encodeURIComponent(activeSwitch);
+}
 async function api(path:string,method='GET',data?:unknown){
   if(method!=='GET'&&!path.startsWith('/auth/')){
     const permission=path.startsWith('/management/')?'security:write':path.startsWith('/clock/')?'simulation:write':'configuration:write';
     if(!can(permission))throw Error('Your session does not allow this change.');
   }
-  const epoch=sessionEpoch,response=await fetch('/api/v1'+path,{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:data===undefined?undefined:JSON.stringify(data)});
+  const epoch=sessionEpoch,response=await fetch('/api/v1'+scopedPath(path),{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:data===undefined?undefined:JSON.stringify(data)});
   const json=await response.json();
   if(!response.ok){
     if(response.status===401&&epoch===sessionEpoch&&!path.startsWith('/auth/'))recoverAuthentication();
@@ -59,10 +110,14 @@ function toast(message:string,error=false){const el=document.querySelector<HTMLD
 // never replace state shown after a change.
 let refreshStarted=0,refreshShown=0;
 async function refresh(){
-  const epoch=sessionEpoch,started=++refreshStarted,next=await api('/state'),history=await api('/events?limit=2000');
+  const epoch=sessionEpoch,started=++refreshStarted;
+  let next:State;
+  try{next=await api('/state');}catch(err){if(activeSwitch!=='default'){activeSwitch='default';next=await api('/state');}else throw err;}
+  const [history,topo]=await Promise.all([api('/events?limit=2000'),api('/topology')]);
   if(!ready||epoch!==sessionEpoch||started<refreshShown)return;
-  refreshShown=started;state=next;events=history.events;render();
+  refreshShown=started;state=next;events=history.events;topology=topo;render();
 }
+function primaryRevision(){return topology.switches.find(s=>s.primary)?.configuration_revision??state.configuration_revision;}
 async function write(path:string,method:string,data:any={},revision?:number){
   const current=revision??state.configuration_revision;
   const result=await api(path,method,{...data,expected_configuration_revision:current});
@@ -131,13 +186,18 @@ function render(){
   const anchor=reading?{id:reading.dataset.eventId,top:reading.getBoundingClientRect().top}:undefined;
   const ports=values(state.ports),eps=values(state.endpoints),up=ports.filter(p=>p.operational_up).length;
   if(!state.ports[selected])selected=ports[0]?.id??'';
-  const navigation=[['overview','▦','Switch overview'],['endpoints','◈','Endpoint library'],['vlans','▤','VLANs'],['fdb','≋','MAC address table'],['interfaces','⇄','Interfaces'],['events','◷','Event history'],['snmp','⇆','SNMP'],['radius','◉','RADIUS'],['settings','⚙','Settings']];
-  app.innerHTML=`<div class="shell"><aside class="sidebar"><a class="brand" href="/">▦ <strong>switch<span>lab</span></strong></a><div class="workspace"><span class="live-dot"></span><div>${esc(state.switch.name)}<small>Single-switch workspace</small></div></div><div class="nav-label">WORKSPACE</div><nav>${navigation.map(([id,icon,label])=>`<button id="nav-${id}" data-action="nav" data-id="${id}" aria-current="${page===id?'page':'false'}" class="${page===id?'active':''}"><span>${icon}</span>${label}${id==='endpoints'?`<b>${eps.length}</b>`:''}</button>`).join('')}</nav><div class="sidebar-bottom"><div class="session-role">${role==='viewer'?'Local viewer · Read only':'Local administrator'}</div><div class="mini-status">${pill(state.snmp_status.listener_ready?'SNMP online':'SNMP setup',state.snmp_status.listener_ready?'green':'amber')}<p>Generic switch emulator<br>No Ethernet forwarding</p></div>${button('↗ Export scenario','export')}${button('↙ Import scenario','import')}${button('Sign out','logout')}</div></aside><main><header><div class="breadcrumb">Workspace <span>/</span> ${navigation.find(x=>x[0]===page)?.[2]}</div><div class="header-controls"><div class="top-status"><span class="live-dot"></span> API connected <span class="divider"></span> v0.1.0</div><details id="simulation" ${open?'open':''}><summary id="simulation-summary">Simulation</summary><div class="simulation-panel"><div class="simulation-time"><code>${duration(state.simulation_ms)}</code><span>${state.paused?'Paused':'Running'}</span></div><div class="actions"><button id="simulation-toggle" data-action="${state.paused?'resume':'pause'}" ${state.paused&&state.advance?.status==='waiting'?'disabled':''}>${state.paused?'▶ Resume':'Ⅱ Pause'}</button><button id="simulation-second" data-action="advance1" ${state.advance?.status==='waiting'?'disabled':''}>+1s</button><button id="simulation-advance" data-action="advance" ${state.advance?.status==='waiting'?'disabled':''}>Advance…</button></div>${state.advance?.status==='waiting'?`<div class="advance-progress" role="status"><p>Reached ${duration(state.advance.reached_ms)} / ${duration(state.advance.target_ms)}<small>Waiting for ${esc(state.advance.waiting_reason)}</small></p><button id="simulation-cancel" data-action="cancel-advance" data-id="${esc(state.advance.id)}">Cancel remaining advance</button></div>`:''}</div></details></div></header><div class="page"><div class="page-heading"><div><div class="eyebrow">NETWORK SIMULATION</div><h1>${navigation.find(x=>x[0]===page)?.[2]}</h1></div><div class="configuration-actions"><span id="configuration-status" role="status">${state.configuration_status.unsaved?'Unsaved changes':'Saved'}</span><button id="save-configuration" data-action="save-configuration" ${!state.configuration_status.unsaved?'disabled':''}>Save configuration</button></div></div>
-  ${!state.switch.identity.sys_object_id?`<div class="notice"><span>◉</span><div><strong>SNMP disabled: configure a system object ID</strong><small>Set a system object ID and enable read or write access.</small></div>${button(can('configuration:write')?'Configure SNMP →':'View SNMP →','nav','snmp','text-button')}</div>`:''}
+  for(const pid of [...selectedPorts])if(!state.ports[pid])selectedPorts.delete(pid);
+  const navigation=[['overview','▦','Switch overview'],['topology','☍','Topology'],['endpoints','◈','Endpoint library'],['vlans','▤','VLANs'],['fdb','≋','MAC address table'],['interfaces','⇄','Interfaces'],['events','◷','Event history'],['snmp','⇆','SNMP'],['radius','◉','RADIUS'],['settings','⚙','Settings']];
+  const multiSwitch=topology.switches.length>1;
+  const workspaceBox=multiSwitch
+    ? `<div class="workspace workspace-multi"><span class="live-dot"></span><div class="workspace-select"><select id="active-switch" aria-label="Active switch">${topology.switches.map(sw=>opt(sw.id,`${sw.name}${sw.primary?' (primary)':''}`,sw.id===activeSwitch)).join('')}</select><small>${topology.switches.length} switches · ${topology.links.length} link${topology.links.length===1?'':'s'}</small></div></div>`
+    : `<div class="workspace"><span class="live-dot"></span><div>${esc(state.switch.name)}<small>Single-switch workspace</small></div></div>`;
+  app.innerHTML=`<div class="shell"><aside class="sidebar"><a class="brand" href="/">▦ <strong>switch<span>lab</span></strong></a>${workspaceBox}<div class="nav-label">WORKSPACE</div><nav>${navigation.map(([id,icon,label])=>`<button id="nav-${id}" data-action="nav" data-id="${id}" aria-current="${page===id?'page':'false'}" class="${page===id?'active':''}"><span>${icon}</span>${label}${id==='endpoints'?`<b>${eps.length}</b>`:id==='topology'&&multiSwitch?`<b>${topology.switches.length}</b>`:''}</button>`).join('')}</nav><div class="sidebar-bottom"><div class="session-role">${role==='viewer'?'Local viewer · Read only':'Local administrator'}</div><div class="mini-status">${pill(state.snmp_status.listener_ready?'SNMP online':'SNMP setup',state.snmp_status.listener_ready?'green':'amber')}<p>Generic switch emulator<br>No Ethernet forwarding</p></div>${button('↗ Export scenario','export')}${button('↙ Import scenario','import')}${button('Sign out','logout')}</div></aside><main><header><div class="breadcrumb">Workspace <span>/</span> ${navigation.find(x=>x[0]===page)?.[2]}</div><div class="header-controls"><div class="top-status"><span class="live-dot"></span> API connected <span class="divider"></span> v0.1.0</div><details id="simulation" ${open?'open':''}><summary id="simulation-summary">Simulation</summary><div class="simulation-panel"><div class="simulation-time"><code>${duration(state.simulation_ms)}</code><span>${state.paused?'Paused':'Running'}</span></div><div class="actions"><button id="simulation-toggle" data-action="${state.paused?'resume':'pause'}" ${state.paused&&state.advance?.status==='waiting'?'disabled':''}>${state.paused?'▶ Resume':'Ⅱ Pause'}</button><button id="simulation-second" data-action="advance1" ${state.advance?.status==='waiting'?'disabled':''}>+1s</button><button id="simulation-advance" data-action="advance" ${state.advance?.status==='waiting'?'disabled':''}>Advance…</button></div>${state.advance?.status==='waiting'?`<div class="advance-progress" role="status"><p>Reached ${duration(state.advance.reached_ms)} / ${duration(state.advance.target_ms)}<small>Waiting for ${esc(state.advance.waiting_reason)}</small></p><button id="simulation-cancel" data-action="cancel-advance" data-id="${esc(state.advance.id)}">Cancel remaining advance</button></div>`:''}</div></details></div></header><div class="page"><div class="page-heading"><div><div class="eyebrow">NETWORK SIMULATION</div><h1>${navigation.find(x=>x[0]===page)?.[2]}</h1></div><div class="configuration-actions"><span id="configuration-status" role="status">${state.configuration_status.unsaved?'Unsaved changes':'Saved'}</span><button id="save-configuration" data-action="save-configuration" ${!state.configuration_status.unsaved?'disabled':''}>Save configuration</button><button id="reboot-switch" data-action="reboot-top" class="danger" title="Discard unsaved settings and restore startup configuration">Reboot switch</button></div></div>
+  ${!state.switch.identity.sys_object_id&&page!=='snmp'?`<div class="notice"><span>◉</span><div><strong>SNMP disabled: configure a system object ID</strong><small>Set a system object ID and enable read or write access.</small></div>${button(can('configuration:write')?'Configure SNMP →':'View SNMP →','nav','snmp','text-button')}</div>`:''}
   ${state.snmp_status.documentation_identity?'<div class="notice warning">Documentation-only identity selected. This example value is not an assigned operational identity.</div>':''}
   ${state.warning?`<div class="notice warning">${esc(state.warning)}</div>`:''}
   ${state.counters.notification_drops||state.counters.learning_discards?`<div class="notice warning">Capacity warning: ${state.counters.notification_drops} notifications dropped; ${state.counters.learning_discards} learning attempts rejected.</div>`:''}
-  ${page==='overview'?overview(ports,eps,up):page==='endpoints'?endpoints():page==='vlans'?vlans():page==='fdb'?fdb():page==='interfaces'?interfaces():page==='events'?eventHistory():page==='snmp'?snmpSettings():page==='radius'?radiusSettings():generalSettings()}
+  ${page==='overview'?overview(ports,eps,up):page==='topology'?topologyView():page==='endpoints'?endpoints():page==='vlans'?vlans():page==='fdb'?fdb():page==='interfaces'?interfaces():page==='events'?eventHistory():page==='snmp'?snmpSettings():page==='radius'?radiusSettings():generalSettings()}
   <div class="page-foot"><span><span class="live-dot"></span> State revision ${state.revision}</span><span>Management uptime ${duration(state.uptime*10)}</span></div></div></main></div>`;
   // Literal controls and helper-created controls share the same permission owner.
   for(const control of app.querySelectorAll<HTMLElement>('[data-action]'))if(!actionAllowed(control.dataset.action!))control.remove();
@@ -146,8 +206,77 @@ function render(){
   const row=anchor?document.querySelector<HTMLElement>(`#event-history [data-event-id="${anchor.id}"]`):undefined;
   window.scrollTo(position.x,row?position.y+row.getBoundingClientRect().top-anchor!.top:position.y);
 }
-function overview(ports:Port[],eps:Endpoint[],up:number){const p=state.ports[selected];return `<div class="stats">${[['PORTS UP',`${up}`,`of ${ports.length} configured ports`],['ATTACHED ENDPOINTS',`${Object.keys(state.attachments).length}`,`${eps.length} saved in library`],['LEARNED MAC ADDRESSES',`${state.fdb.length}`,`capacity ${state.switch.fdb_limit.toLocaleString()}`],['CONFIGURED VLANS',`${Object.keys(state.vlans).length}`,`BRIDGE-MIB: VLAN ${state.switch.legacy_vlan}`]].map(([label,v,detail])=>`<div class="stat"><label>${label}</label><strong>${v}</strong><small>${detail}</small></div>`).join('')}</div><div class="overview-columns"><section class="card port-card"><div class="card-head"><div><h2>Port map</h2><p>${ports.length} × configured Ethernet ports</p></div><div class="actions"><span class="legend"><i></i> Up <i class="down"></i> Down</span>${button('+ Add port','new-port')}</div></div><div class="switch-chassis"><div class="chassis-label"><b>${esc(state.switch.name)}</b><span>BRIDGE ${esc(state.switch.base_mac)}</span></div><div class="port-grid">${ports.map(p=>`<button aria-label="Port ${p.bridge_port}, ${p.operational_up?'up':'down'}" data-action="select-port" data-id="${p.id}" class="port ${p.operational_up?'up':''} ${p.forced_down?'fault':''} ${selected===p.id?'selected':''}"><span class="port-number">${String(p.bridge_port).padStart(2,'0')}</span><div class="jack"><i></i><b></b></div><small>${p.mode==='shared'?'SHARED':'DIRECT'}</small></button>`).join('')}</div>${ports.length?'':'<p class="muted">No ports configured. Add a port to connect endpoints.</p>'}<div class="chassis-foot"><span>● SYSTEM</span><span>MANAGEMENT SIMULATION</span><span>${state.paused?'Ⅱ PAUSED':'● RUNNING'}</span></div></div></section>${p?portDetails(p):''}<section class="card"><div class="card-head compact"><h2>Recent activity</h2>${button('View history →','nav','events','text-button')}</div>${events.length?eventTable(events.slice(-4).reverse()):blank('No recent activity','Add an endpoint and attach it to a port.')}</section></div>`;}
-function portDetails(p:Port){const fact=(label:string,value:unknown)=>`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;return `<section class="card port-detail" aria-label="Selected port details"><div class="card-head port-heading"><div><div class="eyebrow">PORT ${String(p.bridge_port).padStart(2,'0')}</div><h2>${esc(p.name)}</h2><div class="port-meta">ifIndex ${p.if_index} · ${p.speed/1e9} Gbit/s · ${p.learned_count} learned MAC address${p.learned_count===1?'':'es'}</div></div><div class="actions">${pill(p.operational_up?'Link up':'Link down',p.operational_up?'green':'')}${button('Configure port','edit-port',p.id)}${button('Delete port','delete-port',p.id,'danger')}</div></div><div class="detail-body"><div class="port-properties"><section class="port-fact-group"><h3>Link</h3><dl>${fact('Admin / carrier',`${p.admin_up?'Enabled':'Disabled'} / ${p.carrier?'Present':'Absent'}`)}${fact('Mode',p.mode)}${p.mode==='shared'?fact('Shared link partner',p.shared_partner?'Present':'Absent'):''}${fact('Forced link fault',p.forced_down?'Active':'Off')}</dl></section><section class="port-fact-group"><h3>Configured VLANs</h3><dl>${fact('Port VLAN ID (PVID)',p.pvid)}${fact('Allowed VLANs (configured)',p.admitted.join(', '))}${fact('Untagged VLANs',p.untagged.join(', ')||'—')}${fact('Forbidden VLANs',p.forbidden.join(', ')||'—')}</dl></section></div><section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3>${button('+ Attach endpoint','attach-port',p.id)}</div>${p.attachments.map(id=>`<div class="attached"><div><b>${esc(state.endpoints[id].name)}</b><small>${state.endpoints[id].sources.length} traffic source${state.endpoints[id].sources.length===1?'':'s'} · ${state.endpoints[id].active?'Traffic enabled':'Traffic disabled'}</small></div><div>${button('Edit','edit-endpoint',id)}${button('Supplicant profiles','supplicants',id)}<button data-action="detach" data-id="${esc(id)}" aria-label="Disconnect ${esc(state.endpoints[id].name)}" ${disconnecting.has(id)?'disabled':''}>Disconnect</button></div></div>`).join('')||'<p class="muted">No endpoint attached.</p>'}</section><section class="port-authentication">${authenticationDetail(p)}</section></div></section>`;}
+function overview(ports:Port[],eps:Endpoint[],up:number){const p=state.ports[selected];return `<div class="stats">${[['PORTS UP',`${up}`,`of ${ports.length} configured ports`],['ATTACHED ENDPOINTS',`${Object.keys(state.attachments).length}`,`${eps.length} saved in library`],['LEARNED MAC ADDRESSES',`${state.fdb.length}`,`capacity ${state.switch.fdb_limit.toLocaleString()}`],['CONFIGURED VLANS',`${Object.keys(state.vlans).length}`,`BRIDGE-MIB: VLAN ${state.switch.legacy_vlan}`]].map(([label,v,detail])=>`<div class="stat"><label>${label}</label><strong>${v}</strong><small>${detail}</small></div>`).join('')}</div><div class="overview-columns"><section class="card port-card"><div class="card-head"><div><h2>Port map</h2><p>${ports.length} × configured Ethernet ports</p></div><div class="actions"><span class="legend"><i></i> Up <i class="down"></i> Down</span>${button('+ Add port','new-port')}</div></div><div class="switch-chassis"><div class="chassis-label"><b>${esc(state.switch.name)}</b><span>BRIDGE ${esc(state.switch.base_mac)}</span></div><div class="port-grid">${ports.map(p=>`<button aria-label="Port ${p.bridge_port}, ${p.operational_up?'up':'down'}" data-action="select-port" data-id="${p.id}" class="port ${p.operational_up?'up':''} ${p.forced_down?'fault':''} ${selected===p.id?'selected':''}"><span class="port-number">${String(p.bridge_port).padStart(2,'0')}</span><div class="jack"><i></i><b></b></div><small>${p.link?(p.link.stp_blocked?'LINK·BLK':'LINK'):p.mode==='shared'?'SHARED':'DIRECT'}</small></button>`).join('')}</div>${ports.length?'':'<p class="muted">No ports configured. Add a port to connect endpoints.</p>'}<div class="chassis-foot"><span>● SYSTEM</span><span>MANAGEMENT SIMULATION</span><span>${state.paused?'Ⅱ PAUSED':'● RUNNING'}</span></div></div></section>${p?portDetails(p):''}<section class="card"><div class="card-head compact"><h2>Recent activity</h2>${button('View history →','nav','events','text-button')}</div>${events.length?eventTable(events.slice(-4).reverse()):blank('No recent activity','Add an endpoint and attach it to a port.')}</section></div>`;}
+function portDetails(p:Port){
+  const fact=(label:string,value:unknown)=>`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
+  const statusPill=p.link
+    ? pill(`Inter-switch link · ${p.link.peer_switch_name}:${p.link.peer_port_name}`,p.link.stp_blocked?'amber':'green')
+    : p.mode==='direct'&&p.attachments.length
+      ? pill(`Occupied · direct (1/1)`,'green')
+      : p.mode==='shared'&&p.attachments.length
+        ? pill(`Shared · ${p.attachments.length} attached`,'green')
+        : pill('Available · no endpoint attached');
+  const quickBar=`<div class="port-quick-bar"><div class="port-quick-status">${statusPill}${p.forced_down?pill('Forced link fault','amber'):''}${!p.admin_up?pill('Admin down'):''}</div><div class="actions">${button(p.admin_up?'Admin down':'Admin up','port-toggle-admin',p.id)}${button(p.forced_down?'Clear link fault':'Force link fault','port-toggle-fault',p.id,p.forced_down?'primary':'')}</div></div>`;
+  const linkSection=p.link
+    ? `<section class="port-attachments"><div class="subsection-head"><h3>Inter-switch link</h3><div class="actions">${button('Edit link','edit-link',p.link.link_id)}${button('Disconnect link','delete-link',p.link.link_id,'danger')}</div></div><div class="attached"><div><b>${esc(p.link.peer_switch_name)} · ${esc(p.link.peer_port_name)}</b><small>${p.link.speed_mbps} Mbps · STP ${esc(p.link.stp_state)}${p.link.lldp_neighbor?` · LLDP: ${esc(p.link.lldp_neighbor.sys_name)} (${esc(p.link.lldp_neighbor.chassis_mac)})`:' · No LLDP neighbor'}</small></div><div>${pill(p.link.stp_state==='forwarding'?'Forwarding':p.link.stp_state==='blocking'?'STP blocked':'Down',p.link.stp_state==='forwarding'?'green':p.link.stp_state==='blocking'?'amber':'')}</div></div></section>`
+    : `<section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3><div class="actions">${button('+ Attach endpoint','attach-port',p.id)}</div></div>${p.attachments.map(id=>`<div class="attached"><div><b>${esc(state.endpoints[id].name)}</b><small>${state.endpoints[id].sources.length} traffic source${state.endpoints[id].sources.length===1?'':'s'} · ${state.endpoints[id].active?'Traffic enabled':'Traffic disabled'}</small></div><div>${button('Edit','edit-endpoint',id)}${button('Supplicant profiles','supplicants',id)}<button data-action="detach" data-id="${esc(id)}" aria-label="Disconnect ${esc(state.endpoints[id].name)}" ${disconnecting.has(id)?'disabled':''}>Disconnect</button></div></div>`).join('')||'<p class="muted">No endpoint attached.</p>'}</section>`;
+  return `<section class="card port-detail" aria-label="Selected port details"><div class="card-head port-heading"><div><div class="eyebrow">PORT ${String(p.bridge_port).padStart(2,'0')}</div><h2>${esc(p.name)}</h2><div class="port-meta">ifIndex ${p.if_index} · ${formatSpeed(p.speed)} · ${p.learned_count} learned MAC address${p.learned_count===1?'':'es'}</div></div><div class="actions">${pill(p.operational_up?'Link up':'Link down',p.operational_up?'green':'')}${button('Configure port','edit-port',p.id)}${button('Delete port','delete-port',p.id,'danger')}</div></div><div class="detail-body">${quickBar}<div class="port-properties"><section class="port-fact-group"><h3>Link</h3><dl>${fact('Admin / carrier',`${p.admin_up?'Enabled':'Disabled'} / ${p.carrier?'Present':'Absent'}`)}${fact('Mode',p.link?'Inter-switch link':p.mode)}${p.mode==='shared'&&!p.link?fact('Shared link partner',p.shared_partner?'Present':'Absent'):''}${fact('Forced link fault',p.forced_down?'Active':'Off')}${fact('LLDP mode',state.switch.lldp_enabled?p.lldp_mode:'disabled (switch LLDP off)')}</dl></section><section class="port-fact-group"><h3>Configured VLANs</h3><dl>${fact('Port VLAN ID (PVID)',p.pvid)}${fact('Allowed VLANs (configured)',p.admitted.join(', '))}${fact('Untagged VLANs',p.untagged.join(', ')||'—')}${fact('Forbidden VLANs',p.forbidden.join(', ')||'—')}</dl></section></div>${linkSection}<section class="port-authentication">${authenticationDetail(p)}</section></div></section>`;
+}
+function topologyDiagram(){
+  const sws=topology.switches,links=topology.links;
+  if(!sws.length)return '';
+  const W=760,H=300,cx=W/2,cy=H/2;
+  const pos=new Map<string,{x:number;y:number}>();
+  if(sws.length===1){pos.set(sws[0].id,{x:cx,y:cy});}
+  else if(sws.length===2){pos.set(sws[0].id,{x:210,y:cy});pos.set(sws[1].id,{x:550,y:cy});}
+  else{
+    const rx=260,ry=102;
+    sws.forEach((sw,i)=>{const a=-Math.PI/2+(2*Math.PI*i)/sws.length;pos.set(sw.id,{x:Math.round(cx+rx*Math.cos(a)),y:Math.round(cy+ry*Math.sin(a))});});
+  }
+  const pairCount=new Map<string,number>();
+  const linkSvg=links.map(l=>{
+    const pa=pos.get(l.a_switch_id),pb=pos.get(l.b_switch_id);
+    if(!pa||!pb)return '';
+    const key=[l.a_switch_id,l.b_switch_id].sort().join('\0');
+    const idx=pairCount.get(key)??0;pairCount.set(key,idx+1);
+    const dx=pb.x-pa.x,dy=pb.y-pa.y,len=Math.hypot(dx,dy)||1;
+    const offset=idx===0?0:(idx%2===1?1:-1)*Math.ceil(idx/2)*28;
+    const mx=(pa.x+pb.x)/2+(-dy/len)*offset,my=(pa.y+pb.y)/2+(dx/len)*offset;
+    const color=l.stp_state==='forwarding'?'#5c8d3e':l.stp_state==='blocking'?'#c28e2c':'#b5beb0';
+    const dash=l.stp_state==='forwarding'?'':'stroke-dasharray="6 4"';
+    const tag=`${l.a_port_name} ↔ ${l.b_port_name}${l.stp_state==='blocking'?' (BLK)':l.stp_state==='down'?' (DOWN)':''}`;
+    return `<path d="M ${pa.x} ${pa.y} Q ${mx} ${my} ${pb.x} ${pb.y}" fill="none" stroke="${color}" stroke-width="2.5" ${dash}/><text x="${mx}" y="${my-6}" text-anchor="middle" class="topo-edge-label">${esc(tag)}</text>`;
+  }).join('');
+  const nodeSvg=sws.map(sw=>{
+    const p=pos.get(sw.id)!;
+    const active=sw.id===activeSwitch;
+    const dot=sw.snmp_status.listener_ready?'#6ea544':'#c79a38';
+    const ip=sw.effective_management_ip??sw.snmp.host;
+    return `<g transform="translate(${p.x-78},${p.y-30})"><rect width="156" height="60" rx="8" fill="${active?'#edf5e4':'#ffffff'}" stroke="${active?'#5c8d3e':'#cfd8c8'}" stroke-width="${active?2.2:1.2}"/><circle cx="15" cy="20" r="4.5" fill="${dot}"/><text x="27" y="24" class="topo-node-name">${esc(sw.name.slice(0,18))}</text><text x="14" y="42" class="topo-node-meta">${esc(ip)}:${sw.snmp.port} · ${sw.ports_up}/${sw.port_count} up</text></g>`;
+  }).join('');
+  return `<div class="topology-map-wrap"><svg class="topology-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Virtual switch topology graph">${linkSvg}${nodeSvg}</svg></div>`;
+}
+function topologyView(){
+  const sws=topology.switches,links=topology.links;
+  const snmpReady=sws.filter(s=>s.snmp_status.listener_ready).length;
+  const upLinks=links.filter(l=>l.operational_up).length;
+  const fwdLinks=links.filter(l=>l.stp_state==='forwarding').length;
+  const lldpTotal=sws.reduce((sum,s)=>sum+s.lldp_neighbor_count,0);
+  const neighbors=state.lldp_neighbors??[];
+  const lstats=state.lldp_stats??{inserts:0,deletes:0,last_change:0};
+  return `<div class="stats">${[
+    ['VIRTUAL SWITCHES',`${sws.length}`,sws.length>1?`1 primary + ${sws.length-1} secondary`:'Primary switch only'],
+    ['ACTIVE SNMP LISTENERS',`${snmpReady}`,`of ${sws.length} switch${sws.length===1?'':'es'}`],
+    ['INTER-SWITCH LINKS',`${upLinks}/${links.length}`,`${fwdLinks} forwarding · ${links.filter(l=>l.stp_state==='blocking').length} STP blocked`],
+    ['LLDP ADJACENCIES',`${lldpTotal}`,`${neighbors.length} on active switch`],
+  ].map(([label,v,detail])=>`<div class="stat"><label>${label}</label><strong>${v}</strong><small>${detail}</small></div>`).join('')}</div>
+  <div class="overview-columns">
+  <section id="topology-map" class="card"><div class="card-head"><div><h2>Topology map</h2><p>Green = STP forwarding · Amber dashed = STP blocked (LLDP active) · Gray = down</p></div><div class="actions">${button('+ Add switch','new-switch','','primary')}${button('+ Connect switches','new-link')}</div></div>${topologyDiagram()}</section>
+  <section id="topology-switches" class="card"><div class="card-head"><div><h2>Virtual switches <span class="count">${sws.length}</span></h2><p>Each switch has its own ports, VLANs, FDB, LLDP agent, SNMP engineID/boots, and UDP listen IP:port.</p></div>${button('+ Add switch','new-switch','','primary')}</div><div class="table-wrap"><table><thead><tr><th>Switch</th><th>Base MAC</th><th>Management / SNMP</th><th>SNMP status</th><th>Ports</th><th>FDB / LLDP</th><th></th></tr></thead><tbody>${sws.map(sw=>`<tr><td><b>${esc(sw.name)}</b>${sw.id===activeSwitch?` ${pill('Active','green')}`:''}${sw.primary?` ${pill('Primary')}`:''}${sw.is_stp_root&&links.length?` ${pill('STP root')}`:''}<small><code>${esc(sw.id)}</code>${sw.unsaved?' · Unsaved':''}</small></td><td><code>${esc(sw.base_mac)}</code></td><td><code>${esc(sw.snmp.host)}:${state.fixed_ports.snmp??sw.snmp.port}</code><small>Mgmt IP: ${esc(sw.effective_management_ip??'—')} · LLDP ${sw.lldp_enabled?'on':'off'}</small></td><td>${pill(sw.snmp_status.listener_ready?'Ready':sw.snmp_status.reason,sw.snmp_status.listener_ready?'green':'amber')}<small>${sw.snmp_status.engine_boots?`Boots ${sw.snmp_status.engine_boots}`:''}</small></td><td>${sw.ports_up}/${sw.port_count} up</td><td>${sw.fdb_count} MAC · ${sw.lldp_neighbor_count} LLDP</td><td class="row-actions">${button(sw.id===activeSwitch?'Overview':'Open','select-switch',sw.id)}${button('Reboot','reboot-switch',sw.id)}${sw.primary?'':button('Delete','delete-switch',sw.id,'danger')}</td></tr>`).join('')}</tbody></table></div></section>
+  <section id="topology-links" class="card"><div class="card-head"><div><h2>Inter-switch links <span class="count">${links.length}</span></h2><p>Coupled carrier, bidirectional LLDP-MIB neighbors, VLAN trunk forwarding, and deterministic STP loop protection.</p></div>${button('+ Connect switches','new-link','','primary')}</div>${links.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint A</th><th>Endpoint B</th><th>Speed</th><th>State / STP</th><th>LLDP</th><th></th></tr></thead><tbody>${links.map(l=>`<tr><td><b>${esc(l.a_switch_name)}</b><small>${esc(l.a_port_name)}</small></td><td><b>${esc(l.b_switch_name)}</b><small>${esc(l.b_port_name)}</small></td><td>${l.speed_mbps} Mbps${l.label?`<small>${esc(l.label)}</small>`:''}</td><td>${pill(l.stp_state==='forwarding'?'Forwarding':l.stp_state==='blocking'?(l.auto_stp_blocked?'STP blocked (auto)':'STP blocked (manual)'):'Down',l.stp_state==='forwarding'?'green':l.stp_state==='blocking'?'amber':'')}<small>${l.admin_up?'Link enabled':'Link admin down'}</small></td><td>${pill(l.lldp_a_sees_b&&l.lldp_b_sees_a?'Bidirectional':l.lldp_a_sees_b||l.lldp_b_sees_a?'One-way':'Off',l.lldp_a_sees_b&&l.lldp_b_sees_a?'green':l.lldp_a_sees_b||l.lldp_b_sees_a?'amber':'')}</td><td class="row-actions">${button('Edit','edit-link',l.id)}${button('Disconnect','delete-link',l.id,'danger')}</td></tr>`).join('')}</tbody></table></div>`:blank('No inter-switch links','Add a second virtual switch, then connect two switch ports to simulate LLDP discovery and multi-hop VLAN trunks.',sws.length>1?button('+ Connect switches','new-link','','primary'):button('+ Add switch','new-switch','','primary'))}</section>
+  <section id="topology-lldp" class="card"><div class="card-head"><div><h2>LLDP-MIB neighbors · ${esc(state.switch.name)} <span class="count">${neighbors.length}</span></h2><p><code>1.0.8802.1.1.2</code> · Inserts ${lstats.inserts} · Deletes ${lstats.deletes} · Last change ${lstats.last_change}</p></div></div>${neighbors.length?`<div class="table-wrap"><table><thead><tr><th>Local port</th><th>Remote system</th><th>Remote port</th><th>Remote chassis MAC</th><th>Remote management IP</th></tr></thead><tbody>${neighbors.map(n=>`<tr><td><b>${esc(n.local_port_name)}</b><small>bridgePort ${n.local_bridge_port}</small></td><td><b>${esc(n.sys_name)}</b><small>${esc(n.sys_descr)}</small></td><td>${esc(n.port_name)}<small>${esc(n.port_desc)}</small></td><td><code>${esc(n.chassis_mac)}</code></td><td><code>${esc(n.management_ip??'—')}</code></td></tr>`).join('')}</tbody></table></div>`:'<div class="detail-body"><p class="muted">No active LLDP neighbors on this switch. Connect a link with LLDP enabled on both ports.</p></div>'}</section>
+  </div>`;
+}
 function responseAttributes(response:AccessResponse|null){if(!response)return '';return `<p>RADIUS response: ${esc(response.nas_code===2?'Access-Accept':response.nas_code===3?'Access-Reject':String(response.nas_code))}</p><dl class="facts">${response.attributes.map((a:any)=>`<div><dt>${esc(a.name)}</dt><dd>${a.status==='present'?esc(a.value):esc(a.status)}</dd></div>`).join('')}${response.omitted.map((a:any)=>`<div><dt>${esc(a.name)}</dt><dd>Present × ${esc(a.count)}; value omitted</dd></div>`).join('')}</dl>`;}
 function authenticationHistory(p:Port,mac:string,portEvents:HistoryEvent[]){const rows=portEvents.filter(e=>!e.mac||e.mac===mac).slice(-20).reverse();return `<details id="auth-history-${esc(p.id)}-${esc(mac)}"><summary id="auth-history-toggle-${esc(p.id)}-${esc(mac)}">Authentication history (${rows.length} events)</summary>${eventTable(rows,`client-${p.id}-${mac}`)}</details>`;}
 const accessControlLabel=(value:string)=>({'force-authorized':'Force authorized',auto:'Auto (authentication required)','force-unauthorized':'Force unauthorized'} as Record<string,string>)[value]??value;
@@ -174,14 +303,17 @@ function sourceConditions(e:Endpoint,sessionByPortMac:Map<string,AuthSession>,fi
 function endpoints(){const all=values(state.endpoints),needle=search.toLowerCase(),eps=needle?all.filter(e=>`${e.name} ${e.sources.map(s=>s.mac).join(' ')}`.toLowerCase().includes(needle)):all;const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>();for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}const portSets=new Map(values(state.ports).map(p=>[p.id,{admitted:new Set(p.admitted),forbidden:new Set(p.forbidden)}]));return `<section class="card"><div class="card-head"><div><h2>Endpoint library <span class="count">${all.length}</span></h2></div><div class="actions"><input id="search" placeholder="Search name or MAC…" aria-label="Search endpoints" value="${esc(search)}">${button('+ New endpoint','new-endpoint','','primary')}</div></div>${eps.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Source MAC addresses</th><th>Activity</th><th>Attachment</th><th></th></tr></thead><tbody>${eps.map(e=>`<tr><td><b>${esc(e.name)}</b></td><td>${e.sources.slice(0,3).map(s=>`<div class="source-line"><code>${esc(s.mac)}</code>${pill(s.tag==='untagged'?'untagged':`VLAN ${s.tag}`)}</div>`).join('')||'<span class="muted">No sources</span>'}${e.sources.length>3?`<small>+${e.sources.length-3} more sources</small>`:''}${sourceConditions(e,sessionByPortMac,firstSessionByPort,portSets)}</td><td>${pill(e.active?'Traffic enabled':'Traffic disabled',e.active?'green':'')}</td><td>${can('configuration:write')?(state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'attachment',e.id,'text-button'):button('Attach →','attachment',e.id,'text-button')):state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'event-port',state.attachments[e.id],'text-button'):'Disconnected'}</td><td class="row-actions">${button('Edit','edit-endpoint',e.id)}${button('Supplicant profiles','supplicants',e.id)}${button('Clone','clone',e.id)}${button('×','delete-endpoint',e.id,'danger')}</td></tr>`).join('')}</tbody></table></div>`:blank('No endpoints configured','Create an endpoint with one or more MAC sources, then connect it to a port.',button('+ Create endpoint','new-endpoint','','primary'))}</section>`;}
 function vlans(){const admitted=new Map<number,number[]>(),untagged=new Map<number,number[]>(),forbidden=new Map<number,number[]>(),learned=new Map<number,number>();for(const p of values(state.ports)){for(const vid of p.admitted){const a=admitted.get(vid);if(a)a.push(p.bridge_port);else admitted.set(vid,[p.bridge_port]);}for(const vid of p.untagged){const a=untagged.get(vid);if(a)a.push(p.bridge_port);else untagged.set(vid,[p.bridge_port]);}for(const vid of p.forbidden){const a=forbidden.get(vid);if(a)a.push(p.bridge_port);else forbidden.set(vid,[p.bridge_port]);}}for(const r of state.fdb)learned.set(r.vid,(learned.get(r.vid)??0)+1);return `<section class="card"><div class="card-head"><div><h2>VLAN inventory</h2></div>${button('+ Add VLAN','new-vlan','','primary')}</div><div class="table-wrap"><table><thead><tr><th>VLAN</th><th>Name</th><th>FDB ID</th><th>Member ports (configured)</th><th>Untagged ports</th><th>Forbidden ports</th><th>Learned</th><th></th></tr></thead><tbody>${values(state.vlans).sort((a,b)=>a.vid-b.vid).map(v=>`<tr><td>${pill(String(v.vid),v.vid===1?'green':'')}</td><td><b>${esc(v.name)}</b>${v.vid===1?'<small>Permanent default</small>':''}</td><td><code>${v.fdb_id}</code></td><td>${admitted.get(v.vid)?.join(', ')||'—'}</td><td>${untagged.get(v.vid)?.join(', ')||'—'}</td><td>${forbidden.get(v.vid)?.join(', ')||'—'}</td><td>${learned.get(v.vid)??0}</td><td class="row-actions">${button('Rename','edit-vlan',String(v.vid))}${v.vid!==1?button('Delete','delete-vlan',String(v.vid),'danger'):''}</td></tr>`).join('')}</tbody></table></div></section>`;}
 function fdb(){return `<section class="card"><div class="card-head"><div><h2>MAC address table <span class="count">${state.fdb.length}</span></h2><p>MAC aging time: ${state.switch.aging_seconds}s · BRIDGE-MIB scope: VLAN ${state.switch.legacy_vlan}</p></div>${button('Clear dynamic MAC entries…','clear')}</div>${state.fdb.length?`<div class="table-wrap"><table><thead><tr><th>MAC address</th><th>VID</th><th>FDB ID</th><th>Bridge port</th><th>ifIndex</th><th>Last observed</th><th>Expires in</th></tr></thead><tbody>${[...state.fdb].sort((a,b)=>a.vid-b.vid||a.mac.localeCompare(b.mac)).map(r=>`<tr><td><code>${esc(r.mac)}</code></td><td>${pill(String(r.vid))}</td><td>${r.fdb_id}</td><td>${r.bridge_port}</td><td>${r.if_index}</td><td><code>${duration(r.last_seen_ms)}</code></td><td><code>${(r.remaining_ms/1000).toFixed(1)}s</code></td></tr>`).join('')}</tbody></table></div>`:blank('Waiting for source activity','Enable simulated traffic and attach the endpoint to an up port with an allowed VLAN. Learning starts after its initial delay.',button('Open endpoint library →','nav','endpoints','primary'))}</section>`;}
-function interfaces(){return `<section class="card"><div class="card-head"><div><h2>Interface counters</h2></div></div><div class="table-wrap"><table><thead><tr><th>Interface</th><th>ifIndex / bridge port</th><th>Admin</th><th>Operational</th><th>In octets</th><th>In unicast</th><th>In discards</th><th>Out octets</th></tr></thead><tbody>${values(state.ports).map(p=>`<tr><td>${button(esc(p.name),can('configuration:write')?'edit-port':'event-port',p.id,'text-button')}</td><td><code>${p.if_index} / ${p.bridge_port}</code></td><td>${p.admin_up?'Up':'Down'}</td><td>${pill(p.operational_up?'Up':'Down',p.operational_up?'green':'')}</td><td>${p.counters.in_octets.toLocaleString()}</td><td>${p.counters.in_ucast.toLocaleString()}</td><td>${p.counters.in_discards.toLocaleString()}</td><td>0</td></tr>`).join('')}</tbody></table></div></section>`;}
+function interfaces(){
+  const ports=values(state.ports),writable=can('configuration:write'),allSelected=ports.length>0&&ports.every(p=>selectedPorts.has(p.id));
+  return `<section class="card"><div class="card-head"><div><h2>Interface counters</h2>${writable&&ports.length?`<p>${selectedPorts.size?`${selectedPorts.size} of ${ports.length} ports selected for bulk configuration`:'Select ports to bulk configure VLANs, speed, admin state, or LLDP mode.'}</p>`:''}</div>${writable&&ports.length?`<div class="actions"><button id="bulk-configure-ports" data-action="bulk-ports" class="${selectedPorts.size?'primary':''}" ${selectedPorts.size?'':'disabled'}>Bulk configure ports${selectedPorts.size?` (${selectedPorts.size})`:''}</button></div>`:''}</div><div class="table-wrap"><table><thead><tr>${writable?'<th class="col-check"><input id="select-all-ports" type="checkbox" aria-label="Select all ports" '+(allSelected?'checked':'')+'></th>':''}<th>Interface</th><th>ifIndex / bridge port</th><th>VLANs / Speed</th><th>Admin</th><th>Operational</th><th>In octets</th><th>In unicast</th><th>In discards</th><th>Out octets</th></tr></thead><tbody>${ports.map(p=>`<tr>${writable?`<td class="col-check"><input type="checkbox" class="port-select-cb" data-port-id="${esc(p.id)}" aria-label="Select ${esc(p.name)}" ${selectedPorts.has(p.id)?'checked':''}></td>`:''}<td>${button(esc(p.name),writable?'edit-port':'event-port',p.id,'text-button')}</td><td><code>${p.if_index} / ${p.bridge_port}</code></td><td><code>PVID ${p.pvid}</code>${p.admitted.length>1?` <small>allowed ${esc(p.admitted.join(','))}</small>`:''}<small>${formatSpeed(p.speed)} · LLDP ${esc(p.lldp_mode)}</small></td><td>${p.admin_up?'Up':'Down'}</td><td>${pill(p.operational_up?'Up':'Down',p.operational_up?'green':'')}</td><td>${p.counters.in_octets.toLocaleString()}</td><td>${p.counters.in_ucast.toLocaleString()}</td><td>${p.counters.in_discards.toLocaleString()}</td><td>0</td></tr>`).join('')}</tbody></table></div></section>`;
+}
 type HistoryEvent = {id:number;kind:string;simulation_ms:number;revision?:number;uptime?:number;[key:string]:any};
 const eventCategories=['System','Connectivity','Access','Switching','SNMP'];
 const historyView={category:'',subject:'',text:'',outcome:'',follow:true,ceiling:0,floor:0,page:0,group:true};
 const eventTime=(ms:number)=>`${duration(ms)}.${String(Math.floor(ms%1000)).padStart(3,'0')}`;
 function eventCategory(e:HistoryEvent){
   if(e.kind==='snmp-set'||e.kind==='notification'||e.kind==='coldStart')return 'SNMP';
-  if(['attach','detach','linkUp','linkDown'].includes(e.kind))return 'Connectivity';
+  if(['attach','detach','linkUp','linkDown','lldp-neighbor-add','lldp-neighbor-remove'].includes(e.kind))return 'Connectivity';
   if(/^(authentication|pae)-/.test(e.kind)||['dynamic-coa','dynamic-disconnect','accounting','accounting-warning'].includes(e.kind))return 'Access';
   if(['mac-learn','mac-move','mac-age','fdb-clear','admission-rejected','learning-capacity','invalidated-work'].includes(e.kind))return 'Switching';
   return 'System';
@@ -191,6 +323,7 @@ const eventNames:Record<string,string>={
   'configuration-saved':'Configuration saved','boot':'Switch booted','scenario-import':'Scenario imported',
   'endpoint-created':'Endpoint created','endpoint-edit':'Endpoint updated','endpoint-delete':'Endpoint deleted',
   'attach':'Endpoint connected','detach':'Endpoint disconnected','linkUp':'Link up','linkDown':'Link down',
+  'lldp-neighbor-add':'LLDP neighbor discovered','lldp-neighbor-remove':'LLDP neighbor removed',
   'vlan-create':'VLAN created','vlan-edit':'VLAN settings applied','vlan-delete':'VLAN deleted',
   'mac-learn':'MAC address learned','mac-move':'MAC address moved','mac-age':'MAC address aged out',
   'fdb-clear':'Dynamic MAC entries cleared','admission-rejected':'Traffic not admitted','learning-capacity':'MAC table capacity reached',
@@ -288,6 +421,7 @@ function eventHistory(){
   return `<section class="card" id="event-history"><div class="card-head"><div><h2>Event history</h2><p>${events.length} retained${events.length?` · #${events[0].id}–#${events.at(-1).id}`:''}</p></div><div class="actions"><label class="check"><input id="event-follow" type="checkbox" ${historyView.follow?'checked':''}>Follow</label>${!historyView.follow?button(fresh?`${fresh} new event${fresh===1?'':'s'}`:'Show latest','event-latest'):''}</div></div><div class="event-filters"><label>Category<select id="event-category">${opt('','All categories',!historyView.category)+eventCategories.map(c=>opt(c,c,c===historyView.category)).join('')}</select></label><label>Subject<input id="event-subject" placeholder="Port, endpoint or MAC…" value="${esc(historyView.subject)}"></label><label>Search<input id="event-text" placeholder="Event or reason…" value="${esc(historyView.text)}"></label><label>Outcome<select id="event-outcome">${opt('','All outcomes',!historyView.outcome)+outcomes.map(c=>opt(c,c,c===historyView.outcome)).join('')}</select></label><label class="check"><input id="event-group" type="checkbox" ${historyView.group?'checked':''}>Group repeats</label></div>${!historyView.follow&&events.length&&events[0].id>historyView.floor?'<p role="status" class="event-retention">Earlier events are no longer retained.</p>':''}${eventTable(rows,'history',historyView.group)}<div class="event-pagination"><span>${filtered.length} matching · Page ${historyView.page+1} of ${pages}</span><div class="actions"><button id="event-previous" data-action="event-previous" ${historyView.page===0?'disabled':''}>Newer</button><button id="event-next" data-action="event-next" ${historyView.page===pages-1?'disabled':''}>Older</button></div></div></section>`;
 }
 const defaultAccess=()=>({polling:{enabled:false,view_id:'all',networks:[] as string[]},writing:{enabled:false,view_id:null as string|null,networks:[] as string[]}});
+const defaultViewId=()=>state.views.all?'all':Object.keys(state.views)[0]??null;
 const policyOf=(c:any)=>c?.version==='3'?state.groups[c.group_id]:c;
 const accessMode=(p:any)=>p?.polling.enabled?(p.writing.enabled?'read-write':'read'):(p?.writing.enabled?'write':'none');
 const accessLabel=(p:any)=>({'none':'None (traps only)','read':'Read','read-write':'Read/write','write':'Write only'}[accessMode(p)]!);
@@ -306,17 +440,33 @@ const securityLevels=['noAuthNoPriv','authNoPriv','authPriv'];
 const securityLabels:Record<string,string>={noAuthNoPriv:'No auth or encryption',authNoPriv:'Authenticated plaintext',authPriv:'Auth + encryption'};
 const authProtocols:Record<string,string>={md5:'MD5 (legacy)',sha1:'SHA-1 (legacy)',sha224:'SHA-224',sha256:'SHA-256',sha384:'SHA-384',sha512:'SHA-512'};
 const privProtocols:Record<string,string>={des:'DES (legacy)',aes128:'AES-128',aes192:'AES-192 (extension)',aes256:'AES-256 (extension)'};
+const netSnmpAuth:Record<string,string>={md5:'MD5',sha1:'SHA',sha224:'SHA-224',sha256:'SHA-256',sha384:'SHA-384',sha512:'SHA-512'};
+const netSnmpPriv:Record<string,string>={des:'DES',aes128:'AES',aes192:'AES-192',aes256:'AES-256'};
 const securityOptions=(current:string)=>securityLevels.map(v=>opt(v,`${v} — ${securityLabels[v]}`,v===current)).join('');
 function credentialSecurity(c:any){
   if(c.security_level==='noAuthNoPriv')return securityLabels.noAuthNoPriv;
   const auth=authProtocols[c.auth_protocol??'sha256'];
   return c.security_level==='authPriv'?`${auth} · ${privProtocols[c.priv_protocol??'aes128']}`:`${auth} · No encryption (plaintext)`;
 }
+function snmpTargetSpec(){
+  const raw=state.snmp.host==='0.0.0.0'?(state.switch.management_ip||'127.0.0.1'):state.snmp.host==='::'?'::1':state.snmp.host;
+  const port=state.fixed_ports.snmp??state.snmp.port;
+  return raw.includes(':')?`udp6:[${raw}]:${port}`:(port===161?raw:`${raw}:${port}`);
+}
+function snmpwalkCommand(c:any){
+  const target=snmpTargetSpec();
+  if(c.version==='2c')return `snmpwalk -v2c -c '<COMMUNITY>' ${target} 1.3.6.1.2.1.1`;
+  const parts=['snmpwalk','-v3','-l',c.security_level,'-u',c.username];
+  if(c.security_level!=='noAuthNoPriv')parts.push('-a',netSnmpAuth[c.auth_protocol??'sha256']??'SHA-256','-A',"'<AUTH_PASS>'");
+  if(c.security_level==='authPriv')parts.push('-x',netSnmpPriv[c.priv_protocol??'aes128']??'AES','-X',"'<PRIV_PASS>'");
+  parts.push(target,'1.3.6.1.2.1.1');
+  return parts.join(' ');
+}
 function credentialSection(version:string){
   const users=version==='3',rows=values(state.credentials).filter(c=>c.version===version);
-  return `<section class="card"><div class="card-head"><div><h2>${users?'SNMPv3 users':'SNMPv2c communities'}</h2></div>${button(users?'+ User':'+ Community',users?'user':'credential')}</div><div class="detail-body">${rows.map(c=>`<div class="setting-row"><div><b>${esc(c.label)}</b><small>${users?`${esc(c.username)} · ${esc(credentialSecurity(c))} · `:''}${c.enabled?'enabled':'disabled'}</small><small>${users?`${esc(state.groups[c.group_id]?.label??'No group')} · `:''}${esc(accessLabel(policyOf(c)))}</small></div><div>${button('Edit','credential',c.id)}${button('Delete','delete-credential',c.id,'danger')}</div></div>`).join('')||`<p class="muted">No ${users?'users':'communities'} configured.</p>`}</div></section>`;
+  return `<section class="card"><div class="card-head"><div><h2>${users?'SNMPv3 users':'SNMPv2c communities'}</h2></div>${button(users?'+ User':'+ Community',users?'user':'credential')}</div><div class="detail-body">${rows.map(c=>`<div class="setting-row"><div><b>${esc(c.label)}</b><small>${users?`${esc(c.username)} · ${esc(credentialSecurity(c))} · `:''}${c.enabled?'enabled':'disabled'}</small><small>${users?`${esc(state.groups[c.group_id]?.label??'No group')} · `:''}${esc(accessLabel(policyOf(c)))}</small></div><div class="row-buttons">${c.enabled?`<button type="button" class="copy-btn" data-copy="${esc(snmpwalkCommand(c))}" data-copy-label="${users?'Copied snmpwalk command (replace <AUTH_PASS>/<PRIV_PASS>)':'Copied snmpwalk command (replace <COMMUNITY>)'}" title="${esc(snmpwalkCommand(c))}">Copy snmpwalk</button>`:''}${button('Edit','credential',c.id)}${button('Delete','delete-credential',c.id,'danger')}</div></div>`).join('')||`<p class="muted">No ${users?'users':'communities'} configured.</p>`}</div></section>`;
 }
-function generalSettings(){const s=state.switch;return `<div class="settings-grid"><section class="card"><div class="card-head"><div><h2>Switch settings</h2></div>${button('Edit','switch-settings')}</div><div class="detail-body">${[['System name',s.name],['Contact',s.contact||'—'],['Location',s.location||'—'],['Bridge base MAC',s.base_mac],['MAC aging time',`${s.aging_seconds}s`],['Dynamic FDB capacity',s.fdb_limit]].map(([label,value])=>`<div class="kv"><span>${esc(label)}</span><b>${esc(value)}</b></div>`).join('')}</div></section><section class="card"><div class="card-head"><div><h2>Management reboot</h2><p>Clear dynamic MAC entries, counters and simulation time.</p></div></div><div class="detail-body"><p class="hint">Saved switch settings are restored; clients and attachments are retained.</p>${button('Reboot switch…','reboot','','danger')}</div></section>${can('security:write')?`<section class="card" id="viewer-access"><div class="card-head"><h2>Local viewer access</h2></div><div class="detail-body"><p class="hint">Optional read-only access to this switch.</p>${button('Manage viewer access','viewer-access')}</div></section>`:''}</div>`;}
+function generalSettings(){const s=state.switch;return `<div class="settings-grid"><section class="card"><div class="card-head"><div><h2>Switch settings</h2></div>${button('Edit','switch-settings')}</div><div class="detail-body">${[['System name',s.name],['Contact',s.contact||'—'],['Location',s.location||'—'],['Bridge base MAC',s.base_mac],['Management IP',s.management_ip||'Auto (from SNMP listen IP)'],['LLDP (802.1AB)',s.lldp_enabled?'Enabled':'Disabled'],['MAC aging time',`${s.aging_seconds}s`],['Dynamic FDB capacity',s.fdb_limit]].map(([label,value])=>`<div class="kv"><span>${esc(label)}</span><b>${esc(value)}</b></div>`).join('')}</div></section><section class="card"><div class="card-head"><div><h2>Management reboot</h2><p>Clear dynamic MAC entries, counters and simulation time.</p></div></div><div class="detail-body"><p class="hint">Saved switch settings are restored; clients and attachments are retained.</p>${button('Reboot switch…','reboot','','danger')}</div></section>${can('security:write')?`<section class="card" id="viewer-access"><div class="card-head"><h2>Local viewer access</h2></div><div class="detail-body"><p class="hint">Optional read-only access to this switch.</p>${button('Manage viewer access','viewer-access')}</div></section>`:''}</div>`;}
 async function editViewerAccess(){
   const epoch=sessionEpoch,viewer=await api('/management/viewer');
   if(!can('security:write')||epoch!==sessionEpoch||page!=='settings'||dialog.open)return;
@@ -331,7 +481,52 @@ async function editViewerAccess(){
   enabled.addEventListener('change',required);required();
 }
 
-function snmpSettings(){const s=state.switch;return `<div class="settings-grid">${!state.snmp_status.listener_ready||quickSetupCredential?`<section id="snmp-quick-setup" class="card"><div class="card-head"><div><h2>Quick setup</h2></div>${button('Set up SNMP','quick-setup','','primary')}</div><div class="detail-body"><p class="hint">Sets the system object ID, adds a read-only v2c community, enables the listener and saves the configuration in one step. Use the detailed sections below for SNMPv3, write access or views.</p></div></section>`:''}<section class="card"><div class="card-head"><div><h2>SNMP identity</h2></div>${button('Edit','identity')}</div><div class="detail-body"><div class="kv"><span>System object ID (sysObjectID)</span><code>${esc(s.identity.sys_object_id??'Not configured')}</code></div><div class="kv"><span>Description</span><b>${esc(s.identity.sys_descr)}</b></div><div class="kv"><span>BRIDGE-MIB VLAN</span><b>${s.legacy_vlan}</b></div><div class="kv"><span>Notification queue capacity</span><b>${s.queue_limit}</b></div></div></section><section class="card"><div class="card-head"><div><h2>SNMP service</h2></div>${button('Configure','snmp')}</div><div class="detail-body"><div class="kv"><span>Listener status</span>${pill(listenerStatus(),state.snmp_status.listener_ready?'green':'amber')}</div><div class="kv"><span>Trap transport</span>${pill(state.snmp_status.notifications_ready?'ready':'not ready',state.snmp_status.notifications_ready?'green':'amber')}</div><div class="kv"><span>Listener</span><code>${esc(state.snmp.host)}:${state.fixed_ports.snmp??state.snmp.port}/udp</code></div><div class="kv"><span>Engine ID</span><code>${esc(state.snmp_status.engine_id??'Not initialized')}</code></div><div class="kv"><span>Engine boots</span><b>${state.snmp_status.engine_boots??'—'}</b></div></div></section>${credentialSection('2c')}${credentialSection('3')}<section class="card"><div class="card-head"><div><h2>SNMPv3 groups</h2></div>${button('+ Group','group')}</div><div class="detail-body">${values(state.groups).map(g=>`<div class="setting-row"><div><b>${esc(g.label)}</b><small>${esc(accessLabel(g))} · minimum ${esc(g.minimum_security_level)}</small><small>${values(state.credentials).filter(c=>c.version==='3'&&c.group_id===g.id).length} members</small></div><div>${button('Edit','group',g.id)}${button('Delete','delete-group',g.id,'danger')}</div></div>`).join('')||'<p class="muted">No groups configured.</p>'}</div></section><section class="card"><div class="card-head"><div><h2>Trap destinations</h2></div>${button('+ Destination','target')}</div><div class="detail-body">${values(state.targets).map(t=>`<div class="setting-row"><div><b>${esc(destinationLabel(t))}</b><small>${esc(t.types.join(', '))}</small></div><div>${button('Test','test-target',t.id)}${button('Edit','target',t.id)}${button('×','delete-target',t.id,'danger')}</div></div>`).join('')||'<p class="muted">No trap destinations configured.</p>'}</div></section><section class="card"><div class="card-head"><div><h2>OID views</h2></div>${button('+ View','view')}</div><div class="detail-body">${values(state.views).map(v=>`<div class="setting-row"><div><b>${esc(v.name)}</b><small class="mono">${esc(v.includes.join(', '))}</small></div><div>${button('Edit','view',v.id)}${button('×','delete-view',v.id,'danger')}</div></div>`).join('')}</div></section></div>`;}
+function snmpReadinessBanner(){
+  if(state.snmp_status.listener_ready)return '';
+  const items:string[]=[],fixes:string[]=[];
+  if(!state.switch.identity.sys_object_id){
+    items.push('Configure a system object ID (sysObjectID)');
+    fixes.push(button('Set sysObjectID','readiness-identity','','primary'));
+  }
+  if(!state.snmp.enabled){
+    items.push('Enable the SNMP UDP listener');
+    fixes.push(button('Enable listener','readiness-enable'));
+  }
+  const hasIncoming=values(state.credentials).some(c=>{
+    if(!c.enabled)return false;
+    const p=policyOf(c);
+    if(!p||!(p.polling?.enabled||p.writing?.enabled))return false;
+    if(c.version==='3'&&securityLevels.indexOf(c.security_level)<securityLevels.indexOf(p.minimum_security_level))return false;
+    return true;
+  });
+  if(!hasIncoming){
+    items.push('Add an enabled SNMPv2c community or SNMPv3 user + VACM group with read or write access');
+    fixes.push(button('Add v2c community','readiness-community'));
+    fixes.push(button('Add SNMPv3 user','readiness-user'));
+  }
+  const ordinary=['ready','initializing','credentials_required','set_access_required','identity_required','disabled'];
+  const bindErr=[state.snmp_status.reason,state.snmp_status.writing_reason].find(x=>x&&!ordinary.includes(x));
+  if(bindErr){
+    items.push(`Listener status error: ${bindErr}`);
+    fixes.push(button('Configure listener','readiness-snmp'));
+  }
+  if(!items.length)return '';
+  return `<div id="snmp-readiness-banner" class="notice readiness-banner"><div class="readiness-body"><strong>SNMP listener is not ready yet</strong><ul class="readiness-list">${items.map(i=>`<li>${esc(i)}</li>`).join('')}</ul></div>${fixes.some(Boolean)?`<div class="readiness-actions">${fixes.join('')}</div>`:''}</div>`;
+}
+function snmpSettings(){
+  const s=state.switch;
+  const listenAddr=`${state.snmp.host}:${state.fixed_ports.snmp??state.snmp.port}`;
+  const showCreds=snmpSection==='all'||snmpSection==='credentials';
+  const showTraps=snmpSection==='all'||snmpSection==='traps';
+  const showViews=snmpSection==='all'||snmpSection==='views';
+  const tabs:readonly ['all'|'credentials'|'traps'|'views',string][]=[
+    ['all','All sections'],
+    ['credentials',`Credentials & VACM (${Object.keys(state.credentials).length + Object.keys(state.groups).length})`],
+    ['traps',`Trap destinations (${Object.keys(state.targets).length})`],
+    ['views',`OID views (${Object.keys(state.views).length})`],
+  ];
+  return `${snmpReadinessBanner()}<div class="settings-grid">${!state.snmp_status.listener_ready||quickSetupCredential?`<section id="snmp-quick-setup" class="card span-all"><div class="card-head"><div><h2>Quick setup</h2><p>Configure sysObjectID, SNMPv2c community or SNMPv3 authPriv user + VACM group, enable listener, and save startup-config in one step.</p></div>${button('Set up SNMP','quick-setup','','primary')}</div></section>`:''}<section class="card"><div class="card-head"><div><h2>SNMP identity</h2></div>${button('Edit','identity')}</div><div class="detail-body"><div class="kv"><span>System object ID (sysObjectID)</span><code>${esc(s.identity.sys_object_id??'Not configured')}</code></div><div class="kv"><span>Description</span><b>${esc(s.identity.sys_descr)}</b></div><div class="kv"><span>BRIDGE-MIB VLAN</span><b>${s.legacy_vlan}</b></div><div class="kv"><span>Notification queue capacity</span><b>${s.queue_limit}</b></div></div></section><section class="card"><div class="card-head"><div><h2>SNMP service</h2></div>${button('Configure','snmp')}</div><div class="detail-body"><div class="kv"><span>Listener status</span>${pill(listenerStatus(),state.snmp_status.listener_ready?'green':'amber')}</div><div class="kv"><span>Trap transport</span>${pill(state.snmp_status.notifications_ready?'ready':'not ready',state.snmp_status.notifications_ready?'green':'amber')}</div><div class="kv"><span>Listener</span><span class="copy-inline"><code>${esc(listenAddr)}/udp</code><button type="button" class="copy-btn compact" data-copy="${esc(listenAddr)}" data-copy-label="Copied SNMP listen address" aria-label="Copy listen address">Copy</button></span></div><div class="kv"><span>Engine ID</span><span class="copy-inline"><code>${esc(state.snmp_status.engine_id??'Not initialized')}</code>${state.snmp_status.engine_id?`<button type="button" class="copy-btn compact" data-copy="${esc(state.snmp_status.engine_id)}" data-copy-label="Copied SNMP Engine ID" aria-label="Copy Engine ID">Copy</button>`:''}</span></div><div class="kv"><span>Engine boots</span><b>${state.snmp_status.engine_boots??'—'}</b></div></div></section><div class="snmp-section-bar span-all" role="tablist" aria-label="SNMP sections">${tabs.map(([id,label])=>`<button type="button" role="tab" aria-selected="${snmpSection===id}" data-snmp-tab="${id}" class="tab-pill ${snmpSection===id?'active':''}">${esc(label)}</button>`).join('')}</div>${showCreds?`${credentialSection('2c')}${credentialSection('3')}<section class="card"><div class="card-head"><div><h2>SNMPv3 groups</h2></div>${button('+ Group','group')}</div><div class="detail-body">${values(state.groups).map(g=>`<div class="setting-row"><div><b>${esc(g.label)}</b><small>${esc(accessLabel(g))} · minimum ${esc(g.minimum_security_level)}</small><small>${values(state.credentials).filter(c=>c.version==='3'&&c.group_id===g.id).length} members</small></div><div class="row-buttons">${button('Edit','group',g.id)}${button('Delete','delete-group',g.id,'danger')}</div></div>`).join('')||'<p class="muted">No groups configured.</p>'}</div></section>`:''}${showTraps?`<section class="card"><div class="card-head"><div><h2>Trap destinations</h2></div>${button('+ Destination','target')}</div><div class="detail-body">${values(state.targets).map(t=>`<div class="setting-row"><div><b>${esc(destinationLabel(t))}</b><small>${esc(t.types.join(', '))}</small></div><div class="row-buttons">${button('Test','test-target',t.id)}${button('Edit','target',t.id)}${button('×','delete-target',t.id,'danger')}</div></div>`).join('')||'<p class="muted">No trap destinations configured.</p>'}</div></section>`:''}${showViews?`<section class="card"><div class="card-head"><div><h2>OID views</h2></div>${button('+ View','view')}</div><div class="detail-body">${values(state.views).map(v=>`<div class="setting-row"><div><b>${esc(v.name)}</b><small class="mono">${esc(v.includes.join(', '))}</small></div><div class="row-buttons">${button('Edit','view',v.id)}${button('×','delete-view',v.id,'danger')}</div></div>`).join('')}</div></section>`:''}</div>`;
+}
 
 
 function radiusSettings(){const r=state.radius;return `<div id="radius-config" class="settings-grid radius-config"><section id="radius-access" class="card"><div class="card-head"><div><h2>RADIUS access</h2></div>${button('Settings','radius-settings')}</div><div class="detail-body">${!r.eap_capability.available?`<p class="hint">EAP helper: ${esc(r.eap_capability.reason)}. Requires the managed helper on Linux.</p>`:''}${!r.nas_identity_ready?'<p class="hint warning">The switch name cannot be used as a NAS identifier. Set an explicit 1–253-byte UTF-8 identifier.</p>':''}<section id="radius-servers"><div class="subsection-head"><h3>Authentication servers (${r.servers.length})</h3><div class="actions">${button('+ Server','radius-server')}</div></div>${r.servers.map((s:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(s.label)}</b><small>${esc(s.address)}:${s.port} · ${s.enabled?esc(r.server_status[s.id]?.status??'Not checked'):'Disabled'}</small></div><div>${button('Edit','radius-server',s.id)}${button('Delete','radius-server-delete',s.id,'danger')}</div></div>`).join('')||'<p class="muted">No authentication servers configured.</p>'}</section></div></section><section id="radius-templates" class="card"><div class="card-head"><h2>Supplicant templates (${Object.keys(r.templates).length})</h2><span class="actions">${button('+ Template','radius-template')}</span></div><div class="detail-body">${values<any>(r.templates).map(t=>`<div class="setting-row"><div><b>${esc(t.label)}</b><small>${esc(authenticationMethodLabel(t.profile.method))} · Revision ${t.revision}</small></div><div>${button('Edit','radius-template',t.id)}${button('Delete','radius-template-delete',t.id,'danger')}</div></div>`).join('')}</div></section>${certificateSection()}${radiusServiceSettings()}</div>`;}
@@ -356,42 +551,316 @@ function wireProfileFields(profile:any){const method=dialog.querySelector<HTMLSe
 function editRadiusTemplate(id?:string){const t=id?state.radius.templates[id]:undefined,p=t?.profile;form(t?'Edit supplicant template':'Add supplicant template',`${input('Template label','label',t?.label??'','text','required maxlength="80"')}${select('Supplicant type','method',opt('tls','EAP-TLS',p?.method!=='peap')+opt('peap','PEAP-MSCHAPv2',p?.method==='peap'))}<div id="profile-fields">${supplicantFields(p,p?.method??'tls')}</div><p class="hint">Saving a template affects future copies, not existing clients.</p>`,async (f,commit)=>{await commit('/radius/templates','POST',{...(id?{id}:{}),label:data(f).label,profile:profileData(f)});},'Save changes');wireProfileFields(p);}
 function editSupplicant(eid:string,sid?:string){const e=state.endpoints[eid],s=e.sources.find(s=>s.id===sid)??e.sources[0];if(!s){toast('Add a source to this endpoint first.',true);return;}const profile=s.supplicant;form('Supplicant profiles · '+esc(s.mac),`${select('Traffic source','source_id',e.sources.map(s2=>opt(s2.id,s2.mac,s2.id===s.id)).join(''))}${select('Copy from template (optional)','template_id',opt('','Keep/edit this copy')+values<any>(state.radius.templates).map(t=>opt(t.id,`${t.label} · revision ${t.revision}`)).join(''))}${select('Supplicant type','method',opt('none','No supplicant',!profile)+opt('tls','EAP-TLS',profile?.method==='tls')+opt('peap','PEAP-MSCHAPv2',profile?.method==='peap'))}<div id="profile-fields">${supplicantFields(profile,profile?.method??'none')}</div>${check('Restart authentication after saving','restart',false)}<p class="hint">Save keeps current access. Restart ends the selected client/shared service without bouncing the link. Template copies retain their credentials until changed.</p>`,async (f,commit)=>{const d=data(f);const body:any={source_id:s.id,restart:!!d.restart,profile:d.method==='none'?null:profileData(f)};if(d.template_id&&d.method!=='none')body.template_id=d.template_id;await commit(`/endpoints/${encodeURIComponent(eid)}/supplicant`,'POST',body);},'Save changes');wireProfileFields(profile);dialog.querySelector<HTMLSelectElement>('[name=source_id]')!.addEventListener('change',e2=>{const id=(e2.target as HTMLSelectElement).value;dialog.close();editSupplicant(eid,id);});dialog.querySelector<HTMLSelectElement>('[name=template_id]')!.addEventListener('change',e2=>{const id=(e2.target as HTMLSelectElement).value;const selected=id?state.radius.templates[id].profile:profile;dialog.querySelector<HTMLSelectElement>('[name=method]')!.value=selected?.method??'none';dialog.querySelector('#profile-fields')!.innerHTML=supplicantFields(selected,selected?.method??'none');});}
 function radiusSessionAction(id:string,action:string){const session=state.authentication_sessions.find(s=>s.id===id);if(!session)return;const p=state.ports[session.port_id];form(action==='restart'?'Restart authentication':'Reauthenticate session',`<p>${esc(session.mac)} on ${esc(p.name)}${p.authentication.host_mode==='multi-host'?' supplies the shared service for this port':''}.</p><p>${action==='restart'?'The current service ends and its temporary authorization is removed.':'Still-valid access remains during the renewal.'} Physical carrier is unchanged.</p>`,async (_f,commit)=>{await commit(`/radius/sessions/${encodeURIComponent(id)}`,'POST',{action});},action==='restart'?'Restart authentication':'Reauthenticate');}
-function addPort(){form('Add port',`${input('Name (optional)','name','','text','maxlength="255" placeholder="Automatic Ethernet name"')}<div class="form-grid">${input('Speed (bits/s)','speed',1000000000,'number','min="1" max="400000000000" required')}${input('MTU','mtu',1500,'number','min="64" max="9216" required')}</div>`,async (f,commit)=>{const d=data(f),result=await commit('/ports','POST',{...(d.name?{name:d.name}:{}),speed:Number(d.speed),mtu:Number(d.mtu)});if(result){selected=result.id;page='overview';}return 'Port added';},'Add port');}
+function speedPresetSelect(currentBps:number){
+  const matched=SPEED_PRESETS.some(([v])=>v===currentBps);
+  return select('Link speed preset','speed_preset',SPEED_PRESETS.map(([v,label])=>opt(String(v),label,v===currentBps)).join('')+opt('custom','Custom (bits/s)',!matched));
+}
+function wireSpeedPreset(container:ParentNode){
+  const preset=container.querySelector<HTMLSelectElement>('[name=speed_preset]'),speed=container.querySelector<HTMLInputElement>('[name=speed]');
+  if(!preset||!speed)return;
+  preset.addEventListener('change',()=>{if(preset.value!=='custom')speed.value=preset.value;});
+  speed.addEventListener('input',()=>{const n=Number(speed.value);preset.value=SPEED_PRESETS.some(([v])=>v===n)?String(n):'custom';});
+}
+function addPort(){
+  form('Add port',`${input('Name (optional)','name','','text','maxlength="255" placeholder="Automatic Ethernet name"')}<div class="form-grid">${speedPresetSelect(1000000000)}${input('Speed (bits/s)','speed',1000000000,'number','min="1" max="400000000000" required')}${input('MTU','mtu',1500,'number','min="64" max="9216" required')}</div>`,async (f,commit)=>{const d=data(f),result=await commit('/ports','POST',{...(d.name?{name:d.name}:{}),speed:Number(d.speed),mtu:Number(d.mtu)});if(result){selected=result.id;page='overview';}return 'Port added';},'Add port');
+  wireSpeedPreset(dialog);
+}
 function editPort(id:string){
   const p=state.ports[id];let untaggedEdited=false;
+  const allVlans=values(state.vlans).sort((a,b)=>a.vid-b.vid);
   const parseVlans=(value:FormDataEntryValue)=>String(value).trim()?String(value).split(',').map(x=>Number(x.trim())):[];
-  form(`Configure ${esc(p.name)}`,`<div class="form-grid">${input('Name','name',p.name)}${input('Alias','alias',p.alias)}${select('Attachment mode','mode',opt('direct','Direct · one endpoint',p.mode==='direct')+opt('shared','Shared · explicit partner',p.mode==='shared'))}${select('Port VLAN ID (PVID)','pvid',values(state.vlans).map(v=>opt(v.vid,`${v.vid} · ${v.name}`,p.pvid===v.vid)).join(''))}${input('Allowed VLANs (configured, comma-separated)','admitted',p.admitted.join(', '))}${input('Untagged VLANs (comma-separated, optional)','untagged',p.untagged.join(', '))}${input('Forbidden VLANs (comma-separated, optional)','forbidden',p.forbidden.join(', '))}${input('Speed (bits/s)','speed',p.speed,'number','min="1"')}${input('MTU','mtu',p.mtu,'number','min="64" max="9216"')}</div><div class="form-grid">${select('Port access control','auth_control',opt('force-authorized','Force authorized',p.authentication.control==='force-authorized')+opt('auto','Auto (authentication required)',p.authentication.control==='auto')+opt('force-unauthorized','Force unauthorized',p.authentication.control==='force-unauthorized'))}${select('Authentication method','auth_method',opt('dot1x','802.1X only',p.authentication.method==='dot1x')+opt('mab','MAB only',p.authentication.method==='mab')+opt('dot1x-mab','802.1X with MAB fallback',p.authentication.method==='dot1x-mab'))}${select('Authentication host mode','auth_host_mode',opt('single-host','Single-host',p.authentication.host_mode==='single-host')+opt('multi-auth','Multi-auth (per-MAC authentication)',p.authentication.host_mode==='multi-auth')+opt('multi-host','Multi-host (one authenticated owner)',p.authentication.host_mode==='multi-host'))}</div><div class="checks">${check('MAB fallback after no supplicant response','auth_no_supplicant',p.authentication.fallback_no_supplicant)}${check('MAB fallback after RADIUS Access-Reject','auth_reject',p.authentication.fallback_reject)}${check('Enable port','admin_up',p.admin_up)}${check('Force link down','forced_down',p.forced_down)}${check('Shared link partner present','shared_partner',p.shared_partner)}${check('Send standard link notifications','link_notifications',p.link_notifications)}</div><p class="hint">PVID and untagged VLANs must be allowed; forbidden VLANs cannot be allowed. Changing PVID updates its previous untagged membership unless you edit Untagged VLANs explicitly. Untagged and forbidden lists may be empty.</p>`,async (f,commit)=>{
-    const d=data(f),payload:any={name:d.name,alias:d.alias,mode:d.mode,pvid:Number(d.pvid),admitted:parseVlans(d.admitted),forbidden:parseVlans(d.forbidden),speed:Number(d.speed),mtu:Number(d.mtu),admin_up:!!d.admin_up,forced_down:!!d.forced_down,shared_partner:!!d.shared_partner,link_notifications:!!d.link_notifications,authentication:{control:d.auth_control,method:d.auth_method,host_mode:d.auth_host_mode,fallback_no_supplicant:!!d.auth_no_supplicant,fallback_reject:!!d.auth_reject}};
+  const safeVids=(value:string)=>value.trim()?value.split(',').map(x=>Number(x.trim())).filter(n=>Number.isInteger(n)&&n>=1&&n<=4094):[];
+  form(`Configure ${esc(p.name)}`,`
+    <fieldset class="form-section"><legend>Identity &amp; Link</legend>
+      <div class="form-grid">${input('Name','name',p.name)}${input('Alias','alias',p.alias)}${speedPresetSelect(p.speed)}${input('Speed (bits/s)','speed',p.speed,'number','min="1"')}${input('MTU','mtu',p.mtu,'number','min="64" max="9216"')}</div>
+      <div class="checks">${check('Enable port','admin_up',p.admin_up)}${check('Force link down','forced_down',p.forced_down)}${check('Send standard link notifications','link_notifications',p.link_notifications)}</div>
+    </fieldset>
+    <fieldset class="form-section"><legend>802.1Q VLAN Membership</legend>
+      <div class="vlan-mode-bar" role="group" aria-label="802.1Q VLAN mode"><button type="button" class="mode-btn" data-vlan-mode="access">Access port</button><button type="button" class="mode-btn" data-vlan-mode="trunk">Trunk port</button><button type="button" class="mode-btn" data-vlan-mode="custom">Custom 802.1Q</button></div>
+      <div id="vlan-matrix" class="vlan-matrix"></div>
+      <div class="form-grid vlan-raw-grid">${select('Port VLAN ID (PVID)','pvid',allVlans.map(v=>opt(v.vid,`${v.vid} · ${v.name}`,p.pvid===v.vid)).join(''))}${input('Allowed VLANs (configured, comma-separated)','admitted',p.admitted.join(', '))}${input('Untagged VLANs (comma-separated, optional)','untagged',p.untagged.join(', '))}${input('Forbidden VLANs (comma-separated, optional)','forbidden',p.forbidden.join(', '))}</div>
+      <p class="hint">PVID and untagged VLANs must be allowed; forbidden VLANs cannot be allowed. Changing PVID updates its previous untagged membership unless you edit Untagged VLANs explicitly.</p>
+    </fieldset>
+    <fieldset class="form-section"><legend>LLDP (802.1AB)</legend>
+      <div class="form-grid">${select('LLDP mode','lldp_mode',opt('txAndRx','TX and RX (default)',p.lldp_mode==='txAndRx')+opt('txOnly','TX only',p.lldp_mode==='txOnly')+opt('rxOnly','RX only',p.lldp_mode==='rxOnly')+opt('disabled','Disabled',p.lldp_mode==='disabled'))}</div>
+      ${state.switch.lldp_enabled?'':'<p class="hint">Switch-wide LLDP is currently disabled in Settings.</p>'}
+    </fieldset>
+    <fieldset class="form-section"><legend>Attachment / Link Mode</legend>
+      <div class="form-grid">${select('Attachment mode','mode',opt('direct','Direct · one endpoint',p.mode==='direct')+opt('shared','Shared · explicit partner',p.mode==='shared'))}<div id="port-shared-wrap" class="inline-check-slot">${check('Shared link partner present','shared_partner',p.shared_partner)}</div></div>
+    </fieldset>
+    <fieldset class="form-section"><legend>802.1X / MAB Port Access Control</legend>
+      <div class="form-grid">${select('Port access control','auth_control',opt('force-authorized','Force authorized',p.authentication.control==='force-authorized')+opt('auto','Auto (authentication required)',p.authentication.control==='auto')+opt('force-unauthorized','Force unauthorized',p.authentication.control==='force-unauthorized'))}</div>
+      <p id="port-auth-summary" class="hint">Port admits frames without 802.1X or MAB authentication.</p>
+      <div id="port-auth-details">
+        <div class="form-grid">${select('Authentication method','auth_method',opt('dot1x','802.1X only',p.authentication.method==='dot1x')+opt('mab','MAB only',p.authentication.method==='mab')+opt('dot1x-mab','802.1X with MAB fallback',p.authentication.method==='dot1x-mab'))}${select('Authentication host mode','auth_host_mode',opt('single-host','Single-host',p.authentication.host_mode==='single-host')+opt('multi-auth','Multi-auth (per-MAC authentication)',p.authentication.host_mode==='multi-auth')+opt('multi-host','Multi-host (one authenticated owner)',p.authentication.host_mode==='multi-host'))}</div>
+        <div class="checks">${check('MAB fallback after no supplicant response','auth_no_supplicant',p.authentication.fallback_no_supplicant)}${check('MAB fallback after RADIUS Access-Reject','auth_reject',p.authentication.fallback_reject)}</div>
+      </div>
+    </fieldset>`,async (f,commit)=>{
+    const d=data(f),payload:any={name:d.name,alias:d.alias,mode:d.mode,lldp_mode:d.lldp_mode,pvid:Number(d.pvid),admitted:parseVlans(d.admitted),forbidden:parseVlans(d.forbidden),speed:Number(d.speed),mtu:Number(d.mtu),admin_up:!!d.admin_up,forced_down:!!d.forced_down,shared_partner:!!d.shared_partner,link_notifications:!!d.link_notifications,authentication:{control:d.auth_control,method:d.auth_method,host_mode:d.auth_host_mode,fallback_no_supplicant:!!d.auth_no_supplicant,fallback_reject:!!d.auth_reject}};
     if(untaggedEdited)payload.untagged=parseVlans(d.untagged);
     await commit(`/ports/${id}`,'PATCH',payload);
   });
-  const pvid=dialog.querySelector<HTMLSelectElement>('[name=pvid]')!,untagged=dialog.querySelector<HTMLInputElement>('[name=untagged]')!;
-  untagged.addEventListener('input',()=>{untaggedEdited=true;});
+  wireSpeedPreset(dialog);
+  const pvid=dialog.querySelector<HTMLSelectElement>('[name=pvid]')!,admitted=dialog.querySelector<HTMLInputElement>('[name=admitted]')!,untagged=dialog.querySelector<HTMLInputElement>('[name=untagged]')!,forbidden=dialog.querySelector<HTMLInputElement>('[name=forbidden]')!;
+  const matrix=dialog.querySelector<HTMLDivElement>('#vlan-matrix')!;
+  const modeSel=dialog.querySelector<HTMLSelectElement>('[name=mode]')!,sharedWrap=dialog.querySelector<HTMLElement>('#port-shared-wrap')!;
+  const authControl=dialog.querySelector<HTMLSelectElement>('[name=auth_control]')!,authDetails=dialog.querySelector<HTMLElement>('#port-auth-details')!,authSummary=dialog.querySelector<HTMLElement>('#port-auth-summary')!;
+  const syncVisibility=()=>{
+    sharedWrap.hidden=modeSel.value!=='shared';
+    const forceAuth=authControl.value==='force-authorized';
+    authDetails.hidden=forceAuth;
+    authSummary.hidden=!forceAuth;
+  };
+  modeSel.addEventListener('change',syncVisibility);
+  authControl.addEventListener('change',syncVisibility);
+  syncVisibility();
+  const renderMatrix=()=>{
+    const curPvid=Number(pvid.value),adm=new Set(safeVids(admitted.value)),unt=new Set(safeVids(untagged.value)),forb=new Set(safeVids(forbidden.value));
+    const allVids=allVlans.map(v=>v.vid);
+    const isAccess=adm.size===1&&adm.has(curPvid)&&unt.size===1&&unt.has(curPvid)&&forb.size===0;
+    const isTrunk=allVids.length>1&&allVids.every(v=>adm.has(v))&&unt.size===1&&unt.has(curPvid)&&forb.size===0;
+    const activeMode=isAccess?'access':isTrunk?'trunk':'custom';
+    dialog.querySelectorAll<HTMLButtonElement>('[data-vlan-mode]').forEach(btn=>btn.classList.toggle('active',btn.dataset.vlanMode===activeMode));
+    matrix.innerHTML=`<table class="vlan-matrix-table"><thead><tr><th>VLAN</th><th>PVID</th><th>802.1Q egress / membership</th></tr></thead><tbody>${allVlans.map(v=>{
+      const stateKind=forb.has(v.vid)?'forbidden':adm.has(v.vid)?(unt.has(v.vid)?'untagged':'tagged'):'excluded';
+      const isPvid=v.vid===curPvid;
+      return `<tr data-vid="${v.vid}"><td><b>${v.vid}</b> <span class="muted">${esc(v.name)}</span></td><td><input type="radio" name="_matrix_pvid" value="${v.vid}" aria-label="Set PVID ${v.vid}" ${isPvid?'checked':''}></td><td><div class="seg-group">${(['untagged','tagged','excluded','forbidden'] as const).map(k=>{
+        const lbl={untagged:'Untagged',tagged:'Tagged',excluded:'Excluded',forbidden:'Forbidden'}[k];
+        const blocked=isPvid&&(k==='excluded'||k==='forbidden');
+        return `<button type="button" class="seg-btn ${stateKind===k?'active':''} ${k==='forbidden'&&stateKind===k?'seg-danger':''}" data-vid="${v.vid}" data-vlan-state="${k}" ${blocked?'disabled title="Change PVID before excluding or forbidding this VLAN"':''}>${lbl}</button>`;
+      }).join('')}</div></td></tr>`;
+    }).join('')}</tbody></table>`;
+  };
+  const writeSets=(adm:Set<number>,unt:Set<number>,forb:Set<number>)=>{
+    admitted.value=[...adm].sort((a,b)=>a-b).join(', ');
+    untagged.value=[...unt].sort((a,b)=>a-b).join(', ');
+    forbidden.value=[...forb].sort((a,b)=>a-b).join(', ');
+    untaggedEdited=true;
+    renderMatrix();
+  };
+  dialog.querySelectorAll<HTMLButtonElement>('[data-vlan-mode]').forEach(btn=>btn.addEventListener('click',()=>{
+    const curPvid=Number(pvid.value);
+    if(btn.dataset.vlanMode==='access')writeSets(new Set([curPvid]),new Set([curPvid]),new Set());
+    else if(btn.dataset.vlanMode==='trunk')writeSets(new Set(allVlans.map(v=>v.vid)),new Set([curPvid]),new Set());
+  }));
+  matrix.addEventListener('change',e=>{
+    const radio=(e.target as HTMLElement).closest<HTMLInputElement>('input[name=_matrix_pvid]');
+    if(!radio)return;
+    const prevPvid=Number(pvid.value),nextPvid=Number(radio.value);
+    const adm=new Set(safeVids(admitted.value)),unt=new Set(safeVids(untagged.value)),forb=new Set(safeVids(forbidden.value));
+    pvid.value=String(nextPvid);
+    adm.add(nextPvid);forb.delete(nextPvid);
+    if(unt.has(prevPvid))unt.delete(prevPvid);
+    unt.add(nextPvid);
+    writeSets(adm,unt,forb);
+  });
+  matrix.addEventListener('click',e=>{
+    const btn=(e.target as HTMLElement).closest<HTMLButtonElement>('[data-vlan-state]');
+    if(!btn||btn.disabled)return;
+    const vid=Number(btn.dataset.vid),kind=btn.dataset.vlanState!;
+    const adm=new Set(safeVids(admitted.value)),unt=new Set(safeVids(untagged.value)),forb=new Set(safeVids(forbidden.value));
+    adm.delete(vid);unt.delete(vid);forb.delete(vid);
+    if(kind==='untagged'){adm.add(vid);unt.add(vid);}
+    else if(kind==='tagged'){adm.add(vid);}
+    else if(kind==='forbidden'){forb.add(vid);}
+    writeSets(adm,unt,forb);
+  });
+  untagged.addEventListener('input',()=>{untaggedEdited=true;renderMatrix();});
+  admitted.addEventListener('input',renderMatrix);
+  forbidden.addEventListener('input',renderMatrix);
   pvid.addEventListener('change',()=>{
     if(!untaggedEdited){const next=Number(pvid.value);untagged.value=(next===p.pvid?p.untagged:[...new Set([...p.untagged.filter(v=>v!==p.pvid),next])].sort((a,b)=>a-b)).join(', ');}
+    renderMatrix();
   });
+  renderMatrix();
 }
-function sourceRow(s?:Source){return `<div class="source-row" data-source-id="${esc(s?.id??'')}">${input('MAC address','mac',s?.mac??'','text','required placeholder="02:00:00:00:00:10"')}${input('VLAN tag / untagged','tag',s?.tag??'untagged')}${input('Initial delay (ms)','delay',s?.initial_delay_ms??1000,'number','min="1" required')}${input('Interval (ms)','interval',s?.interval_ms??30000,'number','min="1" required')}${input('Frame size (bytes)','octets',s?.octets??64,'number','min="64" max="9216" required')}<button type="button" class="remove-source danger" aria-label="Remove source">×</button></div>`;}
-function editEndpoint(id?:string){const e=id?state.endpoints[id]:undefined;form(e?'Edit endpoint':'Create endpoint',`${input('Display name','name',e?.name??'','text','required maxlength="255"')}${check('Generate simulated traffic','active',e?.active??true)}<div class="section-label">TRAFFIC SOURCES</div><div id="source-rows">${e?e.sources.map(s=>sourceRow(s)).join(''):sourceRow()}</div><button type="button" id="add-source">+ Add source</button><label class="metadata">Metadata (JSON object, optional)<textarea name="metadata" rows="3">${esc(JSON.stringify(e?.metadata??{},null,2))}</textarea></label>`,async (f,commit)=>{const d=data(f);const sources=[...f.querySelectorAll<HTMLElement>('.source-row')].map(row=>{const v=(name:string)=>row.querySelector<HTMLInputElement>(`[name=${name}]`)!.value;const source:any={mac:v('mac'),tag:v('tag')==='untagged'?'untagged':Number(v('tag')),initial_delay_ms:Number(v('delay')),interval_ms:Number(v('interval')),octets:Number(v('octets'))};if(row.dataset.sourceId)source.id=row.dataset.sourceId;return source;});await commit(id?`/endpoints/${id}`:'/endpoints',id?'PATCH':'POST',{name:d.name,active:!!d.active,metadata:JSON.parse(String(d.metadata)),sources});},e?'Save endpoint':'Create endpoint');
+function bulkConfigurePorts(){
+  const ids=[...selectedPorts].filter(id=>!!state.ports[id]);
+  if(!ids.length){toast('Select at least one port first.',true);return;}
+  const allVlans=values(state.vlans).sort((a,b)=>a.vid-b.vid);
+  const names=ids.map(id=>state.ports[id].name);
+  const preview=names.length<=6?names.join(', '):`${names.slice(0,6).join(', ')} + ${names.length-6} more`;
+  form(`Bulk configure ${ids.length} port${ids.length===1?'':'s'}`,`
+    <p class="hint">Updating: <b>${esc(preview)}</b>. Only fields set below will be modified; everything else stays unchanged per port.</p>
+    <div class="form-grid">
+      ${select('Admin state','bulk_admin',opt('','Leave unchanged',true)+opt('up','Admin up (enable)')+opt('down','Admin down (disable)'))}
+      ${select('Forced link fault','bulk_fault',opt('','Leave unchanged',true)+opt('off','Clear link fault')+opt('on','Force link down'))}
+      ${select('Link speed','bulk_speed',opt('','Leave unchanged',true)+SPEED_PRESETS.map(([v,lbl])=>opt(String(v),lbl)).join(''))}
+      ${select('LLDP (802.1AB) mode','bulk_lldp',opt('','Leave unchanged',true)+opt('txAndRx','TX and RX')+opt('txOnly','TX only')+opt('rxOnly','RX only')+opt('disabled','Disabled'))}
+    </div>
+    <fieldset class="form-section"><legend>802.1Q VLAN assignment</legend>
+      ${select('VLAN preset','bulk_vlan_mode',opt('','Leave unchanged',true)+opt('access','Access port (single untagged VLAN)')+opt('trunk','Trunk port (native PVID + allowed VLANs)'))}
+      <div id="bulk-vlan-access" class="form-grid" hidden>${select('Access VLAN (PVID)','bulk_access_vid',allVlans.map(v=>opt(v.vid,`${v.vid} · ${v.name}`,v.vid===1)).join(''))}</div>
+      <div id="bulk-vlan-trunk" class="form-grid" hidden>${select('Native VLAN (PVID, untagged)','bulk_trunk_pvid',allVlans.map(v=>opt(v.vid,`${v.vid} · ${v.name}`,v.vid===1)).join(''))}${input('Allowed VLANs (comma-separated)','bulk_trunk_admitted',allVlans.map(v=>v.vid).join(', '))}</div>
+    </fieldset>`,async (f,commit)=>{
+    const d=data(f),body:any={port_ids:ids};
+    if(d.bulk_admin==='up')body.admin_up=true;
+    else if(d.bulk_admin==='down')body.admin_up=false;
+    if(d.bulk_fault==='on')body.forced_down=true;
+    else if(d.bulk_fault==='off')body.forced_down=false;
+    if(d.bulk_speed)body.speed=Number(d.bulk_speed);
+    if(d.bulk_lldp)body.lldp_mode=d.bulk_lldp;
+    if(d.bulk_vlan_mode==='access'){
+      const vid=Number(d.bulk_access_vid);
+      body.pvid=vid;body.admitted=[vid];body.untagged=[vid];body.forbidden=[];
+    }else if(d.bulk_vlan_mode==='trunk'){
+      const pvidVal=Number(d.bulk_trunk_pvid);
+      const adm=String(d.bulk_trunk_admitted).trim()?String(d.bulk_trunk_admitted).split(',').map(x=>Number(x.trim())):[];
+      if(!adm.includes(pvidVal))adm.push(pvidVal);
+      body.pvid=pvidVal;body.admitted=[...new Set(adm)].sort((a,b)=>a-b);body.untagged=[pvidVal];body.forbidden=[];
+    }
+    if(Object.keys(body).length===1)throw Error('Choose at least one setting to update.');
+    await commit('/ports/bulk','POST',body);
+    selectedPorts.clear();
+    return `Updated ${ids.length} port${ids.length===1?'':'s'}`;
+  },'Apply to selected ports');
+  const vmode=dialog.querySelector<HTMLSelectElement>('[name=bulk_vlan_mode]')!,acc=dialog.querySelector<HTMLElement>('#bulk-vlan-access')!,trk=dialog.querySelector<HTMLElement>('#bulk-vlan-trunk')!;
+  const syncV=()=>{acc.hidden=vmode.value!=='access';trk.hidden=vmode.value!=='trunk';};
+  vmode.addEventListener('change',syncV);syncV();
+}
+function sourceRow(s?:Source){
+  const mid=`mac-${++fieldSeq}`;
+  const allVlans=values(state.vlans).sort((a,b)=>a.vid-b.vid);
+  const tagVal=s?.tag??'untagged';
+  const knownVlan=typeof tagVal==='number'&&allVlans.some(v=>v.vid===tagVal);
+  const isCustom=tagVal!=='untagged'&&!knownVlan;
+  const presetVal=tagVal==='untagged'?'untagged':knownVlan?String(tagVal):'__custom__';
+  return `<div class="source-row" data-source-id="${esc(s?.id??'')}">
+    <div class="mac-field"><label for="${mid}">MAC address</label><div class="mac-input-row"><input id="${mid}" name="mac" type="text" value="${esc(s?.mac??'')}" required placeholder="02:00:00:00:00:10"><button type="button" class="gen-mac" aria-label="Generate MAC" title="Generate locally-administered unicast MAC (02:xx:...)">Gen</button></div></div>
+    <div class="tag-field"><label>VLAN tag<select name="tag_preset">${opt('untagged','Untagged',presetVal==='untagged')}${allVlans.map(v=>opt(String(v.vid),`VLAN ${v.vid} · ${v.name}`,presetVal===String(v.vid))).join('')}${opt('__custom__','Custom VID…',presetVal==='__custom__')}</select></label><input name="tag_custom" type="number" min="1" max="4094" placeholder="VID (1–4094)" value="${isCustom?esc(tagVal):''}" ${isCustom?'':'hidden'}></div>
+    ${input('Initial delay (ms)','delay',s?.initial_delay_ms??1000,'number','min="1" required')}
+    ${input('Interval (ms)','interval',s?.interval_ms??30000,'number','min="1" required')}
+    ${input('Frame size (bytes)','octets',s?.octets??64,'number','min="64" max="9216" required')}
+    <button type="button" class="remove-source danger" aria-label="Remove source">×</button>
+  </div>`;
+}
+function editEndpoint(id?:string,attachPortId?:string){
+  const e=id?state.endpoints[id]:undefined;
+  const attachPort=attachPortId?state.ports[attachPortId]:undefined;
+  const hasMeta=!!(e&&Object.keys(e.metadata??{}).length);
+  const title=e?'Edit endpoint':attachPort?`Create & attach endpoint · ${esc(attachPort.name)}`:'Create endpoint';
+  const submitLabel=e?'Save endpoint':attachPort?'Create & attach endpoint':'Create endpoint';
+  form(title,`${attachPort?`<p class="hint">This endpoint will be attached directly to <b>${esc(attachPort.name)}</b> upon creation.</p>`:''}${input('Display name','name',e?.name??'','text','required maxlength="255"')}${check('Generate simulated traffic','active',e?.active??true)}<div class="section-label">TRAFFIC SOURCES</div><div id="source-rows">${e?e.sources.map(s=>sourceRow(s)).join(''):sourceRow()}</div><button type="button" id="add-source">+ Add source</button><details class="metadata-drawer" ${hasMeta?'open':''}><summary>Optional JSON metadata${hasMeta?` (${Object.keys(e!.metadata).length})`:''}</summary><label class="metadata">Metadata (JSON object, optional)<textarea name="metadata" rows="3">${esc(JSON.stringify(e?.metadata??{},null,2))}</textarea></label></details>`,async (f,commit)=>{
+    const d=data(f);
+    const sources=[...f.querySelectorAll<HTMLElement>('.source-row')].map(row=>{
+      const v=(name:string)=>row.querySelector<HTMLInputElement>(`[name=${name}]`)!.value;
+      const preset=row.querySelector<HTMLSelectElement>('[name=tag_preset]')!.value;
+      const tag=preset==='untagged'?'untagged':preset==='__custom__'?Number(v('tag_custom')):Number(preset);
+      const source:any={mac:v('mac'),tag,initial_delay_ms:Number(v('delay')),interval_ms:Number(v('interval')),octets:Number(v('octets'))};
+      if(row.dataset.sourceId)source.id=row.dataset.sourceId;
+      return source;
+    });
+    const created=await commit(id?`/endpoints/${id}`:'/endpoints',id?'PATCH':'POST',{name:d.name,active:!!d.active,metadata:JSON.parse(String(d.metadata)),sources});
+    if(attachPort&&created?.id){
+      await commit(`/endpoints/${encodeURIComponent(created.id)}/attachment`,'PUT',{port_id:attachPort.id},created.configuration_revision);
+      return `Created and attached to ${attachPort.name}`;
+    }
+  },submitLabel);
   dialog.querySelector('#add-source')!.addEventListener('click',()=>dialog.querySelector('#source-rows')!.insertAdjacentHTML('beforeend',sourceRow()));
 }
-function attachment(id?:string,port?:string){if(!values(state.ports).length){form('Attach endpoint','<p>No ports available. Add a port before connecting an endpoint.</p><button type="button" id="attachment-add-port">Add port</button>',async()=>{},'Connect endpoint');dialog.querySelector<HTMLButtonElement>('[type=submit]')!.disabled=true;dialog.querySelector('#attachment-add-port')!.addEventListener('click',addPort);return;}const eps=values(state.endpoints);if(!eps.length){editEndpoint();return;}form('Attach or move endpoint',`${select('Endpoint','endpoint',eps.map(e=>opt(e.id,e.name,e.id===id)).join(''))}${select('Destination port','port',values(state.ports).map(p=>opt(p.id,`${p.name} · ${p.mode} · ${p.attachments.length} attached`,p.id===(port??state.attachments[id??'']))).join(''))}<p class="hint">Direct ports accept one endpoint.</p>${id&&state.attachments[id]?'<button type="submit" formnovalidate id="detach" class="danger">Disconnect endpoint</button>':''}`,async (f,commit,submitter)=>{if(submitter?.id==='detach'){await commit(`/endpoints/${id}/attachment`,'DELETE');return 'Endpoint disconnected';}const d=data(f);await commit(`/endpoints/${d.endpoint}/attachment`,'PUT',{port_id:d.port});},'Connect endpoint');
+function attachment(id?:string,port?:string){
+  if(!values(state.ports).length){form('Attach endpoint','<p>No ports available. Add a port before connecting an endpoint.</p><button type="button" id="attachment-add-port">Add port</button>',async()=>{},'Connect endpoint');dialog.querySelector<HTMLButtonElement>('[type=submit]')!.disabled=true;dialog.querySelector('#attachment-add-port')!.addEventListener('click',addPort);return;}
+  const eps=values(state.endpoints);
+  if(!eps.length){editEndpoint(undefined,port);return;}
+  const targetPort=port??state.attachments[id??''];
+  const endpointOptions=eps.map(e=>{
+    const cur=state.attachments[e.id];
+    const tag=!cur?'Unattached':cur===targetPort?`On ${state.ports[cur]?.name}`:`On ${state.ports[cur]?.name} — will move`;
+    return opt(e.id,`${e.name} — ${tag}`,e.id===id);
+  }).join('');
+  const portOptions=values(state.ports).map(p=>{
+    if(p.link)return opt(p.id,`${p.name} · Inter-switch link to ${p.link.peer_switch_name} (unavailable)`,false,true);
+    const occ=p.attachments.length?p.mode==='direct'?`Occupied (${state.endpoints[p.attachments[0]]?.name??'1 attached'})`:`${p.attachments.length} attached`:'Available';
+    return opt(p.id,`${p.name} · ${p.mode} · ${occ}`,p.id===targetPort);
+  }).join('');
+  form('Attach or move endpoint',`${select('Endpoint','endpoint',endpointOptions)}${select('Destination port','port',portOptions)}<p class="hint">Direct ports accept one endpoint; inter-switch links cannot accept endpoints.</p><div class="inline-callout"><span>Need a new endpoint for this port?</span><button type="button" id="create-and-attach-btn">+ Create &amp; attach new endpoint</button></div>${id&&state.attachments[id]?'<button type="submit" formnovalidate id="detach" class="danger">Disconnect endpoint</button>':''}`,async (f,commit,submitter)=>{if(submitter?.id==='detach'){await commit(`/endpoints/${id}/attachment`,'DELETE');return 'Endpoint disconnected';}const d=data(f);await commit(`/endpoints/${d.endpoint}/attachment`,'PUT',{port_id:d.port});},'Connect endpoint');
+  dialog.querySelector('#create-and-attach-btn')!.addEventListener('click',()=>{
+    const chosenPort=dialog.querySelector<HTMLSelectElement>('[name=port]')?.value||port;
+    dismissForm();
+    editEndpoint(undefined,chosenPort);
+  });
   const detach=dialog.querySelector('#detach');if(detach){const footer=dialog.querySelector('footer')!;footer.append(detach);footer.style.flexWrap='wrap';} // Connect stays first for implicit Enter; all actions fit narrow dialogs.
 }
-function editSwitchSettings(){const s=state.switch;form('Switch settings',`<div class="form-grid">${input('System name','name',s.name)}${input('Contact','contact',s.contact)}${input('Location','location',s.location)}${input('Bridge base MAC','base_mac',s.base_mac)}${input('MAC aging time (simulation seconds)','aging_seconds',s.aging_seconds,'number','min="10" max="1000000"')}${input('Dynamic FDB capacity','fdb_limit',s.fdb_limit,'number','min="1" max="100000"')}</div>`,async (f,commit)=>{const d=data(f);await commit('/switch','PATCH',{name:d.name,contact:d.contact,location:d.location,base_mac:d.base_mac,aging_seconds:Number(d.aging_seconds),fdb_limit:Number(d.fdb_limit)});});}
-// Quick setup applies changes in order. A retry edits the community created by this dialog.
+function editSwitchSettings(){const s=state.switch;form('Switch settings',`<div class="form-grid">${input('System name','name',s.name)}${input('Contact','contact',s.contact)}${input('Location','location',s.location)}${input('Bridge base MAC','base_mac',s.base_mac)}${input('Management IP (IPv4, optional)','management_ip',s.management_ip??'','text','placeholder="Auto from SNMP listen IP"')}${input('MAC aging time (simulation seconds)','aging_seconds',s.aging_seconds,'number','min="10" max="1000000"')}${input('Dynamic FDB capacity','fdb_limit',s.fdb_limit,'number','min="1" max="100000"')}</div><div class="checks">${check('Enable LLDP (802.1AB)','lldp_enabled',s.lldp_enabled)}</div>`,async (f,commit)=>{const d=data(f);await commit('/switch','PATCH',{name:d.name,contact:d.contact,location:d.location,base_mac:d.base_mac,management_ip:String(d.management_ip).trim()||null,lldp_enabled:!!d.lldp_enabled,aging_seconds:Number(d.aging_seconds),fdb_limit:Number(d.fdb_limit)});});}
+function addSwitch(){
+  const nextNum=topology.switches.length+1;
+  const hasAccess=Object.keys(state.credentials).length>0||!!state.switch.identity.sys_object_id;
+  form('Add virtual switch',`<div class="form-grid">${input('Switch name','name',`Switch ${nextNum}`,'text','required maxlength="255"')}${input('Switch ID (optional)','id','','text','maxlength="64" placeholder="Auto (e.g. sw-2)"')}${input('Initial ports','port_count',8,'number','min="0" max="256" required')}${input('Base MAC (optional)','base_mac','','text','placeholder="Auto unique MAC"')}${input('Management IP (IPv4, optional)','management_ip','','text','placeholder="e.g. 10.0.1.12"')}${input('SNMP listen IP (optional)','snmp_host','','text','placeholder="Defaults to management IP"')}${state.fixed_ports.snmp?`<div class="kv"><span>SNMP UDP port</span><code>${state.fixed_ports.snmp}</code></div>`:input('SNMP UDP port','snmp_port',161,'number','min="1" max="65535"')}${input('System object ID (optional)','sys_object_id','','text','placeholder="Optional numeric OID"')}</div><div class="checks">${check('Enable LLDP (802.1AB)','lldp_enabled',true)}${check('Enable SNMP listener','snmp_enabled',false)}${check(`Copy SNMP access from ${esc(state.switch.name)}`,'copy_access',hasAccess)}</div><p class="hint">In host-network mode (compose.host.yaml), assign each switch a distinct host IP address to listen on UDP 161 simultaneously.</p>`,async (f,commit)=>{
+    const d=data(f),body:any={name:d.name,port_count:Number(d.port_count),lldp_enabled:!!d.lldp_enabled,snmp_enabled:!!d.snmp_enabled};
+    if(String(d.id).trim())body.id=String(d.id).trim();
+    if(String(d.base_mac).trim())body.base_mac=String(d.base_mac).trim();
+    if(String(d.management_ip).trim())body.management_ip=String(d.management_ip).trim();
+    if(String(d.snmp_host).trim())body.snmp_host=String(d.snmp_host).trim();
+    if(!state.fixed_ports.snmp&&d.snmp_port)body.snmp_port=Number(d.snmp_port);
+    if(String(d.sys_object_id).trim())body.sys_object_id=String(d.sys_object_id).trim();
+    if(d.copy_access)body.copy_snmp_access_from=activeSwitch;
+    const result=await commit('/switches','POST',body,primaryRevision());
+    if(result?.id){activeSwitch=result.id;selected='';}
+    return `Added switch ${body.name}`;
+  },'Create switch',primaryRevision());
+}
+async function addLink(){
+  if(topology.switches.length<2){toast('Add at least two switches before creating an inter-switch link.',true);return;}
+  const swStates=new Map<string,State>();
+  const fetched=await Promise.all(topology.switches.map(sw=>api(`/switches/${encodeURIComponent(sw.id)}`)));
+  topology.switches.forEach((sw,i)=>swStates.set(sw.id,fetched[i]));
+  const freePorts=(sid:string)=>{
+    const st=swStates.get(sid);
+    if(!st)return [];
+    return values(st.ports).filter(p=>!p.link&&!p.attachments.length).sort((a,b)=>a.bridge_port-b.bridge_port);
+  };
+  const swOptions=(chosen:string)=>topology.switches.map(sw=>opt(sw.id,`${sw.name} (${sw.id})`,sw.id===chosen)).join('');
+  const portOptions=(sid:string)=>{
+    const free=freePorts(sid);
+    return free.length?free.map(p=>opt(p.id,`${p.name} (PVID ${p.pvid}, allowed ${p.admitted.join(',')})`)).join(''):opt('','No free ports available');
+  };
+  const firstA=topology.switches[0].id,firstB=topology.switches[1].id;
+  form('Connect switches',`<div class="form-grid">${select('Switch A','a_switch_id',swOptions(firstA))}${select('Port A','a_port_id',portOptions(firstA))}${select('Switch B','b_switch_id',swOptions(firstB))}${select('Port B','b_port_id',portOptions(firstB))}${input('Link speed (Mbps)','speed_mbps',1000,'number','min="1" max="400000" required')}${input('Label (optional)','label','','text','maxlength="128" placeholder="e.g. Core-Access trunk"')}</div><div class="checks">${check('Link enabled','admin_up',true)}${check('Manually STP-blocked','stp_blocked',false)}</div><p class="hint">Only ports without attached endpoints or existing links are shown. Ring topologies automatically block redundant paths with STP while keeping LLDP active.</p>`,async (f,commit)=>{
+    const d=data(f);
+    if(!d.a_port_id||!d.b_port_id)throw Error('Select a free port on both switches.');
+    await commit('/links','POST',{a_switch_id:d.a_switch_id,a_port_id:d.a_port_id,b_switch_id:d.b_switch_id,b_port_id:d.b_port_id,speed_mbps:Number(d.speed_mbps),admin_up:!!d.admin_up,stp_blocked:!!d.stp_blocked,label:String(d.label??'')},primaryRevision());
+    return 'Inter-switch link connected';
+  },'Connect link',primaryRevision());
+  const selA=dialog.querySelector<HTMLSelectElement>('[name=a_switch_id]')!,portA=dialog.querySelector<HTMLSelectElement>('[name=a_port_id]')!;
+  const selB=dialog.querySelector<HTMLSelectElement>('[name=b_switch_id]')!,portB=dialog.querySelector<HTMLSelectElement>('[name=b_port_id]')!;
+  selA.addEventListener('change',()=>{portA.innerHTML=portOptions(selA.value);});
+  selB.addEventListener('change',()=>{portB.innerHTML=portOptions(selB.value);});
+}
+function editLink(id:string){
+  const l=topology.links.find(x=>x.id===id);
+  if(!l)return;
+  form(`Edit link · ${esc(l.a_switch_name)} ↔ ${esc(l.b_switch_name)}`,`<p class="hint">${esc(l.a_switch_name)}:${esc(l.a_port_name)} ↔ ${esc(l.b_switch_name)}:${esc(l.b_port_name)}</p><div class="form-grid">${input('Link speed (Mbps)','speed_mbps',l.speed_mbps,'number','min="1" max="400000" required')}${input('Label (optional)','label',l.label,'text','maxlength="128"')}</div><div class="checks">${check('Link enabled','admin_up',l.admin_up)}${check('Manually STP-blocked','stp_blocked',l.stp_blocked)}</div>`,async (f,commit)=>{
+    const d=data(f);
+    await commit(`/links/${encodeURIComponent(id)}`,'PATCH',{speed_mbps:Number(d.speed_mbps),label:String(d.label??''),admin_up:!!d.admin_up,stp_blocked:!!d.stp_blocked},primaryRevision());
+    return 'Link updated';
+  },'Apply',primaryRevision());
+}
+// Quick setup applies changes in order. A retry edits the credential/group created by this dialog.
 function quickSetup(){const s=state.switch;let revision=state.configuration_revision;
   let credentialId=quickSetupCredential&&state.credentials[quickSetupCredential]?quickSetupCredential:undefined;
-  form('Quick SNMP setup',`<div class="form-grid">${input('System object ID (sysObjectID)','oid',s.identity.sys_object_id??'','text','required placeholder="Full numeric OID"')}${input('Read-only community','community','','password','required autocomplete="new-password"')}</div><p class="hint">The system object ID identifies this device to SNMP managers. It must be a full numeric OID under a Private Enterprise Number your organization has registered with IANA, followed by a device number of your choice.</p>`,async (f,commit)=>{
+  let groupId=quickSetupGroup&&state.groups[quickSetupGroup]?quickSetupGroup:undefined;
+  form('Quick SNMP setup',`<div class="form-grid">${select('SNMP protocol','quick_version',opt('2c','SNMPv2c (community string)',true)+opt('3','SNMPv3 (authPriv · SHA-256 / AES-128)',false))}${input('System object ID (sysObjectID)','oid',s.identity.sys_object_id??'','text','required placeholder="Full numeric OID"')}</div><div id="quick-setup-fields" class="form-grid"></div><p class="hint">The system object ID identifies this device to SNMP managers. It must be a full numeric OID under a Private Enterprise Number your organization has registered with IANA, followed by a device number of your choice.</p>`,async (f,commit)=>{
     const d=data(f);
+    const viewId=defaultViewId();
+    if(!viewId)throw Error('Create at least one OID view before running Quick setup.');
     const apply=async(name:string,path:string,method:string,body:unknown)=>{
       try{const result=await commit(path,method,body,revision);if(result)revision=result.configuration_revision;return result;}
       catch(err){throw Error(`${name}: ${(err as Error).message}`);}
     };
     if(!await apply('System object ID','/switch','PATCH',{identity:{sys_descr:s.identity.sys_descr,sys_object_id:String(d.oid).trim()}}))return;
-    const credential=await apply('Community',credentialId?`/snmp/credentials/${encodeURIComponent(credentialId)}`:'/snmp/credentials',credentialId?'PUT':'POST',{label:'Read-only community',version:'2c',community:d.community,enabled:true,polling:{enabled:true,view_id:'all',networks:[]},writing:{enabled:false,view_id:null,networks:[]}});
-    if(!credential)return;
-    quickSetupCredential=credentialId=credential.id;
+    if(d.quick_version==='3'){
+      const rw=d.quick_access==='read-write';
+      const group=await apply('VACM group',groupId?`/snmp/groups/${encodeURIComponent(groupId)}`:'/snmp/groups',groupId?'PUT':'POST',{label:`${d.username} (${rw?'RW':'RO'})`,minimum_security_level:'authPriv',polling:{enabled:true,view_id:viewId,networks:[]},writing:{enabled:rw,view_id:rw?viewId:null,networks:[]}});
+      if(!group)return;
+      quickSetupGroup=groupId=group.id;
+      const credential=await apply('SNMPv3 user',credentialId?`/snmp/credentials/${encodeURIComponent(credentialId)}`:'/snmp/credentials',credentialId?'PUT':'POST',{label:`SNMPv3 ${d.username}`,version:'3',username:d.username,security_level:'authPriv',auth_protocol:'sha256',priv_protocol:'aes128',auth_key:d.auth_key,priv_key:d.priv_key,group_id:groupId,enabled:true});
+      if(!credential)return;
+      quickSetupCredential=credentialId=credential.id;
+    }else{
+      const credential=await apply('Community',credentialId?`/snmp/credentials/${encodeURIComponent(credentialId)}`:'/snmp/credentials',credentialId?'PUT':'POST',{label:'Read-only community',version:'2c',community:d.community,enabled:true,polling:{enabled:true,view_id:viewId,networks:[]},writing:{enabled:false,view_id:null,networks:[]}});
+      if(!credential)return;
+      quickSetupCredential=credentialId=credential.id;
+    }
     if(!await apply('Enable SNMP','/snmp/settings','PATCH',{enabled:true}))return;
     const status=await api('/snmp/status');
     if(!status.ready){
@@ -401,9 +870,18 @@ function quickSetup(){const s=state.switch;let revision=state.configuration_revi
       throw Error(`Enable SNMP: ${message} Nothing was saved to startup configuration.`);
     }
     if(!await apply('Save configuration','/switch/save','POST',{}))return;
-    quickSetupCredential=undefined;
+    quickSetupCredential=undefined;quickSetupGroup=undefined;
     return 'SNMP is set up and saved';
   },'Set up SNMP');
+  const ver=dialog.querySelector<HTMLSelectElement>('[name=quick_version]')!,fields=dialog.querySelector<HTMLDivElement>('#quick-setup-fields')!;
+  const renderQuick=()=>{
+    if(ver.value==='3'){
+      fields.innerHTML=`${input('Username','username','monitor','text','required')}${select('VACM access','quick_access',opt('read','Read-only (all/iso view)',true)+opt('read-write','Read/write (all/iso view)',false))}${secretInput('Authentication passphrase (SHA-256)','auth_key','required minlength="8" autocomplete="new-password"','RFC 3414: ≥ 8 characters')}${secretInput('Privacy passphrase (AES-128)','priv_key','required minlength="8" autocomplete="new-password"','RFC 3414: ≥ 8 characters')}`;
+    }else{
+      fields.innerHTML=secretInput('Read-only community','community','required autocomplete="new-password"');
+    }
+  };
+  ver.addEventListener('change',renderQuick);renderQuick();
 }
 function editIdentity(){const s=state.switch;form('SNMP identity',`<div class="form-grid">${input('System object ID (sysObjectID)','oid',s.identity.sys_object_id??'','text','placeholder="Full numeric OID"')}${input('System description','descr',s.identity.sys_descr)}${select('BRIDGE-MIB VLAN','legacy_vlan',values(state.vlans).map(v=>opt(v.vid,`${v.vid} · ${v.name}`,v.vid===s.legacy_vlan)).join(''))}${input('Notification queue capacity','queue_limit',s.queue_limit,'number','min="1" max="10000"')}</div><p class="hint">Enter a full numeric OID. Leaving it blank disables SNMP listening and trap sends.</p>`,async (f,commit)=>{const d=data(f);await commit('/switch','PATCH',{identity:{sys_descr:d.descr,sys_object_id:d.oid||null},legacy_vlan:Number(d.legacy_vlan),queue_limit:Number(d.queue_limit)});});}
 function credentialData(d:Record<string,FormDataEntryValue>){
@@ -413,7 +891,7 @@ function credentialData(d:Record<string,FormDataEntryValue>){
   return payload;
 }
 function credentialProtocol(container:HTMLElement,version:string,c?:any){
-  if(version==='2c'){container.innerHTML=input('Community','community','','password','autocomplete="new-password"');return;}
+  if(version==='2c'){container.innerHTML=secretInput('Community','community','autocomplete="new-password"',c?'Leave blank to keep saved community string':'');return;}
   container.innerHTML=`${input('Username','username',c?.username??'')}${select('Security level','security_level',securityOptions(c?.security_level??'authPriv'))}<div class="credential-keys"><div data-security="auth" class="form-grid">${select('Authentication algorithm','auth_protocol',Object.entries(authProtocols).map(([v,label])=>opt(v,label,v===(c?.auth_protocol??'sha256'))).join(''))}<div class="credential-secret"></div></div><div data-security="priv" class="form-grid">${select('Encryption algorithm','priv_protocol',Object.entries(privProtocols).map(([v,label])=>opt(v,label,v===(c?.priv_protocol??'aes128'))).join(''))}<div class="credential-secret"></div></div><p class="hint security-warning" role="status"></p></div>`;
   const level=container.querySelector<HTMLSelectElement>('[name=security_level]')!;
   const auth=container.querySelector<HTMLSelectElement>('[name=auth_protocol]')!,priv=container.querySelector<HTMLSelectElement>('[name=priv_protocol]')!;
@@ -432,25 +910,35 @@ function credentialProtocol(container:HTMLElement,version:string,c?:any){
     for(const [use,active,label] of [['auth',level.value!=='noAuthNoPriv','Authentication passphrase'],['priv',level.value==='authPriv','Privacy passphrase']] as const){
       const section=container.querySelector<HTMLElement>(`[data-security=${use}]`)!;
       section.hidden=!active;section.querySelector<HTMLSelectElement>('select')!.disabled=!active;
-      section.querySelector('.credential-secret')!.innerHTML=active?input(label,`${use}_key`,'','password','autocomplete="new-password"'):'';
+      section.querySelector('.credential-secret')!.innerHTML=active?secretInput(label,`${use}_key`,'autocomplete="new-password"',c?'RFC 3414: ≥ 8 chars (blank = unchanged)':'RFC 3414: ≥ 8 characters'):'';
     }
     showWarning();
   };
   auth.addEventListener('change',showWarning);priv.addEventListener('change',showWarning);
   level.addEventListener('change',renderKeys);renderKeys();
 }
-function accessEditor(container:HTMLElement,policy:any){
+function accessEditor(container:HTMLElement,policy:any,initialMode:'none'|'read'|'read-write'|'write'='read'){
   const saved=policy??defaultAccess();
-  container.innerHTML=select('Access','access_mode',['none','read','read-write','write'].map(m=>opt(m,{'none':'None (traps only)','read':'Read','read-write':'Read/write','write':'Write only'}[m],m===accessMode(saved))).join(''))+
+  const preferredView=defaultViewId();
+  const startMode=policy?accessMode(saved):(preferredView?initialMode:'none');
+  container.innerHTML=select('Access','access_mode',['none','read','read-write','write'].map(m=>opt(m,{'none':'None (traps only)','read':'Read','read-write':'Read/write','write':'Write only'}[m],m===startMode)).join(''))+
     (['polling','writing'] as const).map(use=>{
       const p=saved[use],label=use==='polling'?'Read':'Write',views=values(state.views);
-      const options=(use==='writing'?opt('','Select a view',p.view_id===null):'')+(p.view_id!==null&&!views.some(v=>v.id===p.view_id)?opt(p.view_id,'Missing view',true):'')+views.map(v=>opt(v.id,v.name,v.id===p.view_id)).join('');
+      const selectedView=policy?p.view_id:(use==='polling'?(preferredView??p.view_id):null);
+      const options=(use==='writing'?opt('','Select a view',selectedView===null):'')+(selectedView!==null&&!views.some(v=>v.id===selectedView)?opt(selectedView,'Missing view',true):'')+views.map(v=>opt(v.id,v.name,v.id===selectedView)).join('');
       return `<div data-access-section="${use}" class="form-grid">${select(`${label} view`,`${use}_view`,options)}${input(`${label} source networks (optional)`,`${use}_networks`,p.networks.join(', '))}</div>`;
     }).join('')+'<p class="hint">Empty source networks allow any source IP.</p>';
   const mode=container.querySelector<HTMLSelectElement>('[name=access_mode]')!;
+  const writeSel=container.querySelector<HTMLSelectElement>('[name=writing_view]')!;
   const active=(use:string)=>use==='polling'?['read','read-write'].includes(mode.value):['write','read-write'].includes(mode.value);
-  const show=()=>container.querySelectorAll<HTMLElement>('[data-access-section]').forEach(el=>el.style.display=active(el.dataset.accessSection!)?'':'none');
-  mode.addEventListener('change',show);show();
+  const show=(autoSelectWrite=false)=>{
+    if(autoSelectWrite&&active('writing')&&writeSel.value===''){
+      const def=defaultViewId();
+      if(def&&[...writeSel.options].some(o=>o.value===def))writeSel.value=def;
+    }
+    container.querySelectorAll<HTMLElement>('[data-access-section]').forEach(el=>el.style.display=active(el.dataset.accessSection!)?'':'none');
+  };
+  mode.addEventListener('change',()=>show(true));show(false);
   return ()=>{
     const result:any={};
     for(const use of ['polling','writing'] as const){
@@ -460,7 +948,7 @@ function accessEditor(container:HTMLElement,policy:any){
         const value=container.querySelector<HTMLSelectElement>(`[name=${use}_view]`)!.value;
         const view_id=use==='writing'?(value||null):value;
         const networks=container.querySelector<HTMLInputElement>(`[name=${use}_networks]`)!.value.split(',').map(v=>v.trim()).filter(Boolean);
-        if(view_id!==before.view_id)patch.view_id=view_id;
+        if(view_id!==before.view_id||(!policy&&enabled))patch.view_id=view_id;
         if(JSON.stringify(networks)!==JSON.stringify(before.networks))patch.networks=networks;
       }
       if(Object.keys(patch).length)result[use]=patch;
@@ -474,12 +962,31 @@ function editCredential(id?:string,initialVersion='2c'){
   form(c?'Edit credential':initialVersion==='3'?'Add user':'Add community',`${c?`<p>Trap destinations: ${esc(consumers.map(destinationLabel).join(', ')||'none')}.</p>`:''}<div class="form-grid">${input('Label','label',c?.label??'','text','required')}${select('SNMP version','version',opt('2c','v2c',(c?.version??initialVersion)==='2c')+opt('3','v3',(c?.version??initialVersion)==='3'))}</div><div id="credential-protocol" class="form-grid"></div><div id="credential-access"></div>${check('Credential enabled','enabled',c?.enabled??true)}<p class="hint">Blank secret fields preserve existing secrets when editing the same SNMP version.</p>`,async (f,commit)=>{
     const d=data(f),payload:any={...credentialData(d),enabled:!!d.enabled};
     const converting=!!c&&d.version!==c.version;
+    let revision:number|undefined;
+    let createdGroupId:string|undefined;
     if(d.version==='3'){
       const choice=String(d.group_choice);
       if(converting&&choice==='')throw Error('Choose incoming access for the protocol change.');
       if(choice==='keep')payload.access_transfer='keep';
       else if(converting&&choice==='none')payload.access_transfer='none';
-      else{
+      else if(choice==='create:read'||choice==='create:read-write'){
+        const viewId=defaultViewId();
+        if(!viewId)throw Error('Create an OID view before creating a VACM group.');
+        if(!String(d.username??'').trim())throw Error('Username is required for SNMPv3 users.');
+        if((!c||converting)&&d.security_level!=='noAuthNoPriv'&&String(d.auth_key??'').length<8)throw Error('Authentication passphrase must be at least 8 characters (RFC 3414).');
+        if((!c||converting)&&d.security_level==='authPriv'&&String(d.priv_key??'').length<8)throw Error('Privacy passphrase must be at least 8 characters (RFC 3414).');
+        const rw=choice==='create:read-write';
+        const created=await commit('/snmp/groups','POST',{
+          label:`${String(d.label).trim()} (${rw?'RW':'RO'})`,
+          minimum_security_level:d.security_level,
+          polling:{enabled:true,view_id:viewId,networks:[]},
+          writing:{enabled:rw,view_id:rw?viewId:null,networks:[]},
+        },revision);
+        if(!created)return;
+        createdGroupId=created.id;
+        revision=created.configuration_revision;
+        payload.group_id=createdGroupId;
+      }else{
         const group_id=choice==='none'?null:choice.slice(6);
         if(converting||!c||group_id!==c.group_id)payload.group_id=group_id;
       }
@@ -487,19 +994,33 @@ function editCredential(id?:string,initialVersion='2c'){
       if(!d.access_transfer)throw Error('Choose incoming access for the protocol change.');
       payload.access_transfer=d.access_transfer;
     }else Object.assign(payload,readAccess());
-    await commit(id?`/snmp/credentials/${id}`:'/snmp/credentials',id?'PUT':'POST',payload);
+    try{
+      await commit(id?`/snmp/credentials/${id}`:'/snmp/credentials',id?'PUT':'POST',payload,revision);
+    }catch(err){
+      if(createdGroupId&&revision!==undefined){try{await api(`/snmp/groups/${encodeURIComponent(createdGroupId)}`,'DELETE',{expected_configuration_revision:revision});await refresh();}catch{/* best-effort rollback */}}
+      throw err;
+    }
   });
   const protocol=dialog.querySelector<HTMLDivElement>('#credential-protocol')!,version=dialog.querySelector<HTMLSelectElement>('[name=version]')!,access=dialog.querySelector<HTMLDivElement>('#credential-access')!;
   function renderAccess(){
     const converting=!!c&&version.value!==c.version;
     if(version.value==='3'){
-      const selected=converting?'':c?.group_id?`group:${c.group_id}`:'none';
-      access.innerHTML=select('Group','group_choice',(converting?opt('','Choose incoming access',true)+opt('keep','Keep current access (create group)'):'')+opt('none','None (traps only)',selected==='none')+values(state.groups).map(g=>opt(`group:${g.id}`,`${g.label} · ${accessLabel(g)} · minimum ${g.minimum_security_level}`,selected===`group:${g.id}`)).join(''))+'<p class="hint" id="group-profile-hint"></p>';
+      const defView=defaultViewId();
+      const viewName=defView?(state.views[defView]?.name??defView):'';
+      const selected=converting?'':c?(c.group_id?`group:${c.group_id}`:'none'):(defView?'create:read':'none');
+      const inlineCreate=defView?opt('create:read',`Create matching Read-Only group (${viewName} view)`,selected==='create:read')+opt('create:read-write',`Create matching Read-Write group (${viewName} view)`,selected==='create:read-write'):'';
+      access.innerHTML=select('Group','group_choice',(converting?opt('','Choose incoming access',true)+opt('keep','Keep current access (create group)'):'')+inlineCreate+opt('none','None (traps only)',selected==='none')+values(state.groups).map(g=>opt(`group:${g.id}`,`${g.label} · ${accessLabel(g)} · minimum ${g.minimum_security_level}`,selected===`group:${g.id}`)).join(''))+'<p class="hint" id="group-profile-hint"></p>';
       const group=access.querySelector<HTMLSelectElement>('[name=group_choice]')!;
       group.required=converting;
       const hint=()=>{
         const profile=protocol.querySelector<HTMLSelectElement>('[name=security_level]')!.value,g=state.groups[group.value.slice(6)],levels=['noAuthNoPriv','authNoPriv','authPriv'];
-        access.querySelector('#group-profile-hint')!.textContent=g&&levels.indexOf(profile)<levels.indexOf(g.minimum_security_level)?"This user's security level does not meet the group's minimum; incoming management is unavailable.":group.value==='keep'?'Creates a group from the saved community access.':'No group means no incoming access.';
+        const el=access.querySelector('#group-profile-hint')!;
+        if(group.value==='create:read')el.textContent=`Creates a new VACM group with Read access and minimum security level ${profile}.`;
+        else if(group.value==='create:read-write')el.textContent=`Creates a new VACM group with Read/write access and minimum security level ${profile}.`;
+        else if(g&&levels.indexOf(profile)<levels.indexOf(g.minimum_security_level))el.textContent="This user's security level does not meet the group's minimum; incoming management is unavailable.";
+        else if(group.value==='keep')el.textContent='Creates a group from the saved community access.';
+        else if(group.value==='none')el.textContent='No group means no incoming access.';
+        else el.textContent='';
       };
       group.addEventListener('change',hint);protocol.onchange=hint;hint();
     }else{
@@ -507,7 +1028,7 @@ function editCredential(id?:string,initialVersion='2c'){
       if(converting){
         access.innerHTML=select('Incoming access','access_transfer',opt('','Choose incoming access',true)+opt('keep','Keep current access')+opt('none','None (traps only)'))+'<p class="hint">Keeping access copies the group policy into this community. Access can become usable even if the old user did not meet the group minimum.</p>';
         access.querySelector<HTMLSelectElement>('[name=access_transfer]')!.required=true;
-      }else readAccess=accessEditor(access,c);
+      }else readAccess=accessEditor(access,c,'read');
     }
   }
   const renderProtocol=()=>{credentialProtocol(protocol,version.value,c?.version===version.value?c:undefined);renderAccess();};
@@ -548,16 +1069,112 @@ function editTarget(id?:string){
   mode.addEventListener('change',renderChoice);version.addEventListener('change',renderChoice);renderChoice();
 }
 
-app.addEventListener('change',e=>{const el=e.target as HTMLInputElement;if(el.id==='event-follow'){if(el.checked){historyView.follow=true;historyView.page=0;window.scrollTo(0,0);}else historyPause();render();}else if(el.id==='event-group'){historyPause();historyView.group=el.checked;render();}else if(el.id==='event-category'||el.id==='event-outcome'){historyPause();historyView[el.id==='event-category'?'category':'outcome']=el.value;historyView.page=0;render();}});
+function editOidView(id?:string){
+  const v=id?state.views[id]:undefined;
+  form(v?'Edit OID view':'Add OID view',`${input('Name','name',v?.name??'','text','required')}${input('Included numeric OID prefixes (comma-separated)','includes',v?.includes.join(', ')??'1')}<div class="mib-chips-wrap"><span class="field-hint">Quick-add standard MIB subtrees:</span><div class="mib-chips">${MIB_CHIPS.map((c,i)=>`<button type="button" class="chip" data-mib-chip="${i}">${esc(c.label)}</button>`).join('')}</div></div>`,async (f,commit)=>{
+    const d=data(f);
+    await commit(id?`/snmp/views/${id}`:'/snmp/views',id?'PUT':'POST',{...(id?{id}:{}),name:d.name,includes:String(d.includes).split(',').map(x=>x.trim()).filter(Boolean)});
+  });
+  const inp=dialog.querySelector<HTMLInputElement>('[name=includes]')!;
+  const currentList=()=>inp.value.split(',').map(x=>x.trim()).filter(Boolean);
+  const syncChips=()=>{
+    const cur=new Set(currentList());
+    dialog.querySelectorAll<HTMLButtonElement>('[data-mib-chip]').forEach(btn=>{
+      const chip=MIB_CHIPS[Number(btn.dataset.mibChip)];
+      btn.classList.toggle('active',chip.oids.every(o=>cur.has(o)));
+    });
+  };
+  dialog.querySelectorAll<HTMLButtonElement>('[data-mib-chip]').forEach(btn=>btn.addEventListener('click',()=>{
+    const chip=MIB_CHIPS[Number(btn.dataset.mibChip)];
+    let list=currentList();
+    const allPresent=chip.oids.every(o=>list.includes(o));
+    if(allPresent){list=list.filter(o=>!chip.oids.includes(o));}
+    else{
+      if(chip.oids.length===1&&chip.oids[0]==='1'){list=['1'];}
+      else{list=list.filter(o=>o!=='1');for(const o of chip.oids)if(!list.includes(o))list.push(o);}
+    }
+    inp.value=list.join(', ');
+    syncChips();
+  }));
+  inp.addEventListener('input',syncChips);
+  syncChips();
+}
+function recordReferences(action:string,id:string):string[]{
+  if(action==='delete-credential'){
+    return values(state.targets).filter(t=>t.credential_id===id).map(t=>`Trap destination ${destinationLabel(t)}`);
+  }
+  if(action==='delete-group'){
+    return values(state.credentials).filter(c=>c.version==='3'&&c.group_id===id).map(c=>`SNMPv3 user "${c.label}" (${c.username})`);
+  }
+  if(action==='delete-view'){
+    const refs:string[]=[];
+    for(const c of values(state.credentials)){
+      if(c.version!=='2c')continue;
+      const roles:string[]=[];
+      if(c.polling?.enabled&&c.polling.view_id===id)roles.push('Read');
+      if(c.writing?.enabled&&c.writing.view_id===id)roles.push('Write');
+      if(roles.length)refs.push(`SNMPv2c community "${c.label}" (${roles.join('/')} view)`);
+    }
+    for(const g of values(state.groups)){
+      const roles:string[]=[];
+      if(g.polling?.enabled&&g.polling.view_id===id)roles.push('Read');
+      if(g.writing?.enabled&&g.writing.view_id===id)roles.push('Write');
+      if(roles.length)refs.push(`SNMPv3 group "${g.label}" (${roles.join('/')} view)`);
+    }
+    return refs;
+  }
+  if(action==='delete-endpoint'&&state.attachments[id]){
+    const pid=state.attachments[id];
+    return [`Attached to port ${state.ports[pid]?.name??pid}`];
+  }
+  return [];
+}
+function confirmReboot(){
+  const multi=topology.switches.length>1;
+  form(multi?`Reboot ${esc(state.switch.name)}`:'Reboot switch','<p>Discard unsaved switch settings and restore saved configuration. Reset dynamic MAC entries, counters, uptime and source delays. Clients, connections and clock mode are retained.</p>',async (_f,commit)=>{await commit('/switch/reboot','POST',{});return `Rebooted ${state.switch.name}`;},'Reboot switch');
+}
+
+app.addEventListener('change',e=>{const el=e.target as HTMLInputElement;if(el.id==='active-switch'){activeSwitch=el.value;selected='';selectedPorts.clear();void refresh().catch(err=>toast((err as Error).message,true));}else if(el.id==='select-all-ports'){if(el.checked)for(const p of values(state.ports))selectedPorts.add(p.id);else selectedPorts.clear();render();}else if(el.classList.contains('port-select-cb')){const pid=el.dataset.portId!;if(el.checked)selectedPorts.add(pid);else selectedPorts.delete(pid);render();}else if(el.id==='event-follow'){if(el.checked){historyView.follow=true;historyView.page=0;window.scrollTo(0,0);}else historyPause();render();}else if(el.id==='event-group'){historyPause();historyView.group=el.checked;render();}else if(el.id==='event-category'||el.id==='event-outcome'){historyPause();historyView[el.id==='event-category'?'category':'outcome']=el.value;historyView.page=0;render();}});
 app.addEventListener('input',e=>{const el=e.target as HTMLInputElement;if(el.id==='event-subject'||el.id==='event-text'){historyPause();historyView[el.id==='event-subject'?'subject':'text']=el.value;historyView.page=0;const pos=el.selectionStart;render();const next=document.getElementById(el.id) as HTMLInputElement;next.focus();next.setSelectionRange(pos,pos);}});
 app.addEventListener('click',e=>{if(page==='events'&&(e.target as HTMLElement).closest('.event-list summary')){historyPause();const follow=document.querySelector<HTMLInputElement>('#event-follow');if(follow)follow.checked=false;}});
 window.addEventListener('scroll',()=>{if(page==='events'&&historyView.follow&&scrollY>350){historyPause();const follow=document.querySelector<HTMLInputElement>('#event-follow');if(follow)follow.checked=false;}},{passive:true});
 document.addEventListener('click',e=>{if(!simulation()?.contains(e.target as Node))closeSimulation();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&simulation()?.open){e.preventDefault();closeSimulation(true);}});
 app.addEventListener('input',e=>{if((e.target as HTMLElement).id==='search'){search=(e.target as HTMLInputElement).value;const pos=(e.target as HTMLInputElement).selectionStart;render();const el=document.querySelector<HTMLInputElement>('#search')!;el.focus();el.setSelectionRange(pos,pos);}});
-dialog.addEventListener('click',e=>{const target=(e.target as HTMLElement).closest('.remove-source');if(target)target.closest('.source-row')?.remove();});
+dialog.addEventListener('click',e=>{
+  const el=e.target as HTMLElement;
+  const rm=el.closest('.remove-source');if(rm){rm.closest('.source-row')?.remove();return;}
+  const toggle=el.closest<HTMLButtonElement>('.secret-toggle');
+  if(toggle){
+    const inp=toggle.previousElementSibling as HTMLInputElement|null;
+    if(inp){
+      const reveal=inp.type==='password';
+      inp.type=reveal?'text':'password';
+      toggle.textContent=reveal?'Hide':'Show';
+      toggle.setAttribute('aria-pressed',String(reveal));
+    }
+    return;
+  }
+  const gen=el.closest<HTMLButtonElement>('.gen-mac');
+  if(gen){
+    const inp=gen.previousElementSibling as HTMLInputElement|null;
+    if(inp){inp.value=generateMac();inp.dispatchEvent(new Event('input',{bubbles:true}));}
+  }
+});
+dialog.addEventListener('change',e=>{
+  const sel=(e.target as HTMLElement).closest<HTMLSelectElement>('select[name=tag_preset]');
+  if(sel){
+    const custom=sel.closest('.tag-field')?.querySelector<HTMLInputElement>('[name=tag_custom]');
+    if(custom){const show=sel.value==='__custom__';custom.hidden=!show;custom.required=show;if(show&&!custom.value)custom.focus();}
+  }
+});
 dialog.addEventListener('close',()=>{if(ready)void refresh();});
-app.addEventListener('click',async e=>{const target=(e.target as HTMLElement).closest<HTMLElement>('[data-action]');if(!target)return;const a=target.dataset.action!,id=target.dataset.id!;if(!actionAllowed(a)){e.preventDefault();return;}try{
+app.addEventListener('click',async e=>{
+  const copyBtn=(e.target as HTMLElement).closest<HTMLElement>('[data-copy]');
+  if(copyBtn){await copyText(copyBtn.dataset.copy!,copyBtn.dataset.copyLabel);return;}
+  const snmpTab=(e.target as HTMLElement).closest<HTMLElement>('[data-snmp-tab]');
+  if(snmpTab){snmpSection=snmpTab.dataset.snmpTab as any;render();return;}
+  const target=(e.target as HTMLElement).closest<HTMLElement>('[data-action]');if(!target)return;const a=target.dataset.action!,id=target.dataset.id!;if(!actionAllowed(a)){e.preventDefault();return;}try{
   if(a==='nav'){closeSimulation();page=id;search='';render();}
   else if(a==='event-port'){selected=id;page='overview';render();document.querySelector('.port-detail')?.scrollIntoView({block:'start'});}
   else if(a==='event-client'){selected=id;page='overview';render();const row=document.querySelector<HTMLElement>(`[data-client-mac="${CSS.escape(target.dataset.mac??'')}"]`);(row??document.querySelector('.port-detail'))?.scrollIntoView({block:'center'});}
@@ -565,13 +1182,23 @@ app.addEventListener('click',async e=>{const target=(e.target as HTMLElement).cl
   else if(a==='event-latest'){historyView.follow=true;historyView.page=0;window.scrollTo(0,0);render();}
   else if(a==='event-next'||a==='event-previous'){historyPause();historyView.page+=a==='event-next'?1:-1;render();}
   else if(a==='select-port'){selected=id;render();}
+  else if(a==='select-switch'){activeSwitch=id;selected='';selectedPorts.clear();page='overview';await refresh();}
+  else if(a==='new-switch')addSwitch();
+  else if(a==='delete-switch'){const sw=topology.switches.find(x=>x.id===id);if(!sw)return;form(`Delete ${esc(sw.name)}`,`<p>Delete virtual switch <b>${esc(sw.name)}</b> (<code>${esc(sw.id)}</code>) permanently? Any links connected to it will be disconnected and its SNMP listener stopped.</p>`,async (_f,commit)=>{await commit(`/switches/${encodeURIComponent(id)}`,'DELETE',{},primaryRevision());if(activeSwitch===id){activeSwitch='default';selected='';selectedPorts.clear();}return 'Switch deleted';},'Delete switch',primaryRevision());}
+  else if(a==='reboot-switch'){const sw=topology.switches.find(x=>x.id===id);if(!sw)return;form(`Reboot ${esc(sw.name)}`,`<p>Restore saved configuration and reset dynamic MAC entries, counters, uptime, and SNMP boots on <b>${esc(sw.name)}</b> only. Connected peers will refresh link carrier and LLDP.</p>`,async (_f,commit)=>{await commit(`/switches/${encodeURIComponent(id)}/reboot`,'POST',{},sw.configuration_revision);return `Rebooted ${sw.name}`;},'Reboot switch',sw.configuration_revision);}
+  else if(a==='new-link')await addLink();
+  else if(a==='edit-link')editLink(id);
+  else if(a==='delete-link'){const l=topology.links.find(x=>x.id===id);form('Disconnect inter-switch link',`<p>Remove the link between <b>${esc(l?.a_switch_name??'')}</b> (${esc(l?.a_port_name??'')}) and <b>${esc(l?.b_switch_name??'')}</b> (${esc(l?.b_port_name??'')})?</p>`,async (_f,commit)=>{await commit(`/links/${encodeURIComponent(id)}`,'DELETE',{},primaryRevision());return 'Link disconnected';},'Disconnect link',primaryRevision());}
   else if(a==='new-port')addPort();
+  else if(a==='bulk-ports')bulkConfigurePorts();
+  else if(a==='port-toggle-admin'){const p=state.ports[id];if(!p)return;await write(`/ports/${encodeURIComponent(id)}`,'PATCH',{admin_up:!p.admin_up});toast(`${p.name} set to Admin ${!p.admin_up?'Up':'Down'}`);}
+  else if(a==='port-toggle-fault'){const p=state.ports[id];if(!p)return;await write(`/ports/${encodeURIComponent(id)}`,'PATCH',{forced_down:!p.forced_down});toast(`${p.name} forced link fault ${!p.forced_down?'active':'cleared'}`);}
   else if(a==='delete-port'){const p=state.ports[id];form(`Delete ${esc(p.name)}`,`<p>Delete port <b>${esc(p.name)}</b> (ifIndex ${p.if_index}) permanently? Attached endpoints will be disconnected; their library entries, sources and supplicant profiles are kept.</p>`,async (_f,commit)=>{await commit(`/ports/${id}`,'DELETE');return 'Port deleted';},'Delete port');}
   else if(a==='new-endpoint')editEndpoint();else if(a==='edit-endpoint')editEndpoint(id);else if(a==='edit-port')editPort(id);
   else if(a==='attachment')attachment(id);else if(a==='attach-port')attachment(undefined,id);
   else if(a==='detach'){if(disconnecting.has(id))return;disconnecting.add(id);render();try{await write(`/endpoints/${id}/attachment`,'DELETE');toast('Endpoint disconnected');}finally{disconnecting.delete(id);render();}}
   else if(a==='viewer-access')await editViewerAccess();
-  else if(a==='switch-settings')editSwitchSettings();else if(a==='identity')editIdentity();else if(a==='quick-setup')quickSetup();else if(a==='credential')editCredential(id||undefined);else if(a==='user')editCredential(undefined,'3');else if(a==='group')editGroup(id||undefined);else if(a==='target')editTarget(id||undefined);
+  else if(a==='switch-settings')editSwitchSettings();else if(a==='identity'||a==='readiness-identity')editIdentity();else if(a==='quick-setup')quickSetup();else if(a==='readiness-enable'){await write('/snmp/settings','PATCH',{enabled:true});toast('SNMP listener enabled');}else if(a==='credential'||a==='readiness-community')editCredential(id||undefined);else if(a==='user'||a==='readiness-user')editCredential(undefined,'3');else if(a==='group')editGroup(id||undefined);else if(a==='target')editTarget(id||undefined);
   else if(a==='accounting-settings')editAccountingSettings();
   else if(a==='accounting-target')editRadiusServer(id||undefined,true);
   else if(a==='dynamic-settings')editDynamicSettings();
@@ -591,13 +1218,18 @@ app.addEventListener('click',async e=>{const target=(e.target as HTMLElement).cl
   else if(a==='clone')form('Clone endpoint',`${input('Display name','name',state.endpoints[id].name+' copy')}${check('Preserve MACs for duplication testing','preserve_macs',false)}`,async (f,commit)=>{const d=data(f);await commit(`/endpoints/${id}/clone`,'POST',{name:d.name,preserve_macs:!!d.preserve_macs});},'Clone endpoint');
   else if(a==='new-vlan'||a==='edit-vlan')form(a==='new-vlan'?'Add VLAN':'Rename VLAN',`${a==='new-vlan'?input('VLAN ID','vid','','number','min="1" max="4094" required'):''}${input('Name','name',state.vlans[id]?.name??'')}`,async (f,commit)=>{const d=data(f);await commit(a==='new-vlan'?'/vlans':`/vlans/${id}`,a==='new-vlan'?'POST':'PATCH',a==='new-vlan'?{vid:Number(d.vid),name:d.name}:{name:d.name});});
   else if(a==='delete-vlan'){const p=await api(`/vlans/${id}/deletion-preview`);form(`Delete VLAN ${id}`,`<p>These ingress PVIDs fall back to VLAN 1:</p><p><b>${esc(p.fallback_ports.join(', ')||'None')}</b></p><p>Membership is removed from:</p><p><b>${esc(p.membership_ports.join(', ')||'None')}</b></p><p class="hint">Only learning in the deleted FDB is removed. Explicit endpoint tags remain unchanged.</p>`,async (_f,commit)=>{await commit(`/vlans/${id}`,'DELETE',{});},'Delete VLAN',p.configuration_revision);}
-  else if(a==='delete-endpoint'||a==='delete-credential'||a==='delete-target'||a==='delete-view'||a==='delete-group'){const route=({'delete-endpoint':'endpoints','delete-credential':'snmp/credentials','delete-target':'notifications/targets','delete-view':'snmp/views','delete-group':'snmp/groups'} as any)[a];form('Delete saved record','<p>This removes the selected configuration record. Referenced credentials, groups, views, and attached endpoints must be disconnected first.</p>',async (_f,commit)=>{await commit(`/${route}/${id}`,'DELETE',{});},'Delete record');}
+  else if(a==='delete-endpoint'||a==='delete-credential'||a==='delete-target'||a==='delete-view'||a==='delete-group'){
+    const route=({'delete-endpoint':'endpoints','delete-credential':'snmp/credentials','delete-target':'notifications/targets','delete-view':'snmp/views','delete-group':'snmp/groups'} as any)[a];
+    const refs=recordReferences(a,id);
+    const refBox=refs.length?`<div class="ref-warning"><strong>Currently referenced by:</strong><ul>${refs.map(r=>`<li>${esc(r)}</li>`).join('')}</ul><small>Remove or reassign these references before deleting.</small></div>`:'';
+    form('Delete saved record',`<p>This removes the selected configuration record. Referenced credentials, groups, views, and attached endpoints must be disconnected first.</p>${refBox}`,async (_f,commit)=>{await commit(`/${route}/${id}`,'DELETE',{});},'Delete record');
+  }
   else if(a==='clear')form('Clear dynamic MAC entries',`${select('Port scope','port',opt('','All ports')+values(state.ports).map(p=>opt(p.id,p.name)).join(''))}${select('VLAN scope','vid',opt('','All VLANs')+values(state.vlans).map(v=>opt(v.vid,`${v.vid} · ${v.name}`)).join(''))}<p class="hint">Matching entries are removed. Traffic-enabled sources can relearn after their initial delay.</p>`,async (f,commit)=>{const d=data(f);await commit('/fdb/clear','POST',{port_id:d.port||null,vid:d.vid?Number(d.vid):null});},'Clear matching entries');
-  else if(a==='snmp')form('SNMP listener',`${check('Enable SNMP','enabled',state.snmp.enabled)}<div class="form-grid">${input('Listen IP address','host',state.snmp.host)}${fixedPortField('snmp',state.snmp.port,'SWITCHLAB_SNMP_PORT')}${input('Maximum response varbinds','max_varbinds',state.snmp.max_varbinds,'number','min="1" max="1000"')}</div><p class="hint">The listener starts when enabled with identity and an enabled community or user with read or write access. New Docker configurations use 0.0.0.0; native configurations use 127.0.0.1. Saved addresses are retained.</p>`,async (f,commit)=>{const d=data(f);await commit('/snmp/settings','PATCH',{enabled:!!d.enabled,host:d.host,...(state.fixed_ports.snmp?{}:{port:Number(d.port)}),max_varbinds:Number(d.max_varbinds)});});
-  else if(a==='view'){const v=state.views[id];form(v?'Edit OID view':'Add OID view',`${input('Name','name',v?.name??'')}${input('Included numeric OID prefixes (comma-separated)','includes',v?.includes.join(', ')??'1')}`,async (f,commit)=>{const d=data(f);await commit(id?`/snmp/views/${id}`:'/snmp/views',id?'PUT':'POST',{...(id?{id}:{}),name:d.name,includes:String(d.includes).split(',').map(v=>v.trim())});});}
+  else if(a==='snmp'||a==='readiness-snmp')form('SNMP listener',`${check('Enable SNMP','enabled',state.snmp.enabled)}<div class="form-grid">${input('Listen IP address','host',state.snmp.host)}${fixedPortField('snmp',state.snmp.port,'SWITCHLAB_SNMP_PORT')}${input('Maximum response varbinds','max_varbinds',state.snmp.max_varbinds,'number','min="1" max="1000"')}</div><p class="hint">The listener starts when enabled with identity and an enabled community or user with read or write access. New Docker configurations use 0.0.0.0; native configurations use 127.0.0.1. Saved addresses are retained.</p>`,async (f,commit)=>{const d=data(f);await commit('/snmp/settings','PATCH',{enabled:!!d.enabled,host:d.host,...(state.fixed_ports.snmp?{}:{port:Number(d.port)}),max_varbinds:Number(d.max_varbinds)});});
+  else if(a==='view')editOidView(id||undefined);
   else if(a==='test-target'){await write(`/notifications/targets/${id}/test`,'POST');toast('Test coldStart queued. See event history for send status.');}
   else if(a==='save-configuration'){const revision=state.configuration_revision;(target as HTMLButtonElement).disabled=true;try{await write('/switch/save','POST',{},revision);toast('Configuration saved');}finally{if(target.isConnected)(target as HTMLButtonElement).disabled=!state.configuration_status.unsaved;}}
-  else if(a==='reboot')form('Reboot switch','<p>Discard unsaved switch settings and restore saved configuration. Reset dynamic MAC entries, counters, uptime and source delays. Clients, connections and clock mode are retained.</p>',async (_f,commit)=>{await commit('/switch/reboot','POST',{});},'Reboot switch');
+  else if(a==='reboot'||a==='reboot-top')confirmReboot();
   else if(a==='export'){const scenario=await api('/scenarios/export');const url=URL.createObjectURL(new Blob([JSON.stringify(scenario,null,2)],{type:'application/json'}));const link=document.createElement('a');link.href=url;link.download='switchlab-scenario.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
   else if(a==='import')form('Import lab scenario',`<label>Scenario JSON<input name="file" type="file" accept=".json" required></label><p class="hint">Use an export from this switch. Import replaces the scenario but preserves deployment identity, credentials and trap destinations.</p>`,async (f,commit)=>{const file=(f.querySelector('[name=file]') as HTMLInputElement).files![0];if(file.size>8*1024*1024)throw Error('File exceeds 8 MiB');await commit('/scenarios/import','POST',{scenario:JSON.parse(await file.text())});},'Apply scenario');
   else if(a==='logout'){await api('/auth/logout','POST',{});clearSession();await authenticate();}
@@ -614,7 +1246,7 @@ setInterval(()=>{
     if(epoch!==sessionEpoch)return;
     if(!auth.authenticated){recoverAuthentication();return;}
     acceptSession(auth);
-    if(!dialog.open&&document.activeElement?.tagName!=='INPUT')await refresh();
+    if(!dialog.open&&document.activeElement?.tagName!=='INPUT'&&document.activeElement?.id!=='active-switch')await refresh();
   })().catch(e=>toast(e.message,true)).finally(()=>polling=false);
 },1500);
 
