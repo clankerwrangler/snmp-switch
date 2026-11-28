@@ -455,6 +455,9 @@ def access_attributes(settings, port, address, session_id, state=None, *, nas_id
     return tuple(values)
 
 
+_EAP_CAPABILITY_CACHE: dict[str, tuple[tuple, dict]] = {}
+
+
 def eap_capability(executable="/usr/local/bin/eapol_test"):
     """Match the installed helper to its build receipt, without private inputs."""
     import json
@@ -465,10 +468,18 @@ def eap_capability(executable="/usr/local/bin/eapol_test"):
         return {"available": False, "reason": "eap_platform_unsupported"}
     binary = Path(executable)
     if not binary.is_file() or not os.access(binary, os.X_OK):
+        _EAP_CAPABILITY_CACHE.pop(str(binary), None)
         return {"available": False, "reason": "eap_helper_missing"}
     try:
         receipt = binary.with_name(binary.name + ".switchlab.json")
-        if receipt.stat().st_size > 16384 or not 0 < binary.stat().st_size <= 16777216:
+        bstat = binary.stat()
+        rstat = receipt.stat()
+        key = (bstat.st_dev, bstat.st_ino, bstat.st_size, bstat.st_mtime_ns,
+               rstat.st_dev, rstat.st_ino, rstat.st_size, rstat.st_mtime_ns)
+        cached = _EAP_CAPABILITY_CACHE.get(str(binary))
+        if cached is not None and cached[0] == key:
+            return dict(cached[1])
+        if rstat.st_size > 16384 or not 0 < bstat.st_size <= 16777216:
             raise ValueError()
         manifest = json.loads(receipt.read_text())
         if (manifest.get("interface") != "SLR1" or manifest.get("upstream") != "2.12" or
@@ -477,8 +488,11 @@ def eap_capability(executable="/usr/local/bin/eapol_test"):
                 manifest.get("binary_sha256") != hashlib.sha256(binary.read_bytes()).hexdigest()):
             raise ValueError()
     except (OSError, ValueError, TypeError, AttributeError):
+        _EAP_CAPABILITY_CACHE.pop(str(binary), None)
         return {"available": False, "reason": "eap_helper_incompatible"}
-    return {"available": True, "reason": None, "upstream": "2.12", "interface": "SLR1"}
+    result = {"available": True, "reason": None, "upstream": "2.12", "interface": "SLR1"}
+    _EAP_CAPABILITY_CACHE[str(binary)] = (key, result)
+    return dict(result)
 
 
 async def native_exchange(settings, server, profile, port, address, session_id, *, nas_identity, state=None, on_response=None, on_eap_events=None,

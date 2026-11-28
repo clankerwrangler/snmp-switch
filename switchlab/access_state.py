@@ -468,9 +468,14 @@ class AccessState:
                     ("response_timeout_seconds", "attempts", "retry_backoff_seconds")})
 
     def reconcile_accounting(self, before):
-        shape = lambda c: (c.enabled,c.response_timeout_seconds,c.attempts,c.retry_backoff_seconds,
-            [(target.id, target.enabled, server_signature(target)) for target in c.targets])
-        changed = shape(self.cfg.radius.accounting) != shape(before.cfg.radius.accounting)
+        if self.cfg is before.cfg and not self.radius_sessions:
+            return
+        if self.cfg is before.cfg:
+            changed = False
+        else:
+            shape = lambda c: (c.enabled,c.response_timeout_seconds,c.attempts,c.retry_backoff_seconds,
+                [(target.id, target.enabled, server_signature(target)) for target in c.targets])
+            changed = shape(self.cfg.radius.accounting) != shape(before.cfg.radius.accounting)
         if changed:
             count = len(self.accounting_outbox)
             self.accounting_outbox.clear()
@@ -525,13 +530,17 @@ class AccessState:
         self.event("authentication-ended", port_id=session.port_id, mac=session.mac, session_id=session.id, reason=reason)
 
     def reconcile_authentication(self, before):
+        if self.cfg is before.cfg and self.epoch == before.epoch and not self.radius_attempts:
+            return
         for key, attempt in list(self.radius_attempts.items()):
             context = self.session_authentication_context(key) if attempt.session_owned else self.authentication_context(*key)
-            if attempt.epoch != self.epoch or context != attempt.context or set(before.cfg.vlans) != set(self.cfg.vlans):
+            if attempt.epoch != self.epoch or context != attempt.context or (self.cfg is not before.cfg and set(before.cfg.vlans) != set(self.cfg.vlans)):
                 self.retire_authentication(key)
                 self.radius_status[key] = dict(status="invalidated", reason="configuration-change")
                 if key in self.radius_sessions:
                     self.radius_sessions[key].renewal_started_ms = None
+        if self.cfg is before.cfg and self.epoch == before.epoch:
+            return
         for key, status in list(self.radius_status.items()):
             if status.get("_context") is not None and status["_context"] != self.authentication_context(*key):
                 self.radius_status[key] = dict(status="invalidated", reason="configuration-change")

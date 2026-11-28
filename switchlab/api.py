@@ -1,4 +1,5 @@
 import asyncio
+from bisect import bisect_right
 import contextlib
 import copy
 import json
@@ -228,6 +229,7 @@ def create_app(store=None, configuration=None):
 
             async def background():
                 last = time.monotonic()
+                last_bind_retry = last
                 while True:
                     await asyncio.sleep(0.1)
                     now = time.monotonic()
@@ -240,6 +242,10 @@ def create_app(store=None, configuration=None):
                         await app.state.engine.accounting.service()
                         if app.state.engine.storage_fault:
                             continue
+                        if (app.state.adapter.error == "listener_bind_failed" and
+                                app.state.engine.state.gate() and now - last_bind_retry >= 1.0):
+                            last_bind_retry = now
+                            await app.state.adapter.reconcile()
                         await app.state.engine.continue_advance()
                         if not app.state.engine.state.cfg.paused:
                             await app.state.engine.execute("advance", {"duration_ms": max(1, min(elapsed, 60000)), "automatic": True})
@@ -326,20 +332,31 @@ def create_app(store=None, configuration=None):
         if path.startswith("/api/"):
             if not hasattr(app.state, "engine"):
                 return JSONResponse({"detail": "Initializing"}, 503)
-            if int(request.headers.get("content-length", "0")) > 8*1024*1024:
-                return JSONResponse({"detail": "Request body too large"}, 413)
-            body = await request.body()
-            if len(body) > 8*1024*1024:
-                return JSONResponse({"detail": "Request body too large"}, 413)
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                try:
+                    content_length = int(request.headers.get("content-length", "0"))
+                except ValueError:
+                    return JSONResponse({"detail": "Invalid Content-Length header"}, 400)
+                if content_length > 8*1024*1024:
+                    return JSONResponse({"detail": "Request body too large"}, 413)
+                body = await request.body()
+                if len(body) > 8*1024*1024:
+                    return JSONResponse({"detail": "Request body too large"}, 413)
             now = time.monotonic()
             group = "auth" if path.startswith("/api/v1/auth/") else "api"
-            bucket = buckets[(request.client.host if request.client else "local", group)]
+            bkey = (request.client.host if request.client else "local", group)
+            bucket = buckets[bkey]
             while bucket and bucket[0] < now-60:
                 bucket.popleft()
             if len(bucket) >= (20 if group == "auth" and request.method == "POST" else 1200):
                 return JSONResponse({"detail": "Rate limit exceeded"}, 429)
             if request.method != "GET" or group != "auth":
                 bucket.append(now)
+            elif not bucket:
+                buckets.pop(bkey, None)
+            if len(buckets) > 1024:
+                for stale in [k for k, q in list(buckets.items()) if not q or q[-1] < now - 60]:
+                    buckets.pop(stale, None)
             if (request.method, path) not in PUBLIC_ROUTES:
                 manager = app.state.management
                 session = manager.current(request.cookies.get("switchlab_session"))
@@ -439,7 +456,7 @@ def create_app(store=None, configuration=None):
                 previous = app.state.engine.state
                 result = await app.state.engine.execute(action, payload, expected, request.headers.get("idempotency-key"), expected_config)
                 if action == "reboot" and app.state.engine.state is not previous:
-                    adapter.close()
+                    await adapter._close_async()
                     adapter.configured = {}
                     adapter.cold_sent = False
                 await adapter._reconcile()
@@ -519,11 +536,20 @@ def create_app(store=None, configuration=None):
     async def export():
         return app.state.engine.export()
 
+    def _events_after(event_list, after):
+        if not event_list or after >= event_list[-1]["id"]:
+            return []
+        if after <= 0 or after < event_list[0]["id"]:
+            return event_list
+        idx = bisect_right(event_list, after, key=lambda e: e["id"])
+        return event_list[idx:]
+
     route_permissions.add("GET", "/api/v1/events", "state:read")
     @app.get("/api/v1/events")
     async def events(after: int = 0, limit: int = 200):
         s = app.state.engine.state
-        return {"events": [e for e in s.events if e["id"] > after][:max(1,min(limit,2000))], "latest": s.event_id,
+        sliced = _events_after(s.events, after)
+        return {"events": sliced[:max(1, min(limit, 2000))], "latest": s.event_id,
                 "oldest": s.events[0]["id"] if s.events else 0}
 
     route_permissions.add("GET", "/api/v1/events/stream", "state:read")
@@ -535,7 +561,7 @@ def create_app(store=None, configuration=None):
                 session = app.state.management.current(request.cookies.get("switchlab_session"))
                 if not app.state.management.permits(session, "state:read"):
                     break
-                batch = [e for e in app.state.engine.state.events if e["id"] > cursor]
+                batch = _events_after(app.state.engine.state.events, cursor)
                 for event in batch:
                     if not app.state.management.permits(app.state.management.current(request.cookies.get("switchlab_session")), "state:read"):
                         return
@@ -560,16 +586,15 @@ def create_app(store=None, configuration=None):
         def register_read(family, key):
             route_permissions.add("GET", "/api/v1/"+family, "state:read")
             async def collection():
-                snapshot = app.state.engine.snapshot(diagnostics=False)
-                return {"revision": snapshot["revision"], "data": snapshot[key]}
+                return app.state.engine.resource_snapshot(key)
             app.add_api_route("/api/v1/"+family, collection, methods=["GET"], name="read_"+key)
             if key in ("ports", "endpoints", "vlans"):
                 route_permissions.add("GET", "/api/v1/"+family+"/{id}", "state:read")
                 async def item(id: str):
-                    snapshot = app.state.engine.snapshot(diagnostics=False)
-                    if id not in snapshot[key]:
+                    result = app.state.engine.resource_snapshot(key, id)
+                    if result is None:
                         raise HTTPException(404, "Resource not found")
-                    return {"revision": snapshot["revision"], "data": snapshot[key][id]}
+                    return result
                 app.add_api_route("/api/v1/"+family+"/{id}", item, methods=["GET"], name="read_one_"+key)
         register_read(family,key)
 

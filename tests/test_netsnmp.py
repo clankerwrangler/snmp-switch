@@ -387,3 +387,35 @@ async def test_independent_netsnmp_set_vlan_admin_permissions_and_restart(engine
         assert not a.listening
     finally:
         a.close()
+
+
+async def test_netsnmp_v3_long_uptime_clock_step_and_reboot(engine, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    e = engine
+    mono = [1000.0]
+    wall = [1800000000.0]
+    monkeypatch.setattr("switchlab.snmp.time", SimpleNamespace(monotonic=lambda: mono[0], time=lambda: wall[0]))
+    a, port = await start(e, version='3', username='netsnmp-uptime', security_level='authPriv',
+                          auth_key='fixture-auth-pass', priv_key='fixture-priv-pass', community=None)
+    try:
+        base = ['snmpget', '-v3', '-u', 'netsnmp-uptime', '-l', 'authPriv',
+                '-a', 'SHA-256', '-A', 'fixture-auth-pass', '-x', 'AES', '-X', 'fixture-priv-pass',
+                '-On', '-t', '1', '-r', '1', f'127.0.0.1:{port}']
+        assert '1.3.999.123' in await command(*base, '1.3.6.1.2.1.1.2.0')
+        # Simulate >150s uptime (1 hour) plus backward and forward wall-clock steps.
+        mono[0] += 3600.0
+        wall[0] -= 7200.0
+        assert '1.3.999.123' in await command(*base, '1.3.6.1.2.1.1.2.0')
+        wall[0] += 14400.0
+        assert '1.3.999.123' in await command(*base, '1.3.6.1.2.1.1.2.0')
+        # Reboot with buffered outbound traffic must cleanly rebind and answer Net-SNMP v3.
+        await e.execute('save-startup')
+        if hasattr(a.listener.transport, '_buffer'):
+            a.listener.transport._buffer.append((b'\x30\x00', ('127.0.0.1', 9)))
+        await e.execute('reboot')
+        await a.reboot()
+        assert a.listening and a.error is None
+        assert '1.3.999.123' in await command(*base, '1.3.6.1.2.1.1.2.0')
+    finally:
+        a.close()

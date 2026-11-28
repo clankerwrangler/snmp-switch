@@ -6,8 +6,8 @@ import hashlib
 import heapq
 import json
 import time
-from collections import Counter
-from dataclasses import asdict, dataclass, field
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
 
 from .mib import entity_inventory, plan_set, current_vlan_ports
 from .storage import split_configuration, compose_configuration, reconciled_startup
@@ -177,9 +177,11 @@ class Runtime(AccessState):
                 details.setdefault("source_mac", source.mac)
         self.event_id += 1
         # History owns its nested payloads; status and caller data can change.
-        event = dict(id=self.event_id, kind=kind, simulation_ms=self.sim_ms, uptime=self.uptime(), revision=self.revision + 1, **copy.deepcopy(details))
+        copied = {k: (copy.deepcopy(v) if isinstance(v, (dict, list, set)) else v) for k, v in details.items()}
+        event = dict(id=self.event_id, kind=kind, simulation_ms=self.sim_ms, uptime=self.uptime(), revision=self.revision + 1, **copied)
         self.events.append(event)
-        self.events = self.events[-2000:]
+        if len(self.events) > 2000:
+            del self.events[:-2000]
         return event
 
     def configuration_events(self, before):
@@ -242,21 +244,24 @@ class Runtime(AccessState):
                                          self.cfg.ports[pid].pvid if src.tag == "untagged" else src.tag,
                                          self.sim_ms + (src.initial_delay_ms if delay else src.interval_ms))
 
-    def valid(self, job):
+    def valid(self, job, *, _sources=None, _up_ports=None):
         ep = self.cfg.endpoints.get(job.endpoint_id)
         if ep is None or not ep.active or self.cfg.attachments.get(job.endpoint_id) != job.port_id:
             return False
-        src = next((s for s in ep.sources if s.id == job.source_id), None)
-        return bool(src and self.up(job.port_id) and self.epoch == job.epoch and
+        src = (_sources.get((job.endpoint_id, job.source_id)) if _sources is not None
+               else next((s for s in ep.sources if s.id == job.source_id), None))
+        is_up = (job.port_id in _up_ports) if _up_ports is not None else self.up(job.port_id)
+        return bool(src and is_up and self.epoch == job.epoch and
                     self.egens.get(job.endpoint_id) == job.endpoint_generation and
                     self.pgens.get(job.port_id) == job.port_generation and src.mac == job.mac and
                     (self.cfg.ports[job.port_id].pvid if src.tag == "untagged" else src.tag) == job.vid)
 
-    def observe(self, job):
-        if not self.valid(job):
+    def observe(self, job, *, _sources=None, _up_ports=None, _fdb_heap=None):
+        if not self.valid(job, _sources=_sources, _up_ports=_up_ports):
             self.event("invalidated-work", endpoint_id=job.endpoint_id)
             return False
-        src = next(s for s in self.cfg.endpoints[job.endpoint_id].sources if s.id == job.source_id)
+        src = (_sources[(job.endpoint_id, job.source_id)] if _sources is not None
+               else next(s for s in self.cfg.endpoints[job.endpoint_id].sources if s.id == job.source_id))
         ctr = self.counters[job.port_id]
         observed_session = self.radius_sessions.get((job.port_id, job.mac))
         if observed_session is not None:
@@ -302,9 +307,12 @@ class Runtime(AccessState):
                 self.event("learning-capacity", limit=self.cfg.switch.fdb_limit)
             return False
         p = self.cfg.ports[job.port_id]
+        expires_at = self.sim_ms + self.cfg.switch.aging_seconds * 1000
         self.fdb[key] = dict(fdb_id=key[0], mac=job.mac, vid=vid, port_id=p.id, bridge_port=p.bridge_port,
                              if_index=p.if_index, last_seen_ms=self.sim_ms,
-                             expires_at_ms=self.sim_ms + self.cfg.switch.aging_seconds * 1000)
+                             expires_at_ms=expires_at)
+        if _fdb_heap is not None:
+            heapq.heappush(_fdb_heap, (expires_at, key))
         if old is None or old["port_id"] != p.id:
             self.event("mac-learn" if old is None else "mac-move", mac=job.mac, vid=vid, port_id=p.id)
         return True
@@ -315,11 +323,30 @@ class Runtime(AccessState):
                 del self.fdb[key]
                 self.event("mac-age", mac=row["mac"], vid=row["vid"], port_id=row["port_id"])
 
+    def _next_auto_work_ms(self):
+        if self.radius_attempts or any(p.authentication.control == "auto" for p in self.cfg.ports.values()):
+            return 0
+        candidates = []
+        if self.jobs:
+            candidates.append(min(j.due for j in self.jobs.values()))
+        if self.fdb:
+            candidates.append(min(row["expires_at_ms"] for row in self.fdb.values()))
+        for deadline in (self.authentication_retry(), self.next_session_deadline(), self.next_accounting_deadline()):
+            if deadline is not None:
+                candidates.append(deadline)
+        return min(candidates) if candidates else None
+
     def advance(self, duration):
         target = self.sim_ms + duration
+        attached_ports = set(self.cfg.attachments.values())
+        up_ports = {pid for pid, p in self.cfg.ports.items()
+                    if p.admin_up and not p.forced_down and (p.shared_partner if p.mode == "shared" else pid in attached_ports)}
+        sources = {(eid, src.id): src for eid, ep in self.cfg.endpoints.items() for src in ep.sources}
         # Guard the transaction before it does any work; rejected advances publish nothing.
-        estimated = sum(max(0, (target-j.due)//next(s.interval_ms for s in self.cfg.endpoints[j.endpoint_id].sources if s.id == j.source_id)+1)
-                        for j in self.jobs.values() if self.valid(j))
+        estimated = 0
+        for j in self.jobs.values():
+            if self.valid(j, _sources=sources, _up_ports=up_ports):
+                estimated += max(0, (target - j.due) // sources[(j.endpoint_id, j.source_id)].interval_ms + 1)
         estimated += sum(max(0,(target-session.accounting_next_ms)//(session.accounting_interval*1000)+1)
             for session in self.radius_sessions.values() if session.accounting_next_ms is not None)
         require(estimated <= 200000, "Advance would exceed 200,000 observations/snapshots; use smaller steps", 429)
@@ -329,12 +356,20 @@ class Runtime(AccessState):
             return False
         heap = [(j.due, j.endpoint_id, j.source_id, j) for j in self.jobs.values()]
         heapq.heapify(heap)
+        fdb_heap = [(row["expires_at_ms"], key) for key, row in self.fdb.items()]
+        heapq.heapify(fdb_heap)
         while True:
+            while fdb_heap:
+                exp, fkey = fdb_heap[0]
+                row = self.fdb.get(fkey)
+                if row is not None and row["expires_at_ms"] == exp:
+                    break
+                heapq.heappop(fdb_heap)
             candidates = []
             if heap:
                 candidates.append(heap[0][0])
-            if self.fdb:
-                candidates.append(min(row["expires_at_ms"] for row in self.fdb.values()))
+            if fdb_heap:
+                candidates.append(fdb_heap[0][0])
             retry = self.authentication_retry()
             if retry is not None:
                 candidates.append(retry)
@@ -350,16 +385,21 @@ class Runtime(AccessState):
             deadline = min(candidates)
             self.reach_time(deadline)
             self.process_session_deadlines()
-            self.expire()
+            while fdb_heap and fdb_heap[0][0] <= self.sim_ms:
+                exp, fkey = heapq.heappop(fdb_heap)
+                row = self.fdb.get(fkey)
+                if row is not None and row["expires_at_ms"] == exp:
+                    del self.fdb[fkey]
+                    self.event("mac-age", mac=row["mac"], vid=row["vid"], port_id=row["port_id"])
             self.prepare_authentication()
             if self.radius_attempts:
                 return False
             while heap and heap[0][0] == deadline:
                 _, eid, sid, job = heapq.heappop(heap)
-                self.observe(job)
-                if self.valid(job):
-                    source = next(s for s in self.cfg.endpoints[eid].sources if s.id == sid)
-                    following = Job(**{**asdict(job), "due": deadline + source.interval_ms})
+                self.observe(job, _sources=sources, _up_ports=up_ports, _fdb_heap=fdb_heap)
+                if self.valid(job, _sources=sources, _up_ports=up_ports):
+                    source = sources[(eid, sid)]
+                    following = replace(job, due=deadline + source.interval_ms)
                     self.jobs[(eid, sid)] = following
                     heapq.heappush(heap, (following.due, eid, sid, following))
                 if self.radius_attempts:
@@ -509,6 +549,101 @@ class Engine:
                         raise
                     return self._execute("advance-fail", {"id": operation["id"]})
 
+    @staticmethod
+    def _redact_credential(c):
+        community, auth_key, priv_key = (c.pop(k) for k in ("community", "auth_key", "priv_key"))
+        if c["version"] == "2c":
+            c.pop("username")
+            c.pop("security_level")
+            c.pop("auth_protocol")
+            c.pop("priv_protocol")
+            c["has_community"] = bool(community)
+        else:
+            if c["security_level"] != "noAuthNoPriv":
+                c["has_auth_key"] = bool(auth_key)
+            if c["security_level"] == "authPriv":
+                c["has_priv_key"] = bool(priv_key)
+        return c
+
+    @staticmethod
+    def _redact_endpoint(e):
+        for src in e["sources"]:
+            if src["supplicant"] is not None:
+                src["supplicant"]["has_password"] = bool(src["supplicant"].pop("password"))
+        return e
+
+    @staticmethod
+    def _attachments_by_port(cfg):
+        by_port = defaultdict(list)
+        for eid, pid in cfg.attachments.items():
+            by_port[pid].append(eid)
+        return by_port
+
+    def resource_snapshot(self, key, item_id=None):
+        s = self.state
+        cfg = s.cfg
+        if key == "ports":
+            if item_id is not None:
+                port = cfg.ports.get(item_id)
+                if port is None:
+                    return None
+                attachments = [eid for eid, pid in cfg.attachments.items() if pid == item_id]
+                carrier = port.shared_partner if port.mode == "shared" else bool(attachments)
+                learned = sum(1 for r in s.fdb.values() if r["port_id"] == item_id)
+                data = port.model_dump(mode="json")
+                data.update(carrier=carrier, operational_up=port.admin_up and not port.forced_down and carrier,
+                            attachments=attachments, learned_count=learned, counters=s.counters[item_id].copy())
+                return {"revision": s.revision, "data": data}
+            by_port = self._attachments_by_port(cfg)
+            learned_counts = Counter(r["port_id"] for r in s.fdb.values())
+            ports = {}
+            for pid, port in cfg.ports.items():
+                attachments = by_port.get(pid, [])
+                carrier = port.shared_partner if port.mode == "shared" else bool(attachments)
+                p = port.model_dump(mode="json")
+                p.update(carrier=carrier, operational_up=port.admin_up and not port.forced_down and carrier,
+                         attachments=list(attachments), learned_count=learned_counts[pid], counters=s.counters[pid].copy())
+                ports[pid] = p
+            return {"revision": s.revision, "data": ports}
+        if key == "endpoints":
+            if item_id is not None:
+                ep = cfg.endpoints.get(item_id)
+                if ep is None:
+                    return None
+                return {"revision": s.revision, "data": self._redact_endpoint(ep.model_dump(mode="json"))}
+            return {"revision": s.revision, "data": {eid: self._redact_endpoint(ep.model_dump(mode="json"))
+                                                     for eid, ep in cfg.endpoints.items()}}
+        if key == "vlans":
+            if item_id is not None:
+                if not item_id.isdigit() or (len(item_id) > 1 and item_id.startswith("0")):
+                    return None
+                vlan = cfg.vlans.get(int(item_id))
+                if vlan is None:
+                    return None
+                return {"revision": s.revision, "data": vlan.model_dump(mode="json")}
+            return {"revision": s.revision, "data": {str(vid): v.model_dump(mode="json") for vid, v in cfg.vlans.items()}}
+        if key == "fdb":
+            return {"revision": s.revision, "data": [dict(r, remaining_ms=max(0, r["expires_at_ms"] - s.sim_ms)) for r in s.fdb.values()]}
+        if key == "switch":
+            return {"revision": s.revision, "data": cfg.switch.model_dump(mode="json")}
+        if key == "snmp":
+            return {"revision": s.revision, "data": cfg.snmp.model_dump(mode="json")}
+        if key == "credentials":
+            return {"revision": s.revision, "data": {cid: self._redact_credential(c.model_dump(mode="json"))
+                                                     for cid, c in cfg.credentials.items()}}
+        if key == "groups":
+            return {"revision": s.revision, "data": {gid: g.model_dump(mode="json") for gid, g in cfg.groups.items()}}
+        if key == "views":
+            return {"revision": s.revision, "data": {vid: v.model_dump(mode="json") for vid, v in cfg.views.items()}}
+        if key == "targets":
+            return {"revision": s.revision, "data": {tid: t.model_dump(mode="json") for tid, t in cfg.targets.items()}}
+        snapshot = self.snapshot(diagnostics=False)
+        if item_id is not None:
+            if item_id not in snapshot[key]:
+                return None
+            return {"revision": snapshot["revision"], "data": snapshot[key][item_id]}
+        return {"revision": snapshot["revision"], "data": snapshot[key]}
+
     def snapshot(self, *, diagnostics=True):
         s = self.state
         data = s.cfg.model_dump(mode="json")
@@ -534,18 +669,7 @@ class Engine:
         for profile in profiles:
             profile["has_password"] = bool(profile.pop("password"))
         for c in data["credentials"].values():
-            community, auth_key, priv_key = (c.pop(k) for k in ("community", "auth_key", "priv_key"))
-            if c["version"] == "2c":
-                c.pop("username")
-                c.pop("security_level")
-                c.pop("auth_protocol")
-                c.pop("priv_protocol")
-                c["has_community"] = bool(community)
-            else:
-                if c["security_level"] != "noAuthNoPriv":
-                    c["has_auth_key"] = bool(auth_key)
-                if c["security_level"] == "authPriv":
-                    c["has_priv_key"] = bool(priv_key)
+            self._redact_credential(c)
         data.update(revision=s.revision, configuration_revision=s.configuration_revision, simulation_ms=s.sim_ms, uptime=s.uptime(), epoch=s.epoch,
                     fdb=[dict(r, remaining_ms=max(0, r["expires_at_ms"] - s.sim_ms)) for r in s.fdb.values()],
                     counters=dict(learning_discards=s.learned_discards, notification_drops=s.notification_drops, vlan_deletes=s.vlan_deletes),
@@ -563,10 +687,14 @@ class Engine:
             lease_deadline_ms=session.lease_deadline_ms, idle_deadline_ms=s.session_deadlines(session)[0],
             reauthentication_deadline_ms=s.session_deadlines(session)[2])
             for session in s.radius_sessions.values()]
+        by_port = self._attachments_by_port(s.cfg)
         learned_counts = Counter(r["port_id"] for r in s.fdb.values())
         for pid, p in data["ports"].items():
-            p.update(carrier=s.carrier(pid), operational_up=s.up(pid), attachments=s.attached(pid),
-                     learned_count=learned_counts[pid], counters=s.counters[pid].copy())
+            port_obj = s.cfg.ports[pid]
+            attachments = by_port.get(pid, [])
+            carrier = port_obj.shared_partner if port_obj.mode == "shared" else bool(attachments)
+            p.update(carrier=carrier, operational_up=port_obj.admin_up and not port_obj.forced_down and carrier,
+                     attachments=list(attachments), learned_count=learned_counts[pid], counters=s.counters[pid].copy())
         return data
 
     def export(self):
@@ -623,6 +751,14 @@ class Engine:
         if plan.changed:
             self._execute("snmp-set", plan)
 
+    _CFG_READONLY_ACTIONS = frozenset({
+        "advance", "advance-continue", "advance-cancel", "advance-fail", "job", "clear",
+        "save-startup", "reboot", "import", "snmp-set", "coldStart", "test-notification",
+        "notification-result", "radius-dynamic", "accounting-prune", "accounting-event",
+        "accounting-result", "radius-shutdown", "source-authentication", "radius-session-action",
+        "radius-begin", "radius-discover", "radius-pae-events", "radius-result",
+    })
+
     def _execute(self, action, payload, expected=None, key=None, expected_config=None, radius_updates=None):
         self.require_storage()
         if action in ("accounting-event", "accounting-result") and not any(item["id"] == payload["id"] for item in self.state.accounting_outbox):
@@ -637,6 +773,24 @@ class Engine:
                 self.state.radius_attempts or self.state.advance_operation and self.state.advance_operation["status"] == "waiting"):
             return dict(revision=self.state.revision, configuration_revision=self.state.configuration_revision,
                         simulation_ms=self.state.sim_ms, advance=self.advance_status())
+        if (action == "advance" and payload.get("automatic") and
+                expected is None and expected_config is None and key is None and radius_updates is None):
+            duration = payload.get("duration_ms")
+            require(type(duration) is int and 0 < duration <= 86400000, "Duration must be 1–86400000 ms", 422)
+            old = self.state
+            target = old.sim_ms + duration
+            next_work = old._next_auto_work_ms()
+            current_epoch = int((time.monotonic() - old.boot_start) * 100) // 2**32
+            if (next_work is None or next_work > target) and current_epoch == old.uptime_epoch:
+                # Idle automatic clock tick: publish a shallow Runtime with updated ephemeral
+                # sim_ms without deep-copying state or issuing a redundant SQLite fsync.
+                s = copy.copy(old)
+                if s.renewal_budget:
+                    s.renewal_budget = {}
+                s.renewal_budget_time = target
+                s.sim_ms = target
+                self.state = s
+                return dict(revision=s.revision, configuration_revision=s.configuration_revision, simulation_ms=s.sim_ms)
         signature = hashlib.sha256(json.dumps([action, payload], sort_keys=True).encode()).hexdigest() if key else None
         if key and key in self.idempotency:
             prior = self.idempotency[key]
@@ -647,12 +801,20 @@ class Engine:
         require(expected is None or expected == self.state.revision, "Stale state revision; reload and retry")
         require(expected_config is None or expected_config == self.state.configuration_revision, "Configuration changed while editing; reload and retry")
         old = self.state
-        # Records own immutable captured payloads; only the history sequence is
-        # appended to or trimmed. Other Runtime fields keep independent copies.
-        memo = {id(old.events): old.events.copy()}
-        # SET installs its separately copied candidate before touching cfg. Keep
-        # the old published cfg immutable without copying it just to discard it.
-        if action == "snmp-set":
+        # Records own immutable captured payloads; share immutable/replaced structures
+        # via copy-on-write memo so frequent runtime ticks avoid full deepcopies.
+        memo = {
+            id(old.events): old.events.copy(),
+            id(old.startup): old.startup,
+            id(old.jobs): old.jobs.copy(),
+            id(old.fdb): old.fdb.copy(),
+            id(old.egens): old.egens.copy(),
+            id(old.pgens): old.pgens.copy(),
+            id(old.credential_generations): old.credential_generations.copy(),
+            id(old.counters): {k: v.copy() for k, v in old.counters.items()},
+            id(old.vlan_times): {k: v.copy() for k, v in old.vlan_times.items()},
+        }
+        if action in self._CFG_READONLY_ACTIONS:
             memo[id(old.cfg)] = old.cfg
         s = copy.deepcopy(old, memo)
         affected_e, affected_p = set(), set()
@@ -665,7 +827,8 @@ class Engine:
         s.reconcile_accounting(old)
         if action == "reboot":
             s.queue_accounting(7)
-        if action != "reboot":
+        cfg_changed = s.cfg is not old.cfg
+        if action != "reboot" and cfg_changed:
             lifecycle = lambda c: (c.snmp, c.switch.identity.sys_object_id)
             if lifecycle(s.cfg) != lifecycle(old.cfg):
                 s.activation = uid()
@@ -682,7 +845,7 @@ class Engine:
                 changed_view = s.cfg.views.get(view_id) != old.cfg.views.get(view_id)
                 s.credential_generations[cid] = (uid() if credential != before or changed_policy or changed_view
                     else old.credential_generations[cid])
-        if entity_inventory(s.cfg) != entity_inventory(old.cfg):
+        if cfg_changed and entity_inventory(s.cfg) != entity_inventory(old.cfg):
             s.entity_last_change = s.uptime()
         if action not in ("advance", "job", "reboot", "notification-result", "coldStart", "test-notification"):
             for pid in old.cfg.ports.keys() | s.cfg.ports.keys():
@@ -717,17 +880,19 @@ class Engine:
                         {p.id for p in old.cfg.ports.values() if p.pvid == vid} !=
                         {p.id for p in s.cfg.ports.values() if p.pvid == vid}):
                     s.vlan_times[vid][1] = s.uptime()
-        for vid in s.cfg.vlans.keys() & old.cfg.vlans.keys():
-            if current_vlan_ports(s,vid) != current_vlan_ports(old,vid):
-                s.vlan_times[vid][1] = s.uptime()
-        for vid in list(s.vlan_times):
-            if vid not in s.cfg.vlans:
-                del s.vlan_times[vid]
+        if cfg_changed or s.radius_sessions != old.radius_sessions:
+            for vid in s.cfg.vlans.keys() & old.cfg.vlans.keys():
+                if current_vlan_ports(s, vid) != current_vlan_ports(old, vid):
+                    s.vlan_times[vid][1] = s.uptime()
+        if cfg_changed:
+            for vid in list(s.vlan_times):
+                if vid not in s.cfg.vlans:
+                    del s.vlan_times[vid]
         current_epoch = int((time.monotonic() - s.boot_start) * 100) // 2**32
         if current_epoch != s.uptime_epoch:
             s.uptime_epoch = current_epoch
             s.vlan_times = {v: [0, 0] for v in s.cfg.vlans}
-        if not s.gate() or s.cfg.credentials != old.cfg.credentials or s.cfg.targets != old.cfg.targets:
+        if not s.gate() or (cfg_changed and (s.cfg.credentials != old.cfg.credentials or s.cfg.targets != old.cfg.targets)):
             s.cancel_outbox("canceled-on-configuration")
         s.revision += 1
         durable = action not in ("advance", "job", "notification-result", "coldStart", "test-notification", "radius-begin", "radius-result", "radius-pae-events", "radius-discover", "source-authentication", "radius-session-action", "accounting-prune", "accounting-event", "accounting-result", "radius-shutdown", "radius-dynamic", "advance-continue", "advance-cancel", "advance-fail")
@@ -744,18 +909,21 @@ class Engine:
             lab, logical = split_configuration(s.cfg)
             s.configuration_dirty = logical != reconciled_startup(s.startup, lab["ports"])
         result = dict(result or {}, revision=s.revision, configuration_revision=s.configuration_revision, simulation_ms=s.sim_ms)
-        idem = copy.deepcopy(self.idempotency)
-        if s.advance_operation:
-            public_operation = {k:v for k,v in s.advance_operation.items() if k != "epoch"}
-            for entry in idem.values():
-                prior_operation = entry["result"].get("advance")
-                if prior_operation and prior_operation["id"] == s.advance_operation["id"]:
-                    entry["result"].update(advance=public_operation.copy(), simulation_ms=s.advance_operation["reached_ms"])
-        if key:
-            idem[key] = dict(signature=signature, result=result)
-            if action not in ("save-startup", "reboot", "port-create", "port-delete") and split_configuration(old.cfg)[1] != split_configuration(s.cfg)[1]:
-                idem[key]["configuration_incarnation"] = s.configuration_incarnation
-            idem = dict(list(idem.items())[-256:])
+        if key or (s.advance_operation and self.idempotency):
+            idem = copy.deepcopy(self.idempotency)
+            if s.advance_operation:
+                public_operation = {k:v for k,v in s.advance_operation.items() if k != "epoch"}
+                for entry in idem.values():
+                    prior_operation = entry["result"].get("advance")
+                    if prior_operation and prior_operation["id"] == s.advance_operation["id"]:
+                        entry["result"].update(advance=public_operation.copy(), simulation_ms=s.advance_operation["reached_ms"])
+            if key:
+                idem[key] = dict(signature=signature, result=result)
+                if action not in ("save-startup", "reboot", "port-create", "port-delete") and split_configuration(old.cfg)[1] != split_configuration(s.cfg)[1]:
+                    idem[key]["configuration_incarnation"] = s.configuration_incarnation
+                idem = dict(list(idem.items())[-256:])
+        else:
+            idem = self.idempotency
         updates = self.dynamic.transaction_updates(action, s.cfg, radius_updates)
         if self.store:
             try:

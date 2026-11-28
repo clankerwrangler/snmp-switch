@@ -1,5 +1,6 @@
 """Numeric, typed MIB projections. No simulation state is mutated by polling."""
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 import time
 import uuid
@@ -14,6 +15,7 @@ def oid(value):
 
 
 CURRENT = oid("1.3.6.1.2.1.17.7.1.4.2.1")
+SYS_UPTIME = oid("1.3.6.1.2.1.1.3.0")
 
 
 ENTITY = oid("1.3.6.1.2.1.47")
@@ -55,29 +57,76 @@ def current_vlan_ports(state, vid):
         session.port_id for session in state.radius_sessions.values() if state.session_vid(session) == vid}
 
 
-class Projection:
-    def __init__(self, state, includes):
-        self.state = state  # Published states are never subsequently changed by the engine.
-        self.includes = tuple(oid(p) for p in includes)
-        self._values = {}
+class _SharedProjection:
+    __slots__ = ("includes", "values", "materialized", "bases", "tables", "table_keys",
+                 "scalar_keys", "families", "overlaps_cache", "entity_cache")
+
+    def __init__(self, includes):
+        self.includes = includes
+        self.values = {}
         self.materialized = {}
         self.bases = set()
+        self.tables = {}
+        self.table_keys = {}
+        self.scalar_keys = []
+        self.families = []
+        self.overlaps_cache = {}
+        self.entity_cache = None
+
+
+def _port_bitmap_size(ports):
+    return (max((p.bridge_port for p in ports.values()), default=0) + 7) // 8
+
+
+def _ports_to_bitmap(size, bridge_ports):
+    data = bytearray(size)
+    for bp in bridge_ports:
+        data[(bp - 1) // 8] |= 0x80 >> ((bp - 1) % 8)
+    return bytes(data)
+
+
+class Projection:
+    def __init__(self, state, includes, *, _shared=None):
+        self.state = state  # Published states are never subsequently changed by the engine.
         self.filtered = {}
         self._filtered_keys = {}
-        self._tables = {}
-        self._table_keys = {}
+        self._uptime_materialized = None
         elapsed = int((time.monotonic() - state.boot_start) * 100)
         self.ticks = elapsed % 2**32
         self.wrapped = elapsed // 2**32 != state.uptime_epoch
-        self.build()
-        self._scalar_keys = sorted(self._values)
-        self._families = sorted((*self._tables, CURRENT))
+        if _shared is None:
+            parsed = tuple(oid(p) for p in includes)
+            shared = _SharedProjection(parsed)
+            self._shared = shared
+            self.includes = shared.includes
+            self._values = shared.values
+            self.materialized = shared.materialized
+            self.bases = shared.bases
+            self._tables = shared.tables
+            self._table_keys = shared.table_keys
+            self.build()
+            shared.scalar_keys = sorted(self._values)
+            shared.families = sorted((*self._tables, CURRENT))
+            self._scalar_keys = shared.scalar_keys
+            self._families = shared.families
+        else:
+            self._shared = _shared
+            self.includes = _shared.includes
+            self._values = _shared.values
+            self.materialized = _shared.materialized
+            self.bases = _shared.bases
+            self._tables = _shared.tables
+            self._table_keys = _shared.table_keys
+            self._scalar_keys = _shared.scalar_keys
+            self._families = _shared.families
 
     @property
     def values(self):
         # Full ordinary enumeration is an inspection path, not a read-PDU cost.
         for prefix in self._tables:
             self.load_table(prefix)
+        if SYS_UPTIME in self._values:
+            return {**self._values, SYS_UPTIME: (a.TimeTicks, self.ticks)}
         return self._values
 
     @property
@@ -88,7 +137,12 @@ class Projection:
         return any(name[:len(p)] == p for p in self.includes)
 
     def overlaps(self, prefix):
-        return any(prefix[:len(p)] == p or p[:len(prefix)] == prefix for p in self.includes)
+        cache = self._shared.overlaps_cache
+        hit = cache.get(prefix)
+        if hit is None:
+            hit = any(prefix[:len(p)] == p or p[:len(prefix)] == prefix for p in self.includes)
+            cache[prefix] = hit
+        return hit
 
     def put(self, base, suffix, value):
         base = oid(base)
@@ -118,6 +172,10 @@ class Projection:
         return self._table_keys[prefix]
 
     def materialize(self, name):
+        if name == SYS_UPTIME:
+            if self._uptime_materialized is None:
+                self._uptime_materialized = a.TimeTicks(self.ticks)
+            return self._uptime_materialized
         if name not in self.materialized:
             syntax, value = self._values[name]
             self.materialized[name] = syntax(value)
@@ -135,7 +193,7 @@ class Projection:
         D = lambda value, syntax=a.ObjectIdentifier: (syntax, value)
         sw = s.cfg.switch
         system = [O(sw.identity.sys_descr), D(sw.identity.sys_object_id) if sw.identity.sys_object_id else None,
-                  T(self.ticks), O(sw.contact), O(sw.name), O(sw.location), I(2)]
+                  T(None), O(sw.contact), O(sw.name), O(sw.location), I(2)]
         for n, value in enumerate(system, 1):
             if value is not None:
                 self.put(f"1.3.6.1.2.1.1.{n}", (0,), value)
@@ -143,9 +201,10 @@ class Projection:
 
         def interfaces():
             rows = []
+            base_mac_int = int(sw.base_mac.replace(":", ""), 16)
             for pid, p in s.cfg.ports.items():
                 c, up = s.counters[pid], s.up(pid)
-                physical = ((int(sw.base_mac.replace(":", ""), 16) + p.bridge_port) % 2**48).to_bytes(6, "big")
+                physical = ((base_mac_int + p.bridge_port) % 2**48).to_bytes(6, "big")
                 physical = bytes([(physical[0] | 2) & 254]) + physical[1:]
                 rows.append(((p.if_index,), {1: I(p.if_index), 2: O(p.name), 3: I(6), 4: I(p.mtu),
                     5: G(min(p.speed, 2**32-1) if up else 0), 6: O(physical), 7: I(1 if p.admin_up else 2), 8: I(1 if up else 2),
@@ -184,25 +243,46 @@ class Projection:
         self.table("1.3.6.1.2.1.17.7.1.2.2.1", [2,3], lambda: [
             ((fid,)+tuple(bytes.fromhex(address.replace(":", ""))), {2:I(r["bridge_port"]), 3:I(3)})
             for (fid,address),r in s.fdb.items()])
-        self.table("1.3.6.1.2.1.17.7.1.2.1.1", [2], lambda: [
-            ((v.fdb_id,), {2:C(sum(1 for r in s.fdb.values() if r["fdb_id"] == v.fdb_id))}) for v in s.cfg.vlans.values()])
+
+        def fdb_counts():
+            counts = Counter(r["fdb_id"] for r in s.fdb.values())
+            return [((v.fdb_id,), {2: C(counts[v.fdb_id])}) for v in s.cfg.vlans.values()]
+        self.table("1.3.6.1.2.1.17.7.1.2.1.1", [2], fdb_counts)
 
         def static_vlans():
-            return [((vid,), {1:O(v.name), 2:O(port_list(s, lambda p: vid in p.admitted)),
-                3:O(port_list(s, lambda p: vid in p.forbidden)), 4:O(port_list(s, lambda p: vid in p.untagged)), 5:I(1)})
-                for vid,v in s.cfg.vlans.items()]
+            size = _port_bitmap_size(s.cfg.ports)
+            admitted, forbidden, untagged = {}, {}, {}
+            for p in s.cfg.ports.values():
+                bp = p.bridge_port
+                for vid in p.admitted:
+                    admitted.setdefault(vid, []).append(bp)
+                for vid in p.forbidden:
+                    forbidden.setdefault(vid, []).append(bp)
+                for vid in p.untagged:
+                    untagged.setdefault(vid, []).append(bp)
+            empty = bytes(size)
+            return [((vid,), {1: O(v.name),
+                2: O(_ports_to_bitmap(size, admitted[vid]) if vid in admitted else empty),
+                3: O(_ports_to_bitmap(size, forbidden[vid]) if vid in forbidden else empty),
+                4: O(_ports_to_bitmap(size, untagged[vid]) if vid in untagged else empty), 5: I(1)})
+                for vid, v in s.cfg.vlans.items()]
         self.table("1.3.6.1.2.1.17.7.1.4.3.1", [1,2,3,4,5], static_vlans)
         self.bases.update(CURRENT+(i,) for i in range(3,8))
 
+        def cached_inventory():
+            if self._shared.entity_cache is None:
+                self._shared.entity_cache = entity_inventory(s.cfg)
+            return self._shared.entity_cache
+
         def physical_inventory():
             return [((index,), {column: (D if column == 3 else I if column in (4,5,6,16) else O)(value)
-                for column,value in columns.items()}) for index,columns,_ in entity_inventory(s.cfg)]
+                for column,value in columns.items()}) for index,columns,_ in cached_inventory()]
         self.table(ENTITY+(1,1,1,1), range(2,20), physical_inventory)
         self.table(ENTITY+(1,3,2,1), (2,), lambda: [
             ((index,0), {2:D(oid("1.3.6.1.2.1.2.2.1.1")+(if_index,))})
-            for index,_,if_index in entity_inventory(s.cfg) if if_index is not None])
+            for index,_,if_index in cached_inventory() if if_index is not None])
         self.table(ENTITY+(1,3,3,1), (1,), lambda: [
-            ((1,index), {1:I(index)}) for index,_,if_index in entity_inventory(s.cfg) if if_index is not None])
+            ((1,index), {1:I(index)}) for index,_,if_index in cached_inventory() if if_index is not None])
         self.put(ENTITY+(1,4,1), (0,), T(s.entity_last_change))
         self.put(PAE+(1,1), (0,), I(1))
         pae_cache = None
@@ -210,6 +290,9 @@ class Projection:
             nonlocal pae_cache
             if pae_cache is not None:
                 return pae_cache
+            active_by_port = {}
+            for session in s.radius_sessions.values():
+                active_by_port.setdefault(session.port_id, session)
             pae_ports, configuration, statistics, diagnostics, sessions = [], [], [], [], []
             for pid, port in s.cfg.ports.items():
                 index = (port.if_index,)
@@ -220,7 +303,7 @@ class Projection:
                 control = port.authentication.control
                 multiple = control == "auto" and port.authentication.host_mode == "multi-auth"
                 cfg_values = {3:I(1),4:I(1),6:I({"force-unauthorized":1,"auto":2,"force-authorized":3}[control]),14:I(2)}
-                active = next((session for session in s.radius_sessions.values() if session.port_id==pid),None)
+                active = active_by_port.get(pid)
                 if not multiple:
                     if control != "auto":
                         cfg_values.update({1:I(8 if control=="force-authorized" else 9),2:I(6),5:I(1 if control=="force-authorized" else 2)})
@@ -274,14 +357,32 @@ class Projection:
             self._filtered_keys[cutoff] = []
             return values
         s = self.state
+        if cutoff and cutoff > self.ticks:
+            self.filtered[cutoff] = values
+            self._filtered_keys[cutoff] = []
+            return values
+        size = _port_bitmap_size(s.cfg.ports)
+        admitted, untagged = {}, {}
+        for p in s.cfg.ports.values():
+            bp = p.bridge_port
+            for vid in p.admitted:
+                admitted.setdefault(vid, set()).add(bp)
+            for vid in p.untagged:
+                untagged.setdefault(vid, []).append(bp)
+        for session in s.radius_sessions.values():
+            p = s.cfg.ports.get(session.port_id)
+            if p is not None:
+                admitted.setdefault(s.session_vid(session), set()).add(p.bridge_port)
+        empty = bytes(size)
         for vid, v in s.cfg.vlans.items():
             # Wrap resets conceptual row timestamps independently of USM time.
             created, changed = [0,0] if self.wrapped else s.vlan_times[vid]
-            if cutoff and (cutoff > self.ticks or changed < cutoff):
+            if cutoff and changed < cutoff:
                 continue
-            members = current_vlan_ports(s, vid)
-            columns = {3: a.Gauge32(v.fdb_id), 4: a.OctetString(port_list(s, lambda p: p.id in members)),
-                       5: a.OctetString(port_list(s, lambda p: vid in p.untagged)), 6: a.Integer32(2), 7: a.TimeTicks(created)}
+            egress = _ports_to_bitmap(size, admitted[vid]) if vid in admitted else empty
+            untag = _ports_to_bitmap(size, untagged[vid]) if vid in untagged else empty
+            columns = {3: a.Gauge32(v.fdb_id), 4: a.OctetString(egress),
+                       5: a.OctetString(untag), 6: a.Integer32(2), 7: a.TimeTicks(created)}
             for col, value in columns.items():
                 name = CURRENT + (col, cutoff, vid)
                 if self.allowed(name):

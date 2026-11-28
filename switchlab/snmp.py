@@ -4,23 +4,121 @@ All operational reads use one immutable state and one current authorization
 decision per PDU. Network dispatch never owns a second switch state.
 """
 import asyncio
+import contextlib
 import ipaddress
 import hashlib
+import logging
+import time
 from dataclasses import dataclass
 
 from pyasn1.codec.ber import encoder, decoder
+from pyasn1.type import constraint
 
 from pysnmp.carrier.asyncio.dgram import udp, udp6
+from pysnmp.carrier.asyncio.dgram.base import DgramAsyncioProtocol
+from pysnmp.carrier.asyncio.dispatch import AsyncioDispatcher
 from pysnmp.entity import config, engine as snmp_engine
 from pysnmp.entity.rfc3413 import cmdrsp, context, ntforg
-from pysnmp.proto import rfc1902 as a, rfc1905
+from pysnmp.proto import errind, error as snmp_error, rfc1902 as a, rfc1905
 from pysnmp.proto.api import v2c
+from pysnmp.proto.secmod.rfc3414.auth import noauth
+from pysnmp.proto.secmod.rfc3414.priv import nopriv
+from pysnmp.smi.error import NoSuchInstanceError
 
 from .common import listen_port
 from .mib import Projection, oid, plan_set, SetError
 from .models import incoming_policy
 from .snmp_lifetime import InboundLifetime, UnsupportedLifetime, OwnershipError
 from .storage import RollbackFailed, CommitUncertain
+
+
+_ENGINE_TIME_MAX = 2147483647
+_SECURITY_LEVELS = {"noAuthNoPriv": 1, "authNoPriv": 2, "authPriv": 3}
+
+
+class _EngineTimeValue(a.Integer32):
+    subtypeSpec = a.Integer32.subtypeSpec + constraint.ValueRangeConstraint(0, _ENGINE_TIME_MAX)
+
+
+class _MonotonicEngineTime(_EngineTimeValue):
+    """Monotonic snmpEngineTime immune to wall-clock steps with RFC 3414 §2.2.2 rollover."""
+
+    def __init__(self, value=0, *, origin=None, on_rollover=None):
+        super().__init__(value)
+        self._origin = time.monotonic() if origin is None else origin
+        self._on_rollover = on_rollover
+        self._latched = False
+
+    def current_seconds(self):
+        if self._latched:
+            return _ENGINE_TIME_MAX
+        elapsed = int(time.monotonic() - self._origin)
+        if elapsed < 0:
+            elapsed = 0
+        if elapsed >= _ENGINE_TIME_MAX:
+            wraps = elapsed // _ENGINE_TIME_MAX
+            if self._on_rollover is not None and self._on_rollover(wraps):
+                self._origin += wraps * _ENGINE_TIME_MAX
+                elapsed %= _ENGINE_TIME_MAX
+            else:
+                self._latched = True
+                return _ENGINE_TIME_MAX
+        return elapsed
+
+    def clone(self, *args, **kwargs):
+        if args or kwargs:
+            return a.Integer32.clone(self, *args, **kwargs)
+        # Plain constrained Integer32 prevents PySNMP double-clone epoch bugs.
+        return _EngineTimeValue(self.current_seconds())
+
+
+class _MonotonicAsyncioDispatcher(AsyncioDispatcher):
+    """AsyncioDispatcher driven by time.monotonic() so wall-clock steps cannot stall timers."""
+
+    async def handle_timeout(self):
+        try:
+            while True:
+                await asyncio.sleep(self.get_timer_resolution())
+                try:
+                    self.handle_timer_tick(time.monotonic())
+                except Exception:
+                    logging.getLogger(__name__).exception("SNMP dispatcher timer tick failed")
+        except asyncio.CancelledError:
+            pass
+
+
+def _manage_transport(transport):
+    if not isinstance(transport, DgramAsyncioProtocol):
+        return transport
+    closed = asyncio.Event()
+    closed.set()
+    transport._closed = closed
+    orig_made = transport.connection_made
+    orig_lost = transport.connection_lost
+    orig_close = transport.close_transport
+
+    def connection_made(sock_transport):
+        closed.clear()
+        return orig_made(sock_transport)
+
+    def connection_lost(exc):
+        try:
+            return orig_lost(exc)
+        finally:
+            closed.set()
+
+    def close_transport():
+        if transport._lport is not None and not transport._lport.done():
+            transport._lport.cancel()
+        if transport.transport is not None:
+            # Drop pending outbound packets so the OS socket closes promptly on rebind/reboot.
+            transport.transport.abort()
+        return orig_close()
+
+    transport.connection_made = connection_made
+    transport.connection_lost = connection_lost
+    transport.close_transport = close_transport
+    return transport
 
 
 def wire_name(identifier):
@@ -133,20 +231,16 @@ class Responder(cmdrsp.CommandResponderBase):
             return
         incoming = snmp.observer.get_execution_context("rfc3412.receiveMessage:request")
         peer = ipaddress.ip_address(incoming["transportAddress"][0].split("%")[0])
-        cred = next((c for c in state.cfg.credentials.values() if
-                     c.enabled and
-                     ((security_model == 2 and c.version == "2c" and wire_name(c.id) == str(name)) or
-                      (security_model == 3 and c.version == "3" and c.username == str(name)))), None)
-        policy = incoming_policy(state.cfg, cred) if cred else None
+        cred, policy, poll_nets = self.adapter._lookup_polling(state.cfg, int(security_model), str(name))
         if policy is None or not policy.polling.enabled:
             return
-        if policy.polling.networks and not any(peer in ipaddress.ip_network(n) for n in policy.polling.networks):
+        if poll_nets and not any(peer in net for net in poll_nets):
             return
         # USM has already accepted the actual protection profile. Only the
         # shared group's incoming minimum belongs to this authorization owner.
-        if cred.version == "3" and int(level) < {"noAuthNoPriv": 1, "authNoPriv": 2, "authPriv": 3}[policy.minimum_security_level]:
+        if cred.version == "3" and int(level) < _SECURITY_LEVELS[policy.minimum_security_level]:
             return
-        self.projection = Projection(state, state.cfg.views[policy.polling.view_id].includes)
+        self.projection = self.adapter._projection(state, state.cfg.views[policy.polling.view_id].includes)
         self.limit = state.cfg.snmp.max_varbinds
         super().process_pdu(snmp, model, security_model, name, level, *rest)
 
@@ -199,6 +293,43 @@ class SnmpAdapter:
         self.inbound = None
         self.pending_sets = {}
         self.set_error = None
+        self._policy_cache_cfg = None
+        self._policy_cache = {}
+        self._projection_state = None
+        self._projection_cache = {}
+
+    def _policy_index(self, cfg):
+        if cfg is self._policy_cache_cfg:
+            return self._policy_cache
+        index = {}
+        for c in cfg.credentials.values():
+            if not c.enabled:
+                continue
+            key = (2, wire_name(c.id)) if c.version == "2c" else (3, c.username)
+            policy = incoming_policy(cfg, c)
+            poll_nets = tuple(ipaddress.ip_network(n) for n in policy.polling.networks) if policy and policy.polling.networks else ()
+            write_nets = tuple(ipaddress.ip_network(n) for n in policy.writing.networks) if policy and policy.writing.networks else ()
+            index[key] = (c, policy, poll_nets, write_nets)
+        self._policy_cache_cfg = cfg
+        self._policy_cache = index
+        return index
+
+    def _lookup_polling(self, cfg, security_model, name):
+        entry = self._policy_index(cfg).get((security_model, name))
+        if entry is None:
+            return None, None, ()
+        return entry[0], entry[1], entry[2]
+
+    def _projection(self, state, includes):
+        if state is not self._projection_state:
+            self._projection_state = state
+            self._projection_cache = {}
+        key = tuple(includes)
+        shared = self._projection_cache.get(key)
+        projection = Projection(state, includes, _shared=shared)
+        if shared is None:
+            self._projection_cache[key] = projection._shared
+        return projection
 
     def status(self):
         c = self.engine.state.cfg
@@ -245,13 +376,193 @@ class SnmpAdapter:
             self.inbound = None
             self.set_error = "unsupported_pysnmp_lifetime"
         builder = self.snmp.get_mib_builder()
-        engine_id, boots = builder.import_symbols("__SNMP-FRAMEWORK-MIB", "snmpEngineID", "snmpEngineBoots")
+        engine_id, boots, engine_time = builder.import_symbols(
+            "__SNMP-FRAMEWORK-MIB", "snmpEngineID", "snmpEngineBoots", "snmpEngineTime"
+        )
         engine_id.syntax = engine_id.syntax.clone(self.engine_id)
         boots.syntax = boots.syntax.clone(self.boots)
+        def on_rollover(wraps):
+            if self.engine.storage_fault or self.boots >= _ENGINE_TIME_MAX or self.boots + wraps >= _ENGINE_TIME_MAX:
+                self.boots = _ENGINE_TIME_MAX
+                boots.syntax = boots.syntax.clone(_ENGINE_TIME_MAX)
+                return False
+            try:
+                self.engine_id, self.boots = self.store.engine_boot(wraps)
+            except Exception:
+                self.boots = _ENGINE_TIME_MAX
+                boots.syntax = boots.syntax.clone(_ENGINE_TIME_MAX)
+                return False
+            boots.syntax = boots.syntax.clone(self.boots)
+            return True
+        engine_time.syntax = _MonotonicEngineTime(0, on_rollover=on_rollover)
         self.snmp.snmpEngineID = engine_id.syntax
+        self._harden_usm()
         ctx = context.SnmpContext(self.snmp)
         self.responder = Responder(self, self.snmp, ctx)
         self.originator = ntforg.NotificationOriginator()
+
+    def _harden_usm(self):
+        """Fix RFC 3414 USM edge cases and cache leaks in pinned PySNMP 7.1.29."""
+        from pysnmp.proto.secmod.rfc3414.service import UsmSecurityParameters
+
+        usm = self.snmp.security_models[3]
+        original_process = usm.process_incoming_message
+        original_generate = usm.generate_response_message
+
+        def hardened_process(snmp_eng, mp_model, max_msg_size, sec_params, sec_model, sec_level, whole_msg, msg):
+            mib_builder = snmp_eng.get_mib_builder()
+            local_eid = mib_builder.import_symbols("__SNMP-FRAMEWORK-MIB", "snmpEngineID")[0].syntax
+            max_scoped = int(max_msg_size) - len(sec_params) - 48
+            decoded = None
+            try:
+                decoded, _ = decoder.decode(sec_params, asn1Spec=UsmSecurityParameters())
+            except Exception:
+                decoded = None
+
+            if decoded is not None:
+                msg_eid = decoded.getComponentByPosition(0)
+                msg_boots = int(decoded.getComponentByPosition(1))
+                msg_time = int(decoded.getComponentByPosition(2))
+                msg_user = decoded.getComponentByPosition(3)
+                msg_auth = decoded.getComponentByPosition(4)
+
+                # RFC 3414 §3.2.3b: report usmStatsUnknownEngineIDs for ANY mismatched
+                # authoritative engine ID so managers with stale cached IDs re-discover
+                # instead of aborting on usmStatsUnknownUserNames.
+                if msg_eid and msg_eid != local_eid:
+                    unknown_eids = mib_builder.import_symbols("__SNMP-USER-BASED-SM-MIB", "usmStatsUnknownEngineIDs")[0]
+                    unknown_eids.syntax += 1
+                    sec_ref = usm._cache.push(msgUserName=b"")
+                    scoped_pdu_data = msg.getComponentByPosition(3)
+                    scoped_pdu = scoped_pdu_data.getComponent() if scoped_pdu_data.getName() == "plaintext" else None
+                    ctx_eid = scoped_pdu.getComponentByPosition(0) if scoped_pdu is not None else local_eid
+                    ctx_name = scoped_pdu.getComponentByPosition(1) if scoped_pdu is not None else b""
+                    raise snmp_error.StatusInformation(
+                        errorIndication=errind.unknownEngineID,
+                        oid=unknown_eids.name,
+                        val=unknown_eids.syntax,
+                        securityStateReference=sec_ref,
+                        securityLevel=1,
+                        contextEngineId=ctx_eid,
+                        contextName=ctx_name,
+                        **({"scopedPDU": scoped_pdu} if scoped_pdu is not None else {}),
+                        maxSizeResponseScopedPDU=max_scoped,
+                    )
+
+                # RFC 3414 §4: allow authenticated authNoPriv time-sync probes for authPriv
+                # users ONLY when the probe is outside the local ±150s / boots window.
+                # In-window authNoPriv requests still fall through to stock USM and return
+                # usmStatsUnsupportedSecLevels.
+                if int(sec_level) == 2 and msg_eid == local_eid and msg_user and (msg_boots or msg_time):
+                    local_boots_obj, local_time_obj = mib_builder.import_symbols(
+                        "__SNMP-FRAMEWORK-MIB", "snmpEngineBoots", "snmpEngineTime"
+                    )
+                    local_boots = int(local_boots_obj.syntax)
+                    local_time = int(local_time_obj.syntax.clone())
+                    out_of_window = (
+                        local_boots == _ENGINE_TIME_MAX
+                        or local_boots != msg_boots
+                        or abs(local_time - msg_time) > 150
+                    )
+                    if out_of_window:
+                        try:
+                            info = usm._SnmpUSMSecurityModel__get_user_info(
+                                snmp_eng.message_dispatcher.mib_instrum_controller,
+                                msg_eid,
+                                msg_user,
+                            )
+                        except NoSuchInstanceError:
+                            info = None
+                        if info is not None:
+                            _, u_sec_name, u_auth_proto, u_auth_key, u_priv_proto, u_priv_key = info
+                            if u_auth_proto != noauth.NoAuth.SERVICE_ID and u_priv_proto != nopriv.NoPriv.SERVICE_ID:
+                                auth_handler = usm.AUTH_SERVICES.get(u_auth_proto)
+                                if auth_handler is not None:
+                                    sec_ref = usm._cache.push(
+                                        msgUserName=msg_user,
+                                        usmUserSecurityName=u_sec_name,
+                                        usmUserAuthProtocol=u_auth_proto,
+                                        usmUserAuthKeyLocalized=u_auth_key,
+                                        usmUserPrivProtocol=u_priv_proto,
+                                        usmUserPrivKeyLocalized=u_priv_key,
+                                    )
+                                    try:
+                                        auth_handler.authenticate_incoming_message(u_auth_key, msg_auth, whole_msg)
+                                    except snmp_error.StatusInformation:
+                                        wrong = mib_builder.import_symbols("__SNMP-USER-BASED-SM-MIB", "usmStatsWrongDigests")[0]
+                                        wrong.syntax += 1
+                                        raise snmp_error.StatusInformation(
+                                            errorIndication=errind.authenticationFailure,
+                                            oid=wrong.name,
+                                            val=wrong.syntax,
+                                            securityStateReference=sec_ref,
+                                            securityLevel=1,
+                                            contextEngineId=local_eid,
+                                            contextName=b"",
+                                            msgUserName=msg_user,
+                                            maxSizeResponseScopedPDU=max_scoped,
+                                        )
+                                    not_in_win = mib_builder.import_symbols("__SNMP-USER-BASED-SM-MIB", "usmStatsNotInTimeWindows")[0]
+                                    not_in_win.syntax += 1
+                                    raise snmp_error.StatusInformation(
+                                        errorIndication=errind.notInTimeWindow,
+                                        oid=not_in_win.name,
+                                        val=not_in_win.syntax,
+                                        securityStateReference=sec_ref,
+                                        securityLevel=2,
+                                        contextEngineId=local_eid,
+                                        contextName=b"",
+                                        msgUserName=msg_user,
+                                        maxSizeResponseScopedPDU=max_scoped,
+                                    )
+
+            before_refs = set(usm._cache._Cache__cache_entries)
+            try:
+                return original_process(snmp_eng, mp_model, max_msg_size, sec_params, sec_model, sec_level, whole_msg, msg)
+            except snmp_error.StatusInformation as exc:
+                # Release orphaned USM security-state entries on error paths without a Report OID.
+                if "oid" not in exc:
+                    for leaked in tuple(set(usm._cache._Cache__cache_entries) - before_refs):
+                        usm.release_state_information(leaked)
+                elif exc.get("errorIndication") == errind.unsupportedSecurityLevel and int(exc.get("securityLevel", 1)) > 1:
+                    # A noAuthNoPriv user cannot authenticate a Report; downgrade to noAuthNoPriv.
+                    entry = usm._cache._Cache__cache_entries.get(exc.get("securityStateReference"))
+                    if entry is not None and entry.get("usmUserAuthProtocol") == noauth.NoAuth.SERVICE_ID:
+                        raise snmp_error.StatusInformation(
+                            errorIndication=exc["errorIndication"],
+                            oid=exc["oid"],
+                            val=exc["val"],
+                            securityStateReference=exc["securityStateReference"],
+                            securityLevel=1,
+                            contextEngineId=exc["contextEngineId"],
+                            contextName=exc["contextName"],
+                            msgUserName=exc["msgUserName"],
+                            maxSizeResponseScopedPDU=exc["maxSizeResponseScopedPDU"],
+                        ) from None
+                raise
+
+        def hardened_generate(snmp_eng, mp_model, global_data, max_msg_size, sec_model, sec_eid, sec_name, sec_level, scoped_pdu, sec_ref, ctx):
+            sec_params, whole = original_generate(
+                snmp_eng, mp_model, global_data, max_msg_size, sec_model, sec_eid, sec_name, sec_level, scoped_pdu, sec_ref, ctx
+            )
+            # RFC 3412 §7.1.7d: Report PDUs must not set the reportable bit (0x04).
+            if ctx in (errind.authenticationFailure, errind.unknownSecurityName, errind.decryptionError):
+                header_data = global_data.getComponentByPosition(1)
+                if header_data.getComponentByPosition(2).asOctets() == b"\x04":
+                    header_data.setComponentByPosition(
+                        2, a.OctetString(b"\x00"),
+                        verifyConstraints=False, matchTags=False, matchConstraints=False,
+                    )
+                    whole = encoder.encode(global_data)
+            return sec_params, whole
+
+        usm.process_incoming_message = hardened_process
+        usm.generate_response_message = hardened_generate
+
+    def _ensure_dispatcher(self):
+        if self.snmp.transport_dispatcher is None:
+            self.snmp.register_transport_dispatcher(_MonotonicAsyncioDispatcher())
+            self.snmp.set_user_context(automaticTransportDispatcher=0)
 
     async def reconcile(self):
         async with self.io_lock:
@@ -296,16 +607,17 @@ class SnmpAdapter:
         incoming = any(p and (p.polling.enabled or
                        (p.writing.enabled and self.inbound is not None and not self.inbound.error)) for p in policies)
         if not incoming:
-            self._unbind()
+            await self._unbind_async()
         elif not self.listening or self.binding != binding:
-            self._unbind()
+            await self._unbind_async()
             module = udp6 if ":" in binding[0] else udp
             domain = module.DOMAIN_NAME
-            transport = module.Udp6Transport() if module is udp6 else module.UdpTransport()
+            transport = _manage_transport(module.Udp6Transport() if module is udp6 else module.UdpTransport())
             try:
                 transport.open_server_mode(binding)
                 # Pinned PySNMP transport exposes completion of its asyncio bind task.
                 await transport._lport
+                self._ensure_dispatcher()
                 config.add_transport(self.snmp, domain, transport)
                 self.listener, self.listener_domain = transport, domain
                 self.listening, self.binding = True, binding
@@ -321,10 +633,11 @@ class SnmpAdapter:
             c = s.cfg.credentials[t["credential_id"]]
             module = udp6 if ":" in t["address"] else udp
             domain = module.DOMAIN_NAME + (100, index)
-            transport = module.Udp6Transport() if module is udp6 else module.UdpTransport()
+            transport = _manage_transport(module.Udp6Transport() if module is udp6 else module.UdpTransport())
             try:
                 transport.open_client_mode((t["source_address"] or ("::" if module is udp6 else "0.0.0.0"), 0))
                 await transport._lport
+                self._ensure_dispatcher()
                 config.add_transport(self.snmp, domain, transport)
                 config.add_target_parameters(self.snmp, wire_name(tid), wire_name(c.id) if c.version == "2c" else c.username,
                                              c.security_level, mpModel=1 if c.version == "2c" else 3)
@@ -345,25 +658,22 @@ class SnmpAdapter:
         if (self.engine.storage_fault or snmp is not self.snmp or not self.listening or not state.gate() or
                 (int(model), int(security_model)) not in ((1, 2), (3, 3))):
             return None
-        for credential in state.cfg.credentials.values():
-            if credential_id is not None and credential.id != credential_id:
-                continue
-            matches = ((security_model == 2 and credential.version == "2c" and wire_name(credential.id) == str(name)) or
-                       (security_model == 3 and credential.version == "3" and credential.username == str(name)))
-            if not credential.enabled or not matches:
-                continue
-            # The incoming authentication must still be the installed registration,
-            # not a newly edited credential that reuses its security name.
-            if self.configured.get(credential.id) != credential.model_dump():
+        entry = self._policy_index(state.cfg).get((int(security_model), str(name)))
+        if entry is None:
+            return None
+        credential, policy, _, write_nets = entry
+        if credential_id is not None and credential.id != credential_id:
+            return None
+        # The incoming authentication must still be the installed registration,
+        # not a newly edited credential that reuses its security name.
+        if self.configured.get(credential.id) != credential.model_dump():
+            return None
+        if policy is not None:
+            if credential.version == "3" and int(level) < _SECURITY_LEVELS[policy.minimum_security_level]:
                 return None
-            policy = incoming_policy(state.cfg, credential)
-            if policy is not None:
-                if credential.version == "3" and int(level) < {"noAuthNoPriv": 1, "authNoPriv": 2, "authPriv": 3}[policy.minimum_security_level]:
-                    return None
-                if policy.writing.networks and not any(peer in ipaddress.ip_network(n) for n in policy.writing.networks):
-                    return None
-            return credential
-        return None
+            if write_nets and not any(peer in net for net in write_nets):
+                return None
+        return credential
 
     def _current_set(self, request):
         state = self.engine.state
@@ -514,6 +824,13 @@ class SnmpAdapter:
             self.listener = None
         self.binding = None
 
+    async def _unbind_async(self):
+        closed = getattr(self.listener, "_closed", None)
+        self._unbind()
+        if closed is not None and not closed.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(closed.wait(), 1.0)
+
     def _close_senders(self):
         for tid, (domain, transport) in self.send_transports.items():
             config.delete_transport(self.snmp, domain)
@@ -550,9 +867,13 @@ class SnmpAdapter:
                     status = "locally-failed"
             await self.engine.execute("notification-result", dict(notification_id=e["id"], target_id=tid, status=status, attempted=True))
 
+    async def _close_async(self):
+        await self._unbind_async()
+        self.close()
+
     async def reboot(self):
         async with self.io_lock:
-            self.close()
+            await self._close_async()
             self.cold_sent = False
             self.configured = {}
             await self._reconcile()
@@ -567,3 +888,5 @@ class SnmpAdapter:
             self.snmp.close_dispatcher()
             self.snmp = None
         self.inbound = None
+        self._projection_state = None
+        self._projection_cache = {}

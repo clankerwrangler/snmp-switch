@@ -136,9 +136,24 @@ class Store:
             self.last_event = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
             self._confirmed_administrator = self.get("admin_hash")
             self._confirmed_viewer = ViewerPolicy.model_validate(self.get("management_viewer", {}))
+            self._format_v2 = False
+            self._auth_version = self._data_version()
+            self._committed_kv = {}
         except BaseException:
             self.db.close()
             raise
+
+    def _data_version(self):
+        return self.db.execute("PRAGMA data_version").fetchone()[0]
+
+    def _refresh_auth_cache(self):
+        version = self._data_version()
+        if version != self._auth_version:
+            self._confirmed_administrator = self.get("admin_hash")
+            self._confirmed_viewer = ViewerPolicy.model_validate(self.get("management_viewer", {}))
+            self._format_v2 = False
+            self._committed_kv.clear()
+            self._auth_version = version
 
     def require_healthy(self):
         if self.fault_reason or self.closed:
@@ -148,7 +163,7 @@ class Store:
         # Authentication remains available without exposing an uncommitted setup
         # write. Healthy reads also observe an independently completed setup.
         if not self.fault_reason and not self.closed:
-            self._confirmed_administrator = self.get("admin_hash")
+            self._refresh_auth_cache()
         return self._confirmed_administrator
 
     def _fault(self, reason):
@@ -161,6 +176,13 @@ class Store:
 
     def put(self, key, value):
         self.require_healthy()
+        if key in ("configuration_format", "lab_configuration", "startup_configuration", "startup_revision"):
+            self._format_v2 = False
+        if key == "admin_hash":
+            self._auth_version = -1
+        elif key == "management_viewer":
+            self._auth_version = -1
+        self._committed_kv.pop(key, None)
         self.db.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (key, self.cipher.encrypt(json.dumps(value).encode())))
 
     def create_administrator(self, password_hash):
@@ -169,11 +191,12 @@ class Store:
         with self.transaction():
             result = self.db.execute("INSERT OR IGNORE INTO kv VALUES (?, ?)", ("admin_hash", encrypted))
         self._confirmed_administrator = self.get("admin_hash")
+        self._auth_version = self._data_version()
         return result.rowcount == 1
 
     def viewer_policy(self):
         if not self.fault_reason and not self.closed:
-            self._confirmed_viewer = ViewerPolicy.model_validate(self.get("management_viewer", {}))
+            self._refresh_auth_cache()
         return self._confirmed_viewer
 
     def configure_viewer(self, expected_generation, enabled, password_hash=None):
@@ -181,13 +204,14 @@ class Store:
         with self.transaction():
             # Serialize independent SQLite connections before comparing policy.
             self.db.execute("BEGIN IMMEDIATE")
-            current = self.viewer_policy()
+            current = ViewerPolicy.model_validate(self.get("management_viewer", {}))
             if current.generation != expected_generation:
                 raise ViewerConflict("Viewer access changed; reload and retry")
             candidate = ViewerPolicy(enabled=enabled, generation=current.generation + 1,
                                      password_hash=password_hash if password_hash is not None else current.password_hash)
             self.put("management_viewer", candidate.model_dump())
         self._confirmed_viewer = candidate
+        self._auth_version = self._data_version()
         return candidate
 
     def configuration_format(self):
@@ -224,6 +248,8 @@ class Store:
         return Configuration.model_validate(raw) if raw is not None else None
 
     def _rollback(self, failure):
+        self._format_v2 = False
+        self._committed_kv.clear()
         try:
             self.db.rollback()
         except Exception as undo:
@@ -242,6 +268,8 @@ class Store:
         try:
             self.db.commit()
         except Exception as failure:
+            self._format_v2 = False
+            self._committed_kv.clear()
             if not self.db.in_transaction:
                 self._fault("storage_commit_unknown")
                 raise CommitUncertain("Storage commit outcome is unknown") from failure
@@ -249,8 +277,9 @@ class Store:
             raise
 
     def commit(self, state, idempotency, durable=True, radius_metadata=None, save_startup=False):
+        encoded_updates = {}
         with self.transaction():
-            initial = self.configuration_format() != 2
+            initial = (not self._format_v2) and (self.configuration_format() != 2)
             if initial or durable:
                 lab, logical = split_configuration(state.cfg)
                 self.put("lab_configuration", lab)
@@ -262,17 +291,29 @@ class Store:
                 self.db.execute("DELETE FROM kv WHERE key = ?", ("configuration",))
             # Revisions and protocol bookkeeping remain durable even when an
             # ordinary logical edit does not save startup configuration.
-            self.put("configuration_revision", state.configuration_revision)
-            self.put("revision", state.revision)
-            self.put("idempotency", idempotency)
-            self.put("outbox", state.outbox)
-            self.put("radius_accounting_outbox", state.accounting_outbox)
-            self.put("radius_accounting_sequence", state.accounting_sequence)
-            self.put("radius_accounting_drops", state.accounting_drops)
+            # On non-durable runtime commits, skip re-encrypting unchanged KV blobs.
+            kv_pairs = (
+                ("configuration_revision", state.configuration_revision),
+                ("revision", state.revision),
+                ("idempotency", idempotency),
+                ("outbox", state.outbox),
+                ("radius_accounting_outbox", state.accounting_outbox),
+                ("radius_accounting_sequence", state.accounting_sequence),
+                ("radius_accounting_drops", state.accounting_drops),
+            )
+            for key, value in kv_pairs:
+                encoded = json.dumps(value)
+                if initial or durable or self._committed_kv.get(key) != encoded:
+                    self.put(key, value)
+                    encoded_updates[key] = encoded
             if radius_metadata:
                 self._radius_metadata(radius_metadata)
-            self.db.executemany("INSERT INTO events VALUES (?, ?)", [(e["id"], json.dumps(e)) for e in state.events if e["id"] > self.last_event])
-            self.db.execute("DELETE FROM events WHERE id < ?", (max(0, state.event_id - 2000),))
+            new_events = [(e["id"], json.dumps(e)) for e in state.events if e["id"] > self.last_event]
+            if new_events:
+                self.db.executemany("INSERT INTO events VALUES (?, ?)", new_events)
+                self.db.execute("DELETE FROM events WHERE id < ?", (max(0, state.event_id - 2000),))
+        self._format_v2 = True
+        self._committed_kv.update(encoded_updates)
         self.last_event = state.event_id
 
     def radius_decisions(self):
@@ -294,13 +335,13 @@ class Store:
     def events(self):
         return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM events ORDER BY id")]
 
-    def engine_boot(self):
+    def engine_boot(self, increment=1):
         with self.transaction():
             identity = self.get("engine_identity")
             if identity is None:
                 # RFC 3411: first bit clear, administratively unique 12-octet ID.
                 identity = (bytes([0x40]) + os.urandom(11)).hex()
-            boots = self.get("engine_boots", 0) + 1
+            boots = self.get("engine_boots", 0) + increment
             if boots >= 2147483647:
                 raise RuntimeError("SNMP engine boot counter exhausted; replace engine identity administratively")
             self.put("engine_identity", identity)
