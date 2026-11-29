@@ -78,12 +78,19 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await dialog.getByRole('button', {name: 'Cancel', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
 
-  // Verify SNMP section filter pills work and reset to All sections.
-  await page.locator('[data-snmp-tab=views]').click();
-  assert.equal(await page.getByRole('heading', {name: 'SNMPv3 users', exact: true}).count(), 0);
-  await page.getByRole('heading', {name: 'OID views', exact: true}).waitFor();
-  await page.locator('[data-snmp-tab=all]').click();
-  await page.getByRole('heading', {name: 'SNMPv3 users', exact: true}).waitFor();
+  // Verify NO SNMP section filter pills exist, and SNMPv3 users & SNMPv3 groups sit directly side-by-side.
+  assert.equal(await page.locator('[data-snmp-tab], .snmp-section-bar').count(), 0);
+  const snmpBoxes = await page.evaluate(() => {
+    const byTitle = title => {
+      const card = [...document.querySelectorAll('section.card')].find(c => c.querySelector('h2')?.textContent?.trim() === title);
+      if (!card) return null;
+      const r = card.getBoundingClientRect();
+      return {x: r.x, y: r.y, width: r.width};
+    };
+    return {v3Users: byTitle('SNMPv3 users'), v3Groups: byTitle('SNMPv3 groups'), v2c: byTitle('SNMPv2c communities'), oid: byTitle('OID views')};
+  });
+  assert.ok(snmpBoxes.v3Users && snmpBoxes.v3Groups && snmpBoxes.v3Groups.x > snmpBoxes.v3Users.x && Math.abs(snmpBoxes.v3Groups.y - snmpBoxes.v3Users.y) < 5, `SNMPv3 users and groups must sit side-by-side: ${JSON.stringify(snmpBoxes)}`);
+  assert.ok(snmpBoxes.v2c && snmpBoxes.oid && snmpBoxes.oid.x > snmpBoxes.v2c.x && Math.abs(snmpBoxes.oid.y - snmpBoxes.v2c.y) < 5, `SNMPv2c and OID views must sit side-by-side: ${JSON.stringify(snmpBoxes)}`);
 
   // Verify Quick Setup supports SNMPv3 authPriv (mock listener bind only, real API for group/user/save).
   const settingsRoute = async route => {
@@ -112,6 +119,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   }
 
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
+  await page.evaluate(() => window.scrollTo(0, 0));
   await screenshot('ux-snmp-desktop.png');
 
   // 2. Top-bar persistent Reboot switch works from Overview.
@@ -143,14 +151,36 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   }
 
   await page.locator('nav button[data-id=overview]').click();
-  // Ensure we have at least 3 ports for bulk edit + topology screenshot.
-  while (Object.keys((await state()).ports).length < 3) {
+  // Ensure we have at least 4 ports for side-by-side layout, Ctrl/Shift+click multi-select, and topology.
+  assert.equal(await page.locator('nav button[data-id=interfaces]').count(), 0, 'Interfaces tab must be folded into Overview');
+  while (Object.keys((await state()).ports).length < 4) {
     await page.getByRole('button', {name: '+ Add port', exact: true}).click();
     await dialog.getByRole('button', {name: 'Add port', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
   }
-  const ports = Object.values((await state()).ports);
+  const ports = Object.values((await state()).ports).sort((a, b) => a.bridge_port - b.bridge_port);
   const targetPort = ports[0];
+  await page.locator(`button[data-action=select-port][data-id="${targetPort.id}"]`).click();
+
+  // Verify sticky top bar, amber unsaved badge + highlighted Save button, and side-by-side Overview on desktop.
+  const overviewLayout = await page.evaluate(() => {
+    const header = document.querySelector('header.sticky-bar');
+    const card = document.querySelector('.port-card')?.getBoundingClientRect();
+    const detail = document.querySelector('.port-detail')?.getBoundingClientRect();
+    return {
+      sticky: header ? getComputedStyle(header).position : null,
+      card: card ? {x: card.x, y: card.y} : null,
+      detail: detail ? {x: detail.x, y: detail.y} : null,
+    };
+  });
+  assert.equal(overviewLayout.sticky, 'sticky');
+  assert.ok(overviewLayout.card && overviewLayout.detail && overviewLayout.detail.x > overviewLayout.card.x && Math.abs(overviewLayout.detail.y - overviewLayout.card.y) < 5, `Port map and Selected port panel must sit side-by-side: ${JSON.stringify(overviewLayout)}`);
+
+  // Double-clicking any faceplate port (even an unselected one) opens Configure <port> directly.
+  await page.locator(`button.port[data-id="${ports[1].id}"]`).dblclick();
+  await dialog.getByRole('heading', {name: `Configure ${ports[1].name}`, exact: true}).waitFor();
+  await dialog.getByRole('button', {name: 'Cancel', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
   await page.locator(`button[data-action=select-port][data-id="${targetPort.id}"]`).click();
 
   // Inline quick Admin down / Admin up and Force link fault / Clear link fault toggles.
@@ -161,6 +191,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   };
   await patchPort('.port-quick-bar button[data-action=port-toggle-admin]');
   assert.equal((await state()).ports[targetPort.id].admin_up, false);
+  await page.locator('#configuration-status.config-pill.unsaved').waitFor();
+  await page.locator('#save-configuration.primary.save-highlight').waitFor();
   await patchPort('.port-quick-bar button[data-action=port-toggle-admin]');
   assert.equal((await state()).ports[targetPort.id].admin_up, true);
   await patchPort('.port-quick-bar button[data-action=port-toggle-fault]');
@@ -191,13 +223,38 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.deepEqual(editedPort.forbidden, [200]);
   assert.ok(editedPort.admitted.includes(1) && editedPort.admitted.includes(100) && !editedPort.admitted.includes(200));
 
-  // Bulk configure ports on Interfaces page.
-  await page.locator('nav button[data-id=interfaces]').click();
+  // Faceplate Ctrl+click and Shift+click multi-select -> Multi-port selection panel -> quick Admin + Bulk configure.
+  await page.locator(`button.port[data-id="${ports[1].id}"]`).click();
+  await page.locator(`button.port[data-id="${ports[2].id}"]`).click({modifiers: ['Control']});
+  await page.locator('.multi-port-detail').getByRole('heading', {name: '2 ports selected', exact: true}).waitFor();
+  assert.equal(await page.locator('button.port.multi-selected').count(), 2);
+  // Shift+click selects contiguous range ports[1]..ports[3] (3 ports).
+  await page.locator(`button.port[data-id="${ports[1].id}"]`).click();
+  await page.locator(`button.port[data-id="${ports[3].id}"]`).click({modifiers: ['Shift']});
+  await page.locator('.multi-port-detail').getByRole('heading', {name: '3 ports selected', exact: true}).waitFor();
+  assert.equal(await page.locator('button.port.multi-selected').count(), 3);
+  await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
+  await screenshot('ux-overview-multiselect-desktop.png');
+  // Quick bulk Admin down -> Admin up from multi-port panel.
+  const bulkDown = page.waitForResponse(r => r.url().endsWith('/api/v1/ports/bulk') && r.request().method() === 'POST');
+  await page.locator('.multi-port-detail').getByRole('button', {name: 'Admin down', exact: true}).click();
+  assert.equal((await bulkDown).status(), 200);
+  for (const p of ports.slice(1, 4)) assert.equal((await state()).ports[p.id].admin_up, false);
+  const bulkUp = page.waitForResponse(r => r.url().endsWith('/api/v1/ports/bulk') && r.request().method() === 'POST');
+  await page.locator('.multi-port-detail').getByRole('button', {name: 'Admin up', exact: true}).click();
+  assert.equal((await bulkUp).status(), 200);
+  for (const p of ports.slice(1, 4)) assert.equal((await state()).ports[p.id].admin_up, true);
+  // Clear selection returns to single-port details.
+  await page.locator('.multi-port-detail').getByRole('button', {name: 'Clear selection', exact: true}).click();
+  assert.equal(await page.locator('.multi-port-detail').count(), 0);
+
+  // Switch to Counters table view inside Overview, sync multi-select checkboxes, and Bulk configure ports.
+  await page.locator('[data-port-view=counters]').click();
   const bulkTargets = ports.slice(1, 3);
   for (const p of bulkTargets) {
     await page.locator(`input.port-select-cb[data-port-id="${p.id}"]`).check();
   }
-  await page.locator('#bulk-configure-ports').click();
+  await page.locator('.multi-port-detail').getByRole('button', {name: 'Bulk configure 2 ports', exact: true}).click();
   await dialog.locator('select[name=bulk_speed]').selectOption('2500000000');
   await dialog.locator('select[name=bulk_lldp]').selectOption('txOnly');
   await dialog.locator('select[name=bulk_vlan_mode]').selectOption('access');
@@ -212,9 +269,9 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     assert.deepEqual(afterBulk.ports[p.id].admitted, [100]);
     assert.deepEqual(afterBulk.ports[p.id].untagged, [100]);
   }
+  await page.locator('[data-port-view=faceplate]').click();
 
   // Create & attach new endpoint in one flow with Generate MAC + VLAN tag dropdown.
-  await page.locator('nav button[data-id=overview]').click();
   const freePort = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
   assert.ok(freePort, 'Expected a free port for create-and-attach');
   await page.locator(`button[data-action=select-port][data-id="${freePort.id}"]`).click();
@@ -237,9 +294,14 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.equal(createdEp.sources[0].tag, 100);
   assert.equal(afterAttach.attachments[createdEp.id], freePort.id);
 
-  // Capture polished Overview & 2-switch Topology screenshots for visual review.
+  // Capture polished Overview (side-by-side + unsaved amber badge), RADIUS (split CA/Client cards), and Topology screenshots.
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
   await screenshot('ux-overview-desktop.png');
+
+  await page.locator('nav button[data-id=radius]').click();
+  await page.locator('#radius-ca-materials').waitFor();
+  await page.locator('#radius-client-materials').waitFor();
+  await screenshot('ux-radius-desktop.png');
 
   await page.locator('nav button[data-id=topology]').click();
   await page.getByRole('button', {name: '+ Add switch', exact: true}).first().click();
@@ -260,9 +322,9 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
   await screenshot('ux-topology-desktop.png');
 
-  // Verify mobile viewport fits cleanly without horizontal overflow on SNMP & Overview.
+  // Verify mobile viewport fits cleanly without horizontal overflow on Overview, SNMP, RADIUS, Topology.
   await page.setViewportSize({width: 390, height: 844});
-  for (const dest of ['overview', 'snmp', 'interfaces', 'topology']) {
+  for (const dest of ['overview', 'snmp', 'radius', 'topology']) {
     await page.locator(`nav button[data-id=${dest}]`).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
   }

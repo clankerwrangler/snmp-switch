@@ -77,17 +77,20 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
     assert.deepEqual([...viewerAuth.permissions].sort(),['scenario:export','state:read']);
     const readOnlyActions=new Set(['nav','select-port','event-port','event-client','event-endpoint','event-latest','event-next','event-previous','export','logout']);
     const beforeBrowsing=uiWrites.length;
-    for(const destination of ['overview','endpoints','vlans','fdb','interfaces','events','snmp','radius','settings']) {
+    for(const destination of ['overview','endpoints','vlans','fdb','events','snmp','radius','settings']) {
       const nav=viewer.locator(`nav [data-id=${destination}]`);
       await nav.focus();await viewer.keyboard.press('Enter');
       assert.equal(await nav.getAttribute('aria-current'),'page');
       for(const action of await viewer.locator('[data-action]').evaluateAll(elements=>elements.map(el=>el.dataset.action)))assert.ok(readOnlyActions.has(action),'Viewer mutation affordance: '+action);
       assert.equal(await viewer.locator('dialog[open],#viewer-access').count(),0);
     }
-    // Interface names and attachment links remain usable read-only port navigation.
-    await viewer.locator('nav [data-id=interfaces]').click();
-    const portLink=viewer.locator('table button[data-action=event-port]').first();
+    // Interface counters toggle inside Overview and port links remain usable read-only navigation.
+    await viewer.locator('nav [data-id=overview]').click();
+    await viewer.locator('[data-port-view=counters]').click();
+    for(const action of await viewer.locator('[data-action]').evaluateAll(elements=>elements.map(el=>el.dataset.action)))assert.ok(readOnlyActions.has(action),'Viewer mutation affordance in counters table: '+action);
+    const portLink=viewer.locator('.port-card table button[data-action=event-port]').first();
     if(await portLink.count()){await portLink.click();assert.equal(await viewer.locator('nav [data-id=overview]').getAttribute('aria-current'),'page');}
+    await viewer.locator('[data-port-view=faceplate]').click();
     await viewer.locator('#simulation-summary').focus();await viewer.keyboard.press('Enter');
     assert.equal(await viewer.locator('.simulation-time').isVisible(),true);
     assert.equal(await viewer.locator('#simulation [data-action]').count(),0);

@@ -32,9 +32,6 @@
 .readiness-list{margin:8px 0 0;padding-left:18px;font-size:11px;line-height:1.65;color:#4f5f3b}
 .readiness-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .readiness-actions button{margin-left:0;font-size:11px;padding:7px 11px}
-.snmp-section-bar{display:flex;flex-wrap:wrap;gap:8px;padding:2px 0 4px}
-.tab-pill{padding:7px 12px;font-size:11px;border-radius:999px;border:1px solid #dce2d8;background:#fff;color:#4d5f47}
-.tab-pill.active{background:#edf5e4;border-color:#9fc077;color:#2c4720;font-weight:600}
 .copy-inline{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;min-width:0}
 .copy-btn{font-size:10px;padding:4px 8px;border-color:#d8e2cf;background:#f7faf3;color:#455d36}
 .copy-btn:hover{background:#eaf2df}
@@ -90,3 +87,51 @@
 .inline-callout{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 12px;margin:10px 0 4px;border:1px dashed #cdd9c2;border-radius:7px;background:#f8fbf3;font-size:11px;color:#516446}
 .inline-callout button{padding:6px 10px;font-size:11px}
 @media(max-width:680px){.setting-row{flex-wrap:wrap}.row-buttons{flex-wrap:wrap}.readiness-actions{width:100%}.port-quick-bar{align-items:flex-start}.vlan-matrix-table{white-space:normal}.source-row{grid-template-columns:1fr 1fr}.mac-field,.tag-field{grid-column:1/-1}}
+
+/* Round 2 UX: sticky top bar, prominent unsaved state, side-by-side overview, multi-select faceplate, view toggle */
+header.sticky-bar{position:sticky;top:0;z-index:30;background:rgba(255,255,255,.95);backdrop-filter:blur(8px);min-height:60px;height:auto;padding:10px 36px;flex-wrap:wrap}
+header.sticky-bar .header-controls{gap:12px;flex-wrap:wrap;justify-content:flex-end}
+header.sticky-bar .configuration-actions{gap:8px;margin-top:0}
+header.sticky-bar .configuration-actions button{padding:7px 11px;font-size:11px}
+.page{padding-top:20px}
+.page-heading{margin-bottom:16px}
+.config-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;font-size:11px;line-height:1.2;white-space:nowrap}
+.config-pill.saved{background:#f2f5ee;border:1px solid #e0e6d9;color:#7b896f}
+.config-pill.unsaved{background:#fff3d6;border:1px solid #e0a943;color:#855200;font-weight:650}
+.unsaved-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#d98218;flex-shrink:0;box-shadow:0 0 0 3px #e59c2e33}
+.pill.amber .unsaved-dot{width:5px;height:5px;margin-right:4px;box-shadow:none}
+.save-highlight{box-shadow:0 1px 6px #8cb54655}
+.stats-compact{margin-bottom:16px;gap:12px}
+.stats-compact .stat{padding:12px 16px}
+.stats-compact .stat strong{font-size:25px;margin:3px 0 2px}
+.overview-split{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:18px;align-items:start}
+.overview-split.split-stacked{grid-template-columns:minmax(0,1fr)}
+.overview-split:not(.split-stacked) .port-grid{grid-template-columns:repeat(8,minmax(0,1fr));gap:7px 6px}
+.overview-split:not(.split-stacked) .switch-chassis{margin:0 16px;padding:15px 13px 12px}
+.overview-split:not(.split-stacked) .port-detail .port-heading{padding:18px 20px}
+.overview-split:not(.split-stacked) .port-detail .detail-body{padding:0 20px 20px}
+.overview-split:not(.split-stacked) .port-properties{gap:16px;padding:14px 0}
+.overview-split:not(.split-stacked) .authentication-clients thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.overview-split:not(.split-stacked) .authentication-clients,.overview-split:not(.split-stacked) .authentication-clients tbody{display:block}
+.overview-split:not(.split-stacked) .authentication-clients tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:2px 12px;padding:10px 0;border-bottom:1px solid var(--line)}
+.overview-split:not(.split-stacked) .authentication-clients td{display:block;border:0;padding:5px 2px}
+.overview-split:not(.split-stacked) .authentication-clients td:before{content:attr(data-label);display:block;color:var(--muted);font-size:10px;margin-bottom:4px}
+.overview-split:not(.split-stacked) .authentication-clients td:nth-child(3),.overview-split:not(.split-stacked) .authentication-clients td:nth-child(5){grid-column:1/-1}
+.authentication-clients .pill{white-space:nowrap}
+.port{position:relative}
+.port.multi-selected{outline:2px solid #4e7e2f;outline-offset:1px;background:#e1efd0}
+.port.multi-selected::after{content:'✓';position:absolute;top:2px;right:4px;font-size:9px;font-weight:700;color:#35611b}
+.chassis-foot{align-items:center;gap:8px;font-size:9px;letter-spacing:.4px}
+.quiet-btn{padding:4px 8px;font-size:10px;border-color:#d8dfd0;background:transparent;color:#62735b;font-weight:500}
+.quiet-btn:hover{background:#edf2e6;color:#2c4024}
+.port-map-hint{margin:10px 18px 16px;font-size:10px;color:var(--muted)}
+.counters-foot{padding:10px 20px 14px;border-top:1px solid #eef1e8;display:flex;justify-content:flex-end}
+.view-toggle{display:inline-flex;border:1px solid #d7dfd0;border-radius:6px;overflow:hidden;background:#f5f7f1}
+.view-toggle-btn{border:0;border-radius:0;background:transparent;padding:5px 10px;font-size:11px;color:#5a6c52;box-shadow:none}
+.view-toggle-btn:hover{background:#ebf0e4;box-shadow:none}
+.view-toggle-btn.active{background:#fff;color:#264219;font-weight:600;box-shadow:0 1px 2px #1c342112}
+.multi-port-list{margin-top:12px}
+.multi-port-list th,.multi-port-list td{padding:9px 10px}
+@media(max-width:1360px){.overview-split:not(.split-stacked) .port-grid{grid-template-columns:repeat(6,minmax(0,1fr))}}
+@media(max-width:1100px){.overview-split{grid-template-columns:minmax(0,1fr)}header.sticky-bar{padding:10px 22px}}
+@media(max-width:680px){header.sticky-bar{padding:8px 14px;gap:8px}header.sticky-bar .header-controls{width:100%;justify-content:flex-end;gap:8px}header.sticky-bar .configuration-actions{margin-top:0;gap:6px;flex:1 1 auto;justify-content:flex-start}header.sticky-bar #simulation{margin-left:auto}header.sticky-bar .configuration-actions button{padding:6px 8px;font-size:10px}.config-pill{padding:4px 8px;font-size:10px}.overview-split:not(.split-stacked) .port-grid{grid-template-columns:repeat(6,minmax(0,1fr))}}
