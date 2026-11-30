@@ -178,7 +178,11 @@ const path = require('node:path');
     await page.locator(`button[data-action=delete-endpoint][data-id="${added.id}"]`).click();await page.getByRole('button',{name:'Delete record',exact:true}).click();await page.locator('dialog[open]').waitFor({state:'hidden'});
     await page.locator('nav button[data-id=events]').click();await page.locator('#event-text').fill('');await page.locator('#event-subject').fill('');
     await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-    for(const el of await page.locator('#event-history button,#event-history input,#event-history select').all()){if(await el.isVisible()){const box=await el.boundingBox();assert.ok(box.x>=0&&box.x+box.width<=390);}}
+    // Sample one rendered tree: periodic refresh can detach a control between
+    // the locator query and a later boundingBox protocol call.
+    const historyControls=await page.locator('#event-history button,#event-history input,#event-history select').evaluateAll(controls=>controls.map(control=>{const box=control.getBoundingClientRect();return {x:box.x,width:box.width,height:box.height,visible:getComputedStyle(control).visibility==='visible'};}).filter(box=>box.visible&&box.width>0&&box.height>0));
+    assert.ok(historyControls.length>0);
+    for(const box of historyControls)assert.ok(box.x>=0&&box.x+box.width<=390);
     await screenshot('event-history-mobile.png');await page.setViewportSize({width:1440,height:1100});await screenshot('event-history-desktop.png');
     await page.locator('nav button[data-id=overview]').click();
     if(previousPort)await page.locator(`button[data-action=select-port][data-id="${previousPort}"]`).click();
@@ -1120,7 +1124,11 @@ const path = require('node:path');
     assert.equal(await page.locator('.port.selected').getAttribute('data-id'),sharedPort);assert.equal(await page.evaluate(()=>scrollY),scroll);
     await screenshot('port-detail-desktop.png');
     await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-    for(const node of await detail.locator('button,summary').all()){if(await node.isVisible()){const box=await node.boundingBox();assert.ok(box.x>=0&&box.x+box.width<=390);}}
+    // Sample one rendered tree: periodic refresh can detach a control between
+    // the locator query and a later boundingBox protocol call.
+    const detailControls=await detail.locator('button,summary').evaluateAll(controls=>controls.map(control=>{const box=control.getBoundingClientRect();return {x:box.x,width:box.width,height:box.height,visible:getComputedStyle(control).visibility==='visible'};}).filter(box=>box.visible&&box.width>0&&box.height>0));
+    assert.ok(detailControls.length>0);
+    for(const box of detailControls)assert.ok(box.x>=0&&box.x+box.width<=390);
     await screenshot('port-detail-mobile.png');await page.setViewportSize({width:1440,height:1100});
     const historyWrites=mutations.length;
     await page.locator('nav button[data-id=events]').click();await page.locator('#event-category').selectOption('Access');
