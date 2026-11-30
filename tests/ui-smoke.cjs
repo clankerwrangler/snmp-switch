@@ -202,13 +202,17 @@ const path = require('node:path');
         for(const body of await page.locator('#radius-config > .card > .detail-body').all())assert.equal(await body.isVisible(),true);
         assert.equal(await page.locator('#radius-servers button[data-action=radius-server]').isVisible(),true);
         const layout=await page.locator('#radius-config').evaluate(el=>{
-          const box=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width};};
-          return {container:box(el),access:box(el.querySelector('#radius-access')),ca:box(el.querySelector('#radius-ca-materials')),templates:box(el.querySelector('#radius-templates')),client:box(el.querySelector('#radius-client-materials'))};
+          const box=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};};
+          return {container:box(el),access:box(el.querySelector('#radius-access')),ca:box(el.querySelector('#radius-ca-materials')),templates:box(el.querySelector('#radius-templates')),client:box(el.querySelector('#radius-client-materials')),accounting:box(el.querySelector('#radius-accounting')),dynamic:box(el.querySelector('#radius-dynamic'))};
         });
         if(viewport.width>1180){
           assert.ok(layout.access.width<layout.container.width);
           assert.ok(layout.ca.x>layout.access.x&&Math.abs(layout.ca.y-layout.access.y)<2);
+          assert.ok(Math.abs(layout.ca.height-layout.access.height)<2);
           assert.ok(layout.client.x>layout.templates.x&&Math.abs(layout.client.y-layout.templates.y)<2);
+          assert.ok(Math.abs(layout.client.height-layout.templates.height)<2);
+          assert.ok(layout.dynamic.x>layout.accounting.x&&Math.abs(layout.dynamic.y-layout.accounting.y)<2);
+          assert.ok(Math.abs(layout.dynamic.height-layout.accounting.height)<2);
         }else{
           assert.ok(Math.abs(layout.access.x-layout.ca.x)<1);assert.ok(Math.abs(layout.access.width-layout.container.width)<1);
         }
