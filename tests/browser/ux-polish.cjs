@@ -288,6 +288,9 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.match(generatedMac, /^02:[0-9a-f]{2}(:[0-9a-f]{2}){4}$/);
   await dialog.locator('select[name=tag_preset]').selectOption('100');
   assert.equal(await dialog.locator('details.metadata-drawer').evaluate(el => el.open), false);
+  // Decluttered metadata drawer has direct textarea with aria-label and zero duplicate inner <label>.
+  assert.equal(await dialog.locator('details.metadata-drawer label').count(), 0);
+  assert.equal(await dialog.locator('details.metadata-drawer textarea[name=metadata]').getAttribute('aria-label'), 'JSON metadata');
   await dialog.getByRole('button', {name: 'Create & attach endpoint', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
   const afterAttach = await state();
@@ -420,6 +423,121 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
       }
     }
     await page.setViewportSize({width: 1440, height: 1100});
+
+    // Verify idle 1.5s polling updates the Simulation clock in place without tearing down
+    // DOM nodes or closing/disrupting open disclosures (Returned RADIUS attributes, Authentication history).
+    const waitForPollCycle = async () => {
+      await new Promise((resolve, reject) => {
+        let sawState = false, sawEvents = false, sawTopo = false;
+        const timer = setTimeout(() => { cleanup(); reject(new Error('Timed out waiting for periodic poll')); }, 10000);
+        const onFinished = req => {
+          if (req.method() !== 'GET') return;
+          const p = new URL(req.url()).pathname;
+          if (p === '/api/v1/state') { sawState = true; sawEvents = false; sawTopo = false; }
+          else if (sawState && p === '/api/v1/events') sawEvents = true;
+          else if (sawState && p === '/api/v1/topology') sawTopo = true;
+          if (sawState && sawEvents && sawTopo) { cleanup(); resolve(); }
+        };
+        const cleanup = () => { clearTimeout(timer); page.off('requestfinished', onFinished); };
+        page.on('requestfinished', onFinished);
+      });
+      await page.evaluate(() => new Promise(resolve => setTimeout(() => requestAnimationFrame(resolve), 25)));
+    };
+    // Ensure simulation clock is running and initial 1s MAC learning/emission has settled in both backend and UI.
+    if ((await state()).paused) {
+      if (!(await page.locator('#simulation').evaluate(el => el.open))) await page.locator('#simulation-summary').click();
+      await page.getByRole('button', {name: '▶ Resume', exact: true}).click();
+      await page.getByRole('button', {name: 'Ⅱ Pause', exact: true}).waitFor();
+    }
+    await page.waitForFunction(async ({lapMac, wsMac, wsPortId}) => {
+      const s = await (await fetch('/api/v1/state')).json();
+      const lapSettled = s.fdb.some(r => r.mac === lapMac);
+      const wsSettled = s.fdb.some(r => r.mac === wsMac) || (s.ports[wsPortId]?.counters?.in_discards ?? 0) > 0;
+      return lapSettled && wsSettled;
+    }, {lapMac: laptopEp.sources[0].mac, wsMac: createdEp.sources[0].mac, wsPortId: freePort.id});
+    const settledRev = (await state()).revision;
+    await page.waitForFunction(
+      rev => Number(document.getElementById('state-revision')?.textContent ?? 0) >= rev,
+      settledRev,
+      {timeout: 10000}
+    );
+    await waitForPollCycle();
+
+    const responseDetailsId = `current-response-${secondFreePort.id}-${laptopEp.sources[0].mac}`;
+    const authHistoryId = `auth-history-${secondFreePort.id}-${laptopEp.sources[0].mac}`;
+    const responseDetails = page.locator(`[id="${responseDetailsId}"]`);
+    const authHistoryDetails = page.locator(`[id="${authHistoryId}"]`);
+    await responseDetails.locator(':scope > summary').click();
+    await authHistoryDetails.locator(':scope > summary').click();
+    if (!(await page.locator('#simulation').evaluate(el => el.open))) await page.locator('#simulation-summary').click();
+    assert.equal(await responseDetails.evaluate(el => el.open), true);
+    assert.equal(await authHistoryDetails.evaluate(el => el.open), true);
+    assert.equal(await page.locator('#simulation').evaluate(el => el.open), true);
+    const beforeClockText = await page.locator('#simulation-clock').textContent();
+    await page.evaluate(({respId, histId, epId}) => {
+      window.__pollStability = {
+        sim: document.getElementById('simulation'),
+        clock: document.getElementById('simulation-clock'),
+        resp: document.getElementById(respId),
+        hist: document.getElementById(histId),
+        detach: document.querySelector(`.port-attachments button[data-action="detach"][data-id="${epId}"]`),
+        html: document.getElementById('app').innerHTML,
+      };
+    }, {respId: responseDetailsId, histId: authHistoryId, epId: laptopEp.id});
+
+    // Wait across a full 1.5s polling interval so simulation_ms visibly advances >=1s.
+    await waitForPollCycle();
+    if ((await page.locator('#simulation-clock').textContent()) === beforeClockText) {
+      await waitForPollCycle();
+    }
+    const stability = await page.evaluate(({respId, histId, epId}) => {
+      const refs = window.__pollStability;
+      delete window.__pollStability;
+      const afterHtml = document.getElementById('app').innerHTML;
+      const norm = html => html
+        .replace(/(id="simulation-clock">)[^<]*/g, '$1')
+        .replace(/(id="state-revision">)[^<]*/g, '$1')
+        .replace(/(id="management-uptime">)[^<]*/g, '$1');
+      const beforeNorm = norm(refs.html), afterNorm = norm(afterHtml);
+      let firstDiff = null;
+      if (beforeNorm !== afterNorm) {
+        let i = 0;
+        while (i < beforeNorm.length && i < afterNorm.length && beforeNorm[i] === afterNorm[i]) i++;
+        firstDiff = {
+          index: i,
+          before: beforeNorm.slice(Math.max(0, i - 60), i + 140),
+          after: afterNorm.slice(Math.max(0, i - 60), i + 140),
+        };
+      }
+      return {
+        sameSim: refs.sim === document.getElementById('simulation'),
+        sameClock: refs.clock === document.getElementById('simulation-clock'),
+        sameResp: refs.resp === document.getElementById(respId),
+        sameHist: refs.hist === document.getElementById(histId),
+        sameDetach: refs.detach === document.querySelector(`.port-attachments button[data-action="detach"][data-id="${epId}"]`),
+        simOpen: document.getElementById('simulation')?.open,
+        respOpen: document.getElementById(respId)?.open,
+        histOpen: document.getElementById(histId)?.open,
+        clockText: document.getElementById('simulation-clock')?.textContent,
+        firstDiff,
+      };
+    }, {respId: responseDetailsId, histId: authHistoryId, epId: laptopEp.id});
+    assert.deepEqual({
+      sameSim: stability.sameSim, sameClock: stability.sameClock, sameResp: stability.sameResp,
+      sameHist: stability.sameHist, sameDetach: stability.sameDetach,
+      simOpen: stability.simOpen, respOpen: stability.respOpen, histOpen: stability.histOpen,
+    }, {
+      sameSim: true, sameClock: true, sameResp: true, sameHist: true, sameDetach: true,
+      simOpen: true, respOpen: true, histOpen: true,
+    }, `Idle 1.5s poll must preserve DOM identity and open disclosures: ${JSON.stringify(stability)}`);
+    assert.notEqual(stability.clockText, beforeClockText, `Simulation clock must tick smoothly across idle polls (${beforeClockText} -> ${stability.clockText})`);
+    // Open disclosures remain immediately interactive after polls.
+    await page.locator('#simulation-summary').click();
+    assert.equal(await page.locator('#simulation').evaluate(el => el.open), false);
+    await responseDetails.locator(':scope > summary').click();
+    assert.equal(await responseDetails.evaluate(el => el.open), false);
+    await authHistoryDetails.locator(':scope > summary').click();
+    assert.equal(await authHistoryDetails.evaluate(el => el.open), false);
   } finally {
     await page.unroute(url('/state'), authMockRoute);
   }
@@ -437,6 +555,80 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
   await screenshot('ux-overview-desktop.png');
 
+  // Regression: holding mouse.down() on Disconnect across a full 1.5s polling interval
+  // must NEVER drop the click — both during an idle poll and during a state-changing poll.
+  const holdClickDisconnect = async (portId, epId, {mutateDuringHold = false} = {}) => {
+    await page.locator(`.switch-endpoints-card [data-jump-port="${portId}"]`).click();
+    const detachBtn = page.locator(`.port-attachments button[data-action=detach][data-id="${epId}"]`);
+    await detachBtn.waitFor();
+    await page.evaluate(id => {
+      window.__heldDetachBtn = document.querySelector(`.port-attachments button[data-action="detach"][data-id="${id}"]`);
+    }, epId);
+    const box = await detachBtn.boundingBox();
+    assert.ok(box && box.width > 0 && box.height > 0, 'Disconnect button must have visible bounds');
+    let pollsDuringHold = 0, deleteRequests = 0, probeId = null;
+    const onResp = r => {
+      if (r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/v1/topology') pollsDuringHold++;
+    };
+    const onReq = r => {
+      if (r.method() === 'DELETE' && new URL(r.url()).pathname === `/api/v1/endpoints/${epId}/attachment`) deleteRequests++;
+    };
+    page.on('response', onResp);
+    page.on('request', onReq);
+    try {
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      if (mutateDuringHold) {
+        // Trigger a genuine backend state change while mouse is held so the next poll has different shell HTML.
+        const authStatus = await (await page.request.get(url('/auth/status'))).json();
+        const curState = await state();
+        const created = await page.request.post(url('/endpoints'), {
+          headers: {'X-CSRF-Token': authStatus.csrf_token},
+          data: {name: 'Mid-Hold Poll Probe', sources: [], expected_configuration_revision: curState.configuration_revision},
+        });
+        assert.equal(created.status(), 200);
+        probeId = (await created.json()).id;
+        pollsDuringHold = 0;
+      }
+      await page.waitForTimeout(1800);
+      assert.ok(pollsDuringHold >= 1, `Expected >=1 periodic poll during 1800ms hold, saw ${pollsDuringHold}`);
+      const stillOriginalNode = await page.evaluate(id => {
+        const cur = document.querySelector(`.port-attachments button[data-action="detach"][data-id="${id}"]`);
+        const same = cur === window.__heldDetachBtn;
+        delete window.__heldDetachBtn;
+        return same;
+      }, epId);
+      assert.equal(stillOriginalNode, true, 'Disconnect button node must not be destroyed while pointer is held down');
+      const deleteResp = page.waitForResponse(
+        r => r.request().method() === 'DELETE' && new URL(r.url()).pathname === `/api/v1/endpoints/${epId}/attachment`
+      );
+      await page.mouse.up();
+      assert.equal((await deleteResp).status(), 200);
+      await detachBtn.waitFor({state: 'hidden'});
+      assert.equal(deleteRequests, 1, 'Very first Disconnect click must fire exactly one DELETE');
+      assert.equal((await state()).attachments[epId], undefined, 'Endpoint must be disconnected on first click');
+    } finally {
+      page.off('response', onResp);
+      page.off('request', onReq);
+      if (probeId) {
+        const authStatus = await (await page.request.get(url('/auth/status'))).json();
+        const curState = await state();
+        await page.request.delete(url(`/endpoints/${probeId}`), {
+          headers: {'X-CSRF-Token': authStatus.csrf_token},
+          data: {expected_configuration_revision: curState.configuration_revision},
+        });
+        const afterCleanup = await state();
+        await page.waitForFunction(
+          rev => Number(document.getElementById('state-revision')?.textContent ?? 0) >= rev,
+          afterCleanup.revision,
+          {timeout: 10000}
+        );
+      }
+    }
+  };
+  await holdClickDisconnect(freePort.id, createdEp.id, {mutateDuringHold: false});
+  await holdClickDisconnect(secondFreePort.id, laptopEp.id, {mutateDuringHold: true});
+
   await page.locator('nav button[data-id=radius]').click();
   await page.locator('#radius-ca-materials').waitFor();
   await page.locator('#radius-client-materials').waitFor();
@@ -445,8 +637,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator('nav button[data-id=topology]').click();
   await page.getByRole('button', {name: '+ Add switch', exact: true}).first().click();
   await dialog.getByLabel('Switch name', {exact: true}).fill('Edge-SW-2');
-  await dialog.getByLabel('Switch ID (optional)', {exact: true}).fill('ux-sw-2');
-  await dialog.getByLabel('Management IP (IPv4, optional)', {exact: true}).fill('10.10.0.12');
+  await dialog.getByLabel('Switch ID', {exact: true}).fill('ux-sw-2');
+  await dialog.getByLabel('Management IP', {exact: true}).fill('10.10.0.12');
   await dialog.getByRole('button', {name: 'Create switch', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
   // Connect default and Edge-SW-2 for a clean Topology screenshot with live LLDP neighbors.
@@ -489,5 +681,5 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator('button[data-action=delete-switch][data-id=ux-sw-2]').click();
   await dialog.getByRole('button', {name: 'Delete switch', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
-  console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, balanced overview & Port access grid, endpoint icons, mobile fit.');
+  console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, balanced overview & Port access grid, idle-poll DOM/disclosure stability, hold-across-poll Disconnect reliability, endpoint icons, mobile fit.');
 };

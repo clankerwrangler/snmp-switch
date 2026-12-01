@@ -44,8 +44,21 @@ const path = require('node:path');
     for(const key of ['simulation_ms','configuration_revision','paused','fdb','ports','endpoints','attachments','counters'])assert.deepEqual(a[key],b[key],key);
   };
   async function clockRefresh(){
-    await simulation.evaluate(el=>el.dataset.refreshProbe='waiting');
-    await page.waitForFunction(()=>!document.querySelector('#simulation').dataset.refreshProbe);
+    await new Promise((resolve,reject)=>{
+      let sawState=false,sawEvents=false,sawTopo=false;
+      const timer=setTimeout(()=>{cleanup();reject(new Error('Timed out waiting for periodic refresh'));},10000);
+      const onFinished=req=>{
+        if(req.method()!=='GET')return;
+        const p=new URL(req.url()).pathname;
+        if(p==='/api/v1/state'){sawState=true;sawEvents=false;sawTopo=false;}
+        else if(sawState&&p==='/api/v1/events')sawEvents=true;
+        else if(sawState&&p==='/api/v1/topology')sawTopo=true;
+        if(sawState&&sawEvents&&sawTopo){cleanup();resolve();}
+      };
+      const cleanup=()=>{clearTimeout(timer);page.off('requestfinished',onFinished);};
+      page.on('requestfinished',onFinished);
+    });
+    await page.evaluate(()=>new Promise(resolve=>setTimeout(()=>requestAnimationFrame(resolve),25)));
   }
   assert.equal(await isOpen(),false);
   assert.equal(await simulationSummary.textContent(),'Simulation');
@@ -156,8 +169,7 @@ const path = require('node:path');
     const first=page.locator('#event-history > .event-list > .event-row').first();await first.locator(':scope > .event-main > details > summary').click();
     const firstId=await first.getAttribute('data-event-id');await first.locator(':scope > .event-main > details > summary').focus();
     const beforeBox=await first.boundingBox();
-    await page.evaluate(()=>document.querySelector('#event-history').dataset.waiting='1');
-    await page.waitForFunction(()=>!document.querySelector('#event-history').dataset.waiting);
+    await clockRefresh();
     assert.deepEqual(await page.locator('#event-history > .event-list > .event-row').evaluateAll(rows=>rows.map(r=>r.dataset.eventId)),ids);
     assert.equal(await page.locator(`#event-history [data-event-id="${firstId}"] > .event-main > details`).evaluate(el=>el.open),true);
     assert.ok(Math.abs((await first.boundingBox()).y-beforeBox.y)<2);
@@ -503,8 +515,8 @@ const path = require('node:path');
   const access=()=>page.locator('dialog select[name=access_mode]');
   const readView=()=>page.locator('dialog select[name=polling_view]');
   const writeView=()=>page.locator('dialog select[name=writing_view]');
-  const readNets=()=>page.getByLabel('Read source networks (optional)',{exact:true});
-  const writeNets=()=>page.getByLabel('Write source networks (optional)',{exact:true});
+  const readNets=()=>page.getByLabel('Read source CIDRs',{exact:true});
+  const writeNets=()=>page.getByLabel('Write source CIDRs',{exact:true});
   async function saveForm(path){
     const pending=page.waitForResponse(r=>r.url().includes('/api/v1/'+path)&&['POST','PUT'].includes(r.request().method()));
     await page.getByRole('button',{name:'Apply',exact:true}).click();
@@ -823,7 +835,7 @@ const path = require('node:path');
     await page.locator('dialog').waitFor({state:'hidden'});
     return payload;
   };
-  const ulabel='Untagged VLANs (comma-separated, optional)',flabel='Forbidden VLANs (comma-separated, optional)';
+  const ulabel='Untagged VLANs',flabel='Forbidden VLANs';
   const endpointData=(await state()).endpoints;
   await openPort();
   // Familiar labels must still submit the original attachment/authentication enums.
@@ -831,12 +843,12 @@ const path = require('node:path');
     ['mode',[['direct','Direct · one endpoint'],['shared','Shared · explicit partner']]],
     ['auth_control',[['force-authorized','Force authorized'],['auto','Auto (authentication required)'],['force-unauthorized','Force unauthorized']]],
     ['auth_method',[['dot1x','802.1X only'],['mab','MAB only'],['dot1x-mab','802.1X with MAB fallback']]],
-    ['auth_host_mode',[['single-host','Single-host'],['multi-auth','Multi-auth (per-MAC authentication)'],['multi-host','Multi-host (one authenticated owner)']]]]){
+    ['auth_host_mode',[['single-host','Single-host'],['multi-auth','Multi-auth (per-MAC)'],['multi-host','Multi-host (shared)']]]]){
     assert.deepEqual(await page.locator(`dialog [name=${name}] option`).evaluateAll(options=>options.map(o=>[o.value,o.textContent])),expected);
   }
   assert.equal(await page.getByLabel('MAB fallback after RADIUS Access-Reject',{exact:true}).getAttribute('name'),'auth_reject');
   assert.equal(await page.getByLabel('Enable port',{exact:true}).getAttribute('name'),'admin_up');
-  await page.getByLabel('Allowed VLANs (configured, comma-separated)').fill('1, 10, 20');
+  await page.getByLabel('Allowed VLANs',{exact:true}).fill('1, 10, 20');
   await page.getByLabel(ulabel).fill('1, 20');
   await page.getByLabel(flabel).fill('30');
   assert.deepEqual((await savePort()).untagged,[1,20]);
@@ -887,8 +899,7 @@ const path = require('node:path');
   const addServer=radiusCard.locator('#radius-servers button[data-action=radius-server]');
   await addServer.focus();
   const radiusScroll=await page.evaluate(()=>scrollY);
-  await radiusCard.evaluate(el=>el.dataset.refreshProbe='waiting');
-  await page.waitForFunction(()=>!document.getElementById('radius-config').dataset.refreshProbe);
+  await clockRefresh();
   assert.equal(await addServer.isVisible(),true);
   assert.equal(await addServer.evaluate(el=>el===document.activeElement),true);
   assert.ok(Math.abs((await page.evaluate(()=>scrollY))-radiusScroll)<2);
@@ -898,7 +909,7 @@ const path = require('node:path');
   await page.getByLabel('Shared secret',{exact:true}).fill('synthetic-browser-radius-secret');await page.getByLabel('Enabled',{exact:true}).uncheck();await saveRadius();
   let radiusState=await state();const radiusServer=radiusState.radius.servers[0];assert.ok(radiusServer.has_secret);assert.equal(radiusServer.enabled,false);
   await radiusCard.locator('.setting-row').filter({hasText:'Browser RADIUS'}).getByRole('button',{name:'Edit',exact:true}).click();
-  assert.equal(await page.getByLabel('Shared secret (blank = unchanged)',{exact:true}).inputValue(),'');await page.getByLabel('Label',{exact:true}).fill('Browser RADIUS renamed');await saveRadius();
+  assert.equal(await page.getByLabel('Shared secret',{exact:true}).inputValue(),'');await page.getByLabel('Label',{exact:true}).fill('Browser RADIUS renamed');await saveRadius();
   await radiusCard.getByRole('button',{name:'+ Add CA certificate',exact:true}).click();
   assert.equal(await page.locator('dialog [name=kind]').count(),0);
   assert.equal(await page.locator('dialog #client-key-fields').count(),0);
@@ -923,12 +934,12 @@ const path = require('node:path');
   await page.getByLabel('Label',{exact:true}).fill('Browser client');
   await page.locator('dialog [name=certificate_file]').setInputFiles(process.env.SWITCHLAB_TEST_RADIUS_CA_FILE);
   await page.locator('dialog [name=private_key_file]').setInputFiles(process.env.SWITCHLAB_TEST_RADIUS_KEY_FILE);
-  await page.getByLabel('Key password (optional)',{exact:true}).fill('synthetic-certificate-password');await saveRadius();
+  await page.getByLabel('Key password',{exact:true}).fill('synthetic-certificate-password');await saveRadius();
   const clientCertificate=Object.values((await state()).radius.materials).find(m=>m.label==='Browser client');
   assert.ok(clientCertificate.has_private_key&&clientCertificate.has_key_password);
   await certRow('Browser client').getByRole('button',{name:'Edit',exact:true}).click();
   assert.equal(await page.locator('dialog textarea[name=private_key]').inputValue(),'');
-  assert.equal(await page.getByLabel('Key password (blank = unchanged)',{exact:true}).inputValue(),'');
+  assert.equal(await page.getByLabel('Key password',{exact:true}).inputValue(),'');
   await page.getByLabel('Label',{exact:true}).fill('Browser client renamed');
   const sparse=page.waitForRequest(r=>r.url().endsWith('/radius/materials')&&r.method()==='POST');await saveRadius();
   const sparsePayload=(await sparse).postDataJSON();for(const key of ['certificate','private_key','key_password'])assert.equal(key in sparsePayload,false);
@@ -940,7 +951,7 @@ const path = require('node:path');
     await certRow('Browser client renamed').getByRole('button',{name:'Edit',exact:true}).click();
     await page.locator('dialog [name=certificate_file]').setInputFiles(process.env.SWITCHLAB_TEST_RADIUS_CA_FILE);
     await page.locator('dialog [name=private_key_file]').setInputFiles(process.env.SWITCHLAB_TEST_RADIUS_KEY_FILE);
-    await page.getByLabel('Key password (blank = unchanged)',{exact:true}).fill('synthetic-certificate-password');
+    await page.getByLabel('Key password',{exact:true}).fill('synthetic-certificate-password');
     const clickedRevision=(await state()).configuration_revision;
     await page.evaluate(()=>{
       const certificate=document.querySelector('dialog [name=certificate_file]').files[0];
@@ -958,7 +969,7 @@ const path = require('node:path');
       await page.locator('dialog textarea[name=private_key]').fill('later unsaved pasted key');
     }
     await page.getByLabel('Label',{exact:true}).fill('Later unsaved label');
-    await page.getByLabel('Key password (blank = unchanged)',{exact:true}).fill('later-unsaved-password');
+    await page.getByLabel('Key password',{exact:true}).fill('later-unsaved-password');
     await page.evaluate(async()=>{await window.releaseSnapshotRead();window.restoreSnapshotRead();});
     const response=await saved,payload=response.request().postDataJSON();
     // Compare privately; assertion output must never print PEM/key/password values.
@@ -1040,7 +1051,7 @@ const path = require('node:path');
   await radiusCard.locator('#radius-accounting > .card-head button[data-action=accounting-target]').click();
   assert.equal(await page.getByLabel('UDP port',{exact:true}).inputValue(),'1813');await page.getByLabel('Label',{exact:true}).fill('Browser collector');
   await page.getByLabel('Server IP address',{exact:true}).fill('192.0.2.11');await page.getByLabel('Shared secret',{exact:true}).fill('synthetic-browser-accounting-secret');await saveRadius();
-  await radiusCard.locator('.setting-row').filter({hasText:'Browser collector'}).getByRole('button',{name:'Edit',exact:true}).click();assert.equal(await page.getByLabel('Shared secret (blank = unchanged)',{exact:true}).inputValue(),'');await saveRadius();
+  await radiusCard.locator('.setting-row').filter({hasText:'Browser collector'}).getByRole('button',{name:'Edit',exact:true}).click();assert.equal(await page.getByLabel('Shared secret',{exact:true}).inputValue(),'');await saveRadius();
   for(const [mode,interval] of [['local',120],['off',0],['server',null]]){
     await radiusCard.locator('#radius-accounting > .card-head button[data-action=accounting-settings]').click();await page.locator('dialog [name=interim_mode]').selectOption(mode);
     await page.getByLabel('Local interim interval (simulation seconds)',{exact:true}).fill('120');
@@ -1050,7 +1061,7 @@ const path = require('node:path');
   }
   await radiusCard.locator('#radius-dynamic > .card-head button[data-action=dynamic-sender]').click();
   await page.getByLabel('Label',{exact:true}).fill('Browser sender');await page.getByLabel('Client IP address',{exact:true}).fill('192.0.2.12');await page.getByLabel('Shared secret',{exact:true}).fill('synthetic-browser-das-secret');await saveRadius();
-  await radiusCard.locator('.setting-row').filter({hasText:'Browser sender'}).getByRole('button',{name:'Edit',exact:true}).click();assert.equal(await page.getByLabel('Shared secret (blank = unchanged)',{exact:true}).inputValue(),'');await saveRadius();
+  await radiusCard.locator('.setting-row').filter({hasText:'Browser sender'}).getByRole('button',{name:'Edit',exact:true}).click();assert.equal(await page.getByLabel('Shared secret',{exact:true}).inputValue(),'');await saveRadius();
   await radiusCard.locator('#radius-dynamic > .card-head button[data-action=dynamic-settings]').click();await page.getByLabel('Bind IP address',{exact:true}).fill('127.0.0.1');await page.getByLabel('UDP port',{exact:true}).fill('3799');await saveRadius();
   radiusState=await state();assert.equal(radiusState.radius.dynamic_authorization.enabled,false);assert.equal(radiusState.radius.dynamic_status.ready,false);assert.ok(radiusState.radius.dynamic_authorization.senders[0].has_secret);
   for(const label of ['Browser collector','Browser sender']){await radiusCard.locator('.setting-row').filter({hasText:label}).getByRole('button',{name:'Delete',exact:true}).click();await page.locator('dialog').getByRole('button',{name:'Delete',exact:true}).click();await page.locator('dialog[open]').waitFor({state:'hidden'});}
@@ -1117,8 +1128,7 @@ const path = require('node:path');
     assert.equal(await historical.locator('dt').filter({hasText:/^Port ID$/}).locator('..').locator('dd').textContent(),'808');
     assert.ok((await historical.locator(':scope > summary').textContent()).includes('Port 808'));assert.equal((await historical.textContent()).includes(sharedPort),false);
     await historical.locator(':scope > summary').focus();const scroll=await page.evaluate(()=>scrollY);
-    await history.evaluate(el=>el.dataset.refreshProbe='waiting');
-    await page.waitForFunction(id=>!document.getElementById(id).dataset.refreshProbe,`auth-history-${sharedPort}-${macC}`);
+    await clockRefresh();
     assert.equal(await history.evaluate(el=>el.open),true);assert.equal(await historical.evaluate(el=>el.open),true);
     assert.equal(await historical.locator(':scope > summary').evaluate(el=>el===document.activeElement),true);
     assert.equal(await page.locator('.port.selected').getAttribute('data-id'),sharedPort);assert.equal(await page.evaluate(()=>scrollY),scroll);
@@ -1265,8 +1275,7 @@ const path = require('node:path');
     assert.deepEqual((await state()).configuration_status,beforeSave.configuration_status);
   }finally{await page.unroute(saveURL);}
   await page.getByRole('button',{name:'Save configuration',exact:true}).focus();
-  await page.locator('#save-configuration').evaluate(el=>el.dataset.refreshProbe='waiting');
-  await page.waitForFunction(()=>!document.getElementById('save-configuration').dataset.refreshProbe);
+  await clockRefresh();
   assert.equal(await page.locator('#save-configuration').evaluate(el=>el===document.activeElement),true);
   await saveConfiguration();
   const savedStartup=await state();
@@ -1293,14 +1302,14 @@ const path = require('node:path');
   await page.locator('nav button[data-id=overview]').click();await clockRefresh();
   const inventoryStart=await state(),inventoryWrites=mutations.length;
   await page.getByRole('button',{name:'+ Add port',exact:true}).click();
-  await page.getByLabel('Name (optional)',{exact:true}).fill('Canceled port');
+  await page.getByLabel('Name',{exact:true}).fill('Canceled port');
   await page.getByRole('button',{name:'Cancel',exact:true}).click();
   await detail.getByRole('button',{name:'Delete port',exact:true}).click();
   await page.getByRole('button',{name:'Cancel',exact:true}).click();
   assert.equal(mutations.length,inventoryWrites);assert.deepEqual((await state()).ports,inventoryStart.ports);
   const portsURL=new URL('/api/v1/ports',fixtureURL).href;
   await page.getByRole('button',{name:'+ Add port',exact:true}).click();
-  await page.getByLabel('Name (optional)',{exact:true}).fill('Browser added port');
+  await page.getByLabel('Name',{exact:true}).fill('Browser added port');
   await page.getByLabel('Speed (bits/s)',{exact:true}).fill('2500000000');await page.getByLabel('MTU',{exact:true}).fill('9000');
   const addResponse=page.waitForResponse(r=>r.url()===portsURL&&r.request().method()==='POST');
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();
@@ -1363,7 +1372,7 @@ const path = require('node:path');
   await page.locator('dialog').getByText('No ports available. Add a port before connecting an endpoint.',{exact:true}).waitFor();
   assert.equal(await page.locator('dialog').getByRole('button',{name:'Connect endpoint',exact:true}).isEnabled(),false);
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();
-  assert.equal(await page.getByLabel('Name (optional)',{exact:true}).inputValue(),'');
+  assert.equal(await page.getByLabel('Name',{exact:true}).inputValue(),'');
   assert.equal(await page.getByLabel('Speed (bits/s)',{exact:true}).inputValue(),'1000000000');assert.equal(await page.getByLabel('MTU',{exact:true}).inputValue(),'1500');
   const restoreResponse=page.waitForResponse(r=>r.url()===portsURL&&r.request().method()==='POST');
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();assert.equal((await restoreResponse).status(),200);

@@ -161,14 +161,14 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
 
     // Concurrent generation conflict stays visible and does not silently replay a secret.
     await openSettings();
-    assert.equal(await page.getByLabel('New viewer password (blank = unchanged)',{exact:true}).inputValue(),'');
+    assert.equal(await page.getByLabel('Viewer password',{exact:true}).inputValue(),'');
     const admin=await status(page),current=await settings();
     const concurrent=await page.request.put(origin+'/api/v1/management/viewer',{headers:{Origin:origin,'X-CSRF-Token':admin.csrf_token},data:{expected_generation:current.generation,enabled:true}});
     assert.equal(concurrent.status(),200);
-    await page.getByLabel('New viewer password (blank = unchanged)',{exact:true}).fill('synthetic-stale-not-applied');
+    await page.getByLabel('Viewer password',{exact:true}).fill('synthetic-stale-not-applied');
     await page.getByRole('button',{name:'Save viewer access',exact:true}).click();
     await page.locator('dialog .form-error').filter({hasText:'Close and reopen'}).waitFor();
-    assert.equal(await page.getByLabel('New viewer password (blank = unchanged)',{exact:true}).inputValue(),'');
+    assert.equal(await page.getByLabel('Viewer password',{exact:true}).inputValue(),'');
     await page.getByRole('button',{name:'Cancel',exact:true}).click();
     await viewer.getByRole('heading',{name:'Sign in',exact:true}).waitFor();
     await login(firstPassword);
@@ -176,7 +176,7 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
     // Password rotation revokes live viewers even while a search input has focus.
     await viewer.locator('nav [data-id=endpoints]').click();await viewer.getByLabel('Search endpoints').fill('synthetic');
     await openSettings();
-    await page.getByLabel('New viewer password (blank = unchanged)',{exact:true}).fill(secondPassword);
+    await page.getByLabel('Viewer password',{exact:true}).fill(secondPassword);
     await save();
     await viewer.getByRole('heading',{name:'Sign in',exact:true}).waitFor();
     await login(secondPassword);
@@ -205,7 +205,7 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
     // Session observation continues while a secret editor is open and owns focus.
     await viewer.locator('nav [data-id=settings]').click();
     await viewer.getByRole('button',{name:'Manage viewer access',exact:true}).click();
-    await viewer.getByLabel('New viewer password (blank = unchanged)',{exact:true}).fill('synthetic-expired-draft');
+    await viewer.getByLabel('Viewer password',{exact:true}).fill('synthetic-expired-draft');
     const editorAuth=await status(viewer);
     assert.equal((await viewer.request.post(origin+'/api/v1/auth/logout',{headers:{Origin:origin,'X-CSRF-Token':editorAuth.csrf_token},data:{}})).status(),200);
     await viewer.getByRole('heading',{name:'Sign in',exact:true}).waitFor();

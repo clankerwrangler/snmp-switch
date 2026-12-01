@@ -13,7 +13,7 @@ module.exports = async ({page, screenshot}) => {
     await page.locator('nav button[data-id=overview]').click();
     await page.getByRole('button', {name: '+ Add port', exact: true}).click();
     const dlg = page.getByRole('dialog');
-    await dlg.getByLabel('Name (optional)', {exact: true}).fill('Uplink1');
+    await dlg.getByLabel('Name', {exact: true}).fill('Uplink1');
     await dlg.getByRole('button', {name: 'Add port', exact: true}).click();
     await dlg.waitFor({state: 'hidden'});
     const updated = await state();
@@ -30,9 +30,9 @@ module.exports = async ({page, screenshot}) => {
   await page.locator('#topology-switches').getByRole('button', {name: '+ Add switch', exact: true}).click();
   const dlg = page.getByRole('dialog');
   await dlg.getByLabel('Switch name', {exact: true}).fill('Access-SW2');
-  await dlg.getByLabel('Switch ID (optional)', {exact: true}).fill('sw-2');
+  await dlg.getByLabel('Switch ID', {exact: true}).fill('sw-2');
   await dlg.getByLabel('Initial ports', {exact: true}).fill('4');
-  await dlg.getByLabel('Management IP (IPv4, optional)', {exact: true}).fill('127.0.0.2');
+  await dlg.getByLabel('Management IP', {exact: true}).fill('127.0.0.2');
   await dlg.getByRole('button', {name: 'Create switch', exact: true}).click();
   await dlg.waitFor({state: 'hidden'});
 
