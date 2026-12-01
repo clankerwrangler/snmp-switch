@@ -618,6 +618,11 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     if (boxes.length >= 4) {
       assert.ok(Math.abs(boxes[3].x - boxes[2].x) < 1 && boxes[3].y > boxes[2].y + 10, `${label}: port 4 must sit directly below port 3: ${JSON.stringify(boxes.slice(0, 4))}`);
     }
+    if (boxes.length % 2 === 1) {
+      const firstTop = boxes[0], lastTop = boxes[boxes.length - 1];
+      assert.ok(Math.abs(lastTop.h - firstTop.h) < 1.5, `${label}: solo trailing odd port height must match paired top port: first=${JSON.stringify(firstTop)}, last=${JSON.stringify(lastTop)}`);
+      assert.ok(Math.abs(lastTop.y - firstTop.y) < 1.5 || lastTop.y > boxes[1].y, `${label}: odd trailing port alignment: ${JSON.stringify(lastTop)}`);
+    }
   };
   await checkVerticalFirstFaceplate('default-desktop');
   await screenshot('ux-overview-desktop.png');
@@ -724,6 +729,10 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator('nav button[data-id=radius]').click();
   await page.locator('#radius-ca-materials').waitFor();
   await page.locator('#radius-client-materials').waitFor();
+  assert.equal((await page.locator('#radius-accounting h2').textContent()).trim(), 'Accounting');
+  assert.equal((await page.locator('#radius-accounting .card-title-row .pill').textContent()).trim(), 'Disabled');
+  assert.equal((await page.locator('#radius-dynamic h2').textContent()).trim(), 'Dynamic authorization clients (CoA / Disconnect)');
+  assert.equal((await page.locator('#radius-dynamic .card-title-row .pill').textContent()).trim(), 'Disabled');
   const radiusRowMax = await page.locator('#radius-config .setting-row .row-buttons').evaluateAll(cells => Math.max(0, ...cells.map(c => c.querySelectorAll('button').length)));
   assert.ok(radiusRowMax <= 1, `RADIUS rows must stay calm (<=1 button), got ${radiusRowMax}`);
   await screenshot('ux-radius-desktop.png');
@@ -733,6 +742,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator('#topology-switches').getByRole('button', {name: '+ Add switch', exact: true}).click();
   await dialog.getByLabel('Switch name', {exact: true}).fill('Edge-SW-2');
   await dialog.getByLabel('Switch ID', {exact: true}).fill('ux-sw-2');
+  await dialog.getByLabel('Initial ports', {exact: true}).fill('5');
   await dialog.getByLabel('Management IP', {exact: true}).fill('10.10.0.12');
   await dialog.getByRole('button', {name: 'Create switch', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
@@ -748,12 +758,12 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
   await screenshot('ux-topology-desktop.png');
 
-  // Verify 8-port secondary switch renders vertical-first faceplate cleanly on desktop and mobile,
+  // Verify 5-port (odd) secondary switch renders vertical-first faceplate with equal odd-port height on desktop & mobile,
   // and deleting the CURRENTLY ACTIVE secondary switch triggers zero 404 errors and switches back cleanly.
   await page.locator('#active-switch').selectOption('ux-sw-2');
   await page.locator('nav button[data-id=overview]').click();
   await page.locator('.chassis-label b').filter({hasText: 'Edge-SW-2'}).waitFor();
-  await checkVerticalFirstFaceplate('ux-sw-2-8port-desktop');
+  await checkVerticalFirstFaceplate('ux-sw-2-5port-desktop');
 
   // Verify mobile viewport stacks Overview cards cleanly without overlap or horizontal overflow.
   await page.setViewportSize({width: 390, height: 844});
@@ -761,7 +771,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     await page.locator(`nav button[data-id=${dest}]`).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
     if (dest === 'overview') {
-      await checkVerticalFirstFaceplate('ux-sw-2-8port-mobile');
+      await checkVerticalFirstFaceplate('ux-sw-2-5port-mobile');
       const mobileStack = await page.evaluate(() => {
         const card = document.querySelector('.port-card')?.getBoundingClientRect();
         const detail = document.querySelector('.port-detail')?.getBoundingClientRect();
