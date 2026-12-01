@@ -3059,10 +3059,16 @@
             "title": "Password"
           },
           "server_name": {
-            "maxLength": 253,
-            "minLength": 1,
-            "title": "Server Name",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 253,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Server Name"
           },
           "trust_id": {
             "title": "Trust Id",
@@ -3078,8 +3084,7 @@
         "required": [
           "method",
           "identity",
-          "trust_id",
-          "server_name"
+          "trust_id"
         ],
         "title": "SupplicantProfile",
         "type": "object"

@@ -62,7 +62,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.equal(v3Group.minimum_security_level, 'authPriv');
 
   // Verify Copy snmpwalk button on enabled SNMPv3 user has accurate flags and zero leaked secrets.
-  const userRow = page.locator('.setting-row').filter({has: page.locator('b', {hasText: 'NetOps v3'})});
+  const userRow = page.locator('.setting-row').filter({has: page.locator('b', {hasText: /^NetOps v3$/})});
   const copyBtn = userRow.getByRole('button', {name: 'Copy snmpwalk', exact: true});
   const cmd = await copyBtn.getAttribute('data-copy');
   assert.ok(cmd.startsWith('snmpwalk -v3 -l authPriv -u netops -a SHA-256 -A \'<AUTH_PASS>\' -x AES -X \'<PRIV_PASS>\''), cmd);
@@ -70,6 +70,27 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.equal(cmd.includes('netops-priv-5678'), false);
   await copyBtn.click();
   await page.locator('#toast.show').filter({hasText: 'Copied snmpwalk'}).waitFor();
+
+  // Verify SNMPv3 group-minimum mismatch and ungrouped users show explicit amber warning pills.
+  await userRow.getByRole('button', {name: 'Edit', exact: true}).click();
+  await dialog.locator('select[name=security_level]').selectOption('noAuthNoPriv');
+  await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  await userRow.locator('.pill.amber').filter({hasText: 'Blocked · group requires authPriv'}).waitFor();
+
+  await userRow.getByRole('button', {name: 'Edit', exact: true}).click();
+  await dialog.locator('select[name=group_choice]').selectOption('none');
+  await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  await userRow.locator('.pill.amber').filter({hasText: 'No group · traps only'}).waitFor();
+
+  // Restore NetOps v3 back to authPriv + its VACM group (keeping saved passphrases) and confirm warning clears.
+  await userRow.getByRole('button', {name: 'Edit', exact: true}).click();
+  await dialog.locator('select[name=security_level]').selectOption('authPriv');
+  await dialog.locator('select[name=group_choice]').selectOption(`group:${v3Group.id}`);
+  await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  assert.equal(await userRow.locator('.pill.amber').count(), 0);
 
   // Verify blocked delete modal lists exact referencing records.
   const groupRow = page.locator('.setting-row').filter({has: page.locator('b', {hasText: v3Group.label})});
@@ -300,8 +321,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.equal(createdEp.sources[0].tag, 100);
   assert.equal(afterAttach.attachments[createdEp.id], freePort.id);
 
-  // Verify endpoint icons across faceplate, Port Inspector, Connected endpoints card, and Endpoint library,
-  // plus explicit Device icon selection and click-to-jump from Connected endpoints.
+  // Verify endpoint icons across faceplate, Port Inspector, and Endpoint library,
+  // and verify the redundant Connected endpoints card is removed.
   const secondFreePort = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
   assert.ok(secondFreePort, 'Expected a second free port for laptop icon check');
   await page.locator(`button[data-action=select-port][data-id="${secondFreePort.id}"]`).click();
@@ -313,6 +334,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await dialog.getByRole('button', {name: 'Create & attach endpoint', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
 
+  assert.equal(await page.locator('.switch-endpoints-card').count(), 0, 'Connected endpoints card must not be rendered on Overview');
+
   const iconChecks = await page.evaluate(({workstationPortId, laptopPortId}) => {
     const svgReady = el => {
       if (!el) return false;
@@ -322,24 +345,20 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     const wsPortIcon = document.querySelector(`button.port[data-id="${workstationPortId}"] .port-ep-icon`);
     const lapPortIcon = document.querySelector(`button.port[data-id="${laptopPortId}"] .port-ep-icon`);
     const detailIcon = document.querySelector('.port-attachments .ep-icon[data-icon-kind="laptop"] svg');
-    const cardWsIcon = document.querySelector(`.switch-endpoints-card [data-jump-port="${workstationPortId}"] .ep-icon[data-icon-kind="workstation"] svg`);
-    const cardLapIcon = document.querySelector(`.switch-endpoints-card [data-jump-port="${laptopPortId}"] .ep-icon[data-icon-kind="laptop"] svg`);
     const emptyPortWithIcon = [...document.querySelectorAll('button.port')].some(btn => !btn.title && btn.querySelector('.port-ep-icon'));
     return {
       wsPortIcon: svgReady(wsPortIcon),
       lapPortIcon: svgReady(lapPortIcon),
       detailIcon: svgReady(detailIcon),
-      cardWsIcon: svgReady(cardWsIcon),
-      cardLapIcon: svgReady(cardLapIcon),
       emptyPortWithIcon,
     };
   }, {workstationPortId: freePort.id, laptopPortId: secondFreePort.id});
-  assert.deepEqual(iconChecks, {wsPortIcon: true, lapPortIcon: true, detailIcon: true, cardWsIcon: true, cardLapIcon: true, emptyPortWithIcon: false});
+  assert.deepEqual(iconChecks, {wsPortIcon: true, lapPortIcon: true, detailIcon: true, emptyPortWithIcon: false});
 
-  // Clicking an endpoint in Connected endpoints jumps directly to its port.
-  await page.locator(`.switch-endpoints-card [data-jump-port="${freePort.id}"]`).click();
+  // Selecting ports on faceplate updates Port Inspector cleanly.
+  await page.locator(`button.port[data-id="${freePort.id}"]`).click();
   assert.equal(await page.locator('button.port.selected').getAttribute('data-id'), freePort.id);
-  await page.locator(`.switch-endpoints-card [data-jump-port="${secondFreePort.id}"]`).click();
+  await page.locator(`button.port[data-id="${secondFreePort.id}"]`).click();
   assert.equal(await page.locator('button.port.selected').getAttribute('data-id'), secondFreePort.id);
 
   // Verify balanced Switch overview geometry & balanced 2-column Port access grid across desktop sizes.
@@ -382,7 +401,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     await page.locator('table .ep-icon[data-icon-kind="laptop"] svg').waitFor();
     await page.locator('table .ep-icon[data-icon-kind="workstation"] svg').waitFor();
     await page.locator('nav button[data-id=overview]').click();
-    await page.locator(`.switch-endpoints-card [data-jump-port="${secondFreePort.id}"]`).click();
+    await page.locator(`button.port[data-id="${secondFreePort.id}"]`).click();
     await page.locator('.port-detail .authentication-clients tbody tr').first().waitFor();
 
     for (const [width, height] of [[1920, 1080], [1440, 900], [1280, 800]]) {
@@ -390,7 +409,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
       await page.evaluate(() => window.scrollTo(0, 0));
       const metrics = await page.evaluate(() => {
         const card = document.querySelector('.port-card')?.getBoundingClientRect();
-        const epsCard = document.querySelector('.switch-endpoints-card')?.getBoundingClientRect();
+        const recentCard = document.querySelector('.recent-activity-card')?.getBoundingClientRect();
         const detail = document.querySelector('.port-detail')?.getBoundingClientRect();
         const row = document.querySelector('.port-detail .authentication-clients tbody tr');
         const cell = label => row?.querySelector(`[data-label="${label}"]`)?.getBoundingClientRect();
@@ -400,7 +419,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
         return {
           overflow: document.documentElement.scrollWidth > window.innerWidth,
           card: card && {x: card.x, y: card.y, width: card.width, bottom: card.bottom},
-          epsCard: epsCard && {x: epsCard.x, y: epsCard.y, width: epsCard.width, bottom: epsCard.bottom},
+          recentCard: recentCard && {x: recentCard.x, y: recentCard.y, width: recentCard.width, bottom: recentCard.bottom},
           detail: detail && {x: detail.x, y: detail.y, width: detail.width, height: detail.height, bottom: detail.bottom},
           pairs: {
             row1: mac && access && {sameRow: Math.abs(mac.y - access.y) < 6, sideBySide: access.x > mac.x + 40},
@@ -411,9 +430,9 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
         };
       });
       assert.equal(metrics.overflow, false, `Horizontal overflow at ${width}x${height}`);
-      assert.ok(metrics.card && metrics.epsCard && metrics.detail, `Missing overview cards at ${width}x${height}`);
+      assert.ok(metrics.card && metrics.recentCard && metrics.detail, `Missing overview cards at ${width}x${height}`);
       assert.ok(metrics.detail.x > metrics.card.x && Math.abs(metrics.detail.y - metrics.card.y) < 5, `Overview split misaligned at ${width}x${height}: ${JSON.stringify(metrics)}`);
-      assert.ok(Math.abs(metrics.epsCard.x - metrics.card.x) < 2 && Math.abs(metrics.epsCard.width - metrics.card.width) < 2 && metrics.epsCard.y >= metrics.card.bottom, `Connected endpoints card must sit cleanly below Port map at ${width}x${height}: ${JSON.stringify(metrics)}`);
+      assert.ok(Math.abs(metrics.recentCard.x - metrics.card.x) < 2 && Math.abs(metrics.recentCard.width - metrics.card.width) < 2 && metrics.recentCard.y >= metrics.card.bottom, `Recent activity card must sit cleanly below Port map at ${width}x${height}: ${JSON.stringify(metrics)}`);
       assert.ok(metrics.pairs.row1.sameRow && metrics.pairs.row1.sideBySide, `Port access row 1 unbalanced at ${width}x${height}: ${JSON.stringify(metrics.pairs)}`);
       assert.ok(metrics.pairs.row2.sameRow && metrics.pairs.row2.sideBySide, `Port access row 2 unbalanced at ${width}x${height}: ${JSON.stringify(metrics.pairs)}`);
       assert.ok(metrics.pairs.row3.sameRow && metrics.pairs.row3.sideBySide, `Port access row 3 unbalanced at ${width}x${height}: ${JSON.stringify(metrics.pairs)}`);
@@ -558,7 +577,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   // Regression: holding mouse.down() on Disconnect across a full 1.5s polling interval
   // must NEVER drop the click — both during an idle poll and during a state-changing poll.
   const holdClickDisconnect = async (portId, epId, {mutateDuringHold = false} = {}) => {
-    await page.locator(`.switch-endpoints-card [data-jump-port="${portId}"]`).click();
+    await page.locator(`button.port[data-id="${portId}"]`).click();
     const detachBtn = page.locator(`.port-attachments button[data-action=detach][data-id="${epId}"]`);
     await detachBtn.waitFor();
     await page.evaluate(id => {
@@ -662,16 +681,16 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
       const mobileStack = await page.evaluate(() => {
         const card = document.querySelector('.port-card')?.getBoundingClientRect();
         const detail = document.querySelector('.port-detail')?.getBoundingClientRect();
-        const epsCard = document.querySelector('.switch-endpoints-card')?.getBoundingClientRect();
+        const recentCard = document.querySelector('.recent-activity-card')?.getBoundingClientRect();
         return {
           card: card && {x: card.x, width: card.width, bottom: card.bottom},
           detail: detail && {x: detail.x, y: detail.y, width: detail.width, bottom: detail.bottom},
-          epsCard: epsCard && {x: epsCard.x, y: epsCard.y, width: epsCard.width},
+          recentCard: recentCard && {x: recentCard.x, y: recentCard.y, width: recentCard.width},
         };
       });
-      assert.ok(mobileStack.card && mobileStack.detail && mobileStack.epsCard);
-      assert.ok(mobileStack.card.width > 300 && mobileStack.detail.width > 300 && mobileStack.epsCard.width > 300, `Mobile cards must span full width: ${JSON.stringify(mobileStack)}`);
-      assert.ok(mobileStack.detail.y >= mobileStack.card.bottom && mobileStack.epsCard.y >= mobileStack.detail.bottom, `Mobile overview cards must stack vertically without overlap: ${JSON.stringify(mobileStack)}`);
+      assert.ok(mobileStack.card && mobileStack.detail && mobileStack.recentCard);
+      assert.ok(mobileStack.card.width > 300 && mobileStack.detail.width > 300 && mobileStack.recentCard.width > 300, `Mobile cards must span full width: ${JSON.stringify(mobileStack)}`);
+      assert.ok(mobileStack.detail.y >= mobileStack.card.bottom && mobileStack.recentCard.y >= mobileStack.detail.bottom, `Mobile overview cards must stack vertically without overlap: ${JSON.stringify(mobileStack)}`);
     }
   }
   await page.setViewportSize({width: 1440, height: 1100});

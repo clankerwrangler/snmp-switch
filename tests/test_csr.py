@@ -76,7 +76,7 @@ def _pem(cert: x509.Certificate) -> str:
 
 
 def test_der_utf8_string_short_and_long_roundtrip():
-    short_upn = "testlaptop$@corp.example"
+    short_upn = "alice@corp.example"
     enc_short = der_encode_utf8_string(short_upn)
     assert enc_short[0] == 0x0C and enc_short[1] == len(short_upn.encode("utf-8"))
     assert der_decode_utf8_string(enc_short) == short_upn
@@ -97,14 +97,14 @@ def test_generate_csr_key_types_extensions_and_upn_san(store, key_type, expected
     cfg.paused = True
     with TestClient(create_app(store, cfg)) as client:
         sign_in(client, store)
-        ep_id = change(client, "/endpoints", {"name": "testlaptop", "sources": [{"mac": "02:00:00:00:00:31"}]}).json()["id"]
+        ep_id = change(client, "/endpoints", {"name": "workstation-01", "sources": [{"mac": "02:00:00:00:00:31"}]}).json()["id"]
         resp = change(client, "/radius/materials/csr", {
-            "label": f"Laptop {key_type}",
-            "common_name": "testlaptop",
+            "label": f"Workstation {key_type}",
+            "common_name": "workstation-01.corp.example",
             "key_type": key_type,
-            "dns_names": "testlaptop.corp.example, alt.corp.example, TESTLAPTOP.corp.example",
-            "upn": "testlaptop$@corp.example",
-            "email": "testlaptop@corp.example",
+            "dns_names": "workstation-01.corp.example, alt.corp.example, WORKSTATION-01.corp.example",
+            "upn": "workstation-01$@corp.example",
+            "email": "alice@corp.example",
             "organization": "Lab Org",
             "organizational_unit": "Endpoints",
             "country": "de",
@@ -115,7 +115,7 @@ def test_generate_csr_key_types_extensions_and_upn_san(store, key_type, expected
         assert body["status"] == "pending_csr"
         assert body["key_type"] == key_type
         assert body["endpoint_id"] == ep_id
-        assert body["subject"] == "CN=testlaptop,OU=Endpoints,O=Lab Org,C=DE"
+        assert body["subject"] == "CN=workstation-01.corp.example,OU=Endpoints,O=Lab Org,C=DE"
         assert body["csr"].startswith("-----BEGIN CERTIFICATE REQUEST-----")
         assert "PRIVATE KEY" not in resp.text
 
@@ -139,12 +139,12 @@ def test_generate_csr_key_types_extensions_and_upn_san(store, key_type, expected
         assert list(eku.value) == [ExtendedKeyUsageOID.CLIENT_AUTH]
 
         san = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        assert san.get_values_for_type(x509.DNSName) == ["testlaptop.corp.example", "alt.corp.example"]
-        assert san.get_values_for_type(x509.RFC822Name) == ["testlaptop@corp.example"]
+        assert san.get_values_for_type(x509.DNSName) == ["workstation-01.corp.example", "alt.corp.example"]
+        assert san.get_values_for_type(x509.RFC822Name) == ["alice@corp.example"]
         other_names = san.get_values_for_type(x509.OtherName)
         assert len(other_names) == 1
         assert other_names[0].type_id == UPN_OID
-        assert der_decode_utf8_string(other_names[0].value) == "testlaptop$@corp.example"
+        assert der_decode_utf8_string(other_names[0].value) == "workstation-01$@corp.example"
 
 
 def test_csr_without_san_omits_san_extension_and_rejects_bad_inputs(store):
@@ -196,17 +196,17 @@ def test_complete_csr_pem_chain_and_der_leaf_and_eap_tls_gating(store):
             "certificate": _pem(root_cert) + _pem(inter_cert),
         }).json()["id"]
         ep_id = change(client, "/endpoints", {
-            "name": "testlaptop",
+            "name": "workstation-01",
             "sources": [{"mac": "02:00:00:00:00:41"}],
         }).json()["id"]
         source_id = client.get("/api/v1/state").json()["endpoints"][ep_id]["sources"][0]["id"]
 
-        # 1. Create pending CSR (RSA 2048) and verify unsigned CSR is blocked in EAP-TLS profile & template.
+        # 1. Create pending CSR (RSA 2048) and verify pending CSR & blank client cert can be saved in EAP-TLS profiles/templates.
         csr1 = change(client, "/radius/materials/csr", {
-            "label": "testlaptop PEM chain",
-            "common_name": "testlaptop",
+            "label": "workstation-01 PEM chain",
+            "common_name": "workstation-01.corp.example",
             "key_type": "rsa2048",
-            "upn": "testlaptop$@lab.example",
+            "dns_names": ["workstation-01.corp.example"],
             "endpoint_id": ep_id,
         }).json()
         csr1_id = csr1["id"]
@@ -220,30 +220,51 @@ def test_complete_csr_pem_chain_and_der_leaf_and_eap_tls_gating(store):
         assert mat_pending["csr"] == csr1["csr"]
         assert "private_key" not in mat_pending and "key_password" not in mat_pending
 
-        blocked_source = change(client, f"/endpoints/{ep_id}/supplicant", {
+        # Saving an EAP-TLS template with no client cert and no server_name succeeds.
+        blank_tpl = change(client, "/radius/templates", {
+            "label": "Certless TLS template",
+            "profile": {
+                "method": "tls",
+                "identity": "host/workstation-01.corp.example",
+                "trust_id": ca_id,
+                "client_identity_id": None,
+                "server_name": None,
+            },
+        })
+        assert blank_tpl.status_code == 200, blank_tpl.text
+        blank_tpl_id = blank_tpl.json()["id"]
+        saved_blank_tpl = client.get("/api/v1/state").json()["radius"]["templates"][blank_tpl_id]["profile"]
+        assert saved_blank_tpl["client_identity_id"] is None
+        assert saved_blank_tpl["server_name"] is None
+
+        # Saving an EAP-TLS endpoint profile and template referencing a pending CSR succeeds.
+        pending_source = change(client, f"/endpoints/{ep_id}/supplicant", {
             "source_id": source_id,
             "profile": {
                 "method": "tls",
-                "identity": "testlaptop",
+                "identity": "host/workstation-01.corp.example",
                 "trust_id": ca_id,
                 "client_identity_id": csr1_id,
-                "server_name": "nps.lab.example",
+                "server_name": "",
             },
         })
-        assert blocked_source.status_code == 422
-        assert "pending CSR" in blocked_source.text
+        assert pending_source.status_code == 200, pending_source.text
 
-        blocked_tpl = change(client, "/radius/templates", {
+        pending_tpl = change(client, "/radius/templates", {
             "label": "Pending TLS template",
             "profile": {
                 "method": "tls",
-                "identity": "testlaptop",
+                "identity": "host/workstation-01.corp.example",
                 "trust_id": ca_id,
                 "client_identity_id": csr1_id,
-                "server_name": "nps.lab.example",
+                "server_name": "nps.corp.example",
             },
         })
-        assert blocked_tpl.status_code == 422
+        assert pending_tpl.status_code == 200, pending_tpl.text
+
+        # Referenced pending CSR is protected from accidental deletion (422).
+        del_blocked = change(client, f"/radius/materials/{csr1_id}", method="DELETE")
+        assert del_blocked.status_code == 422
 
         # 2. Mismatched key rejected cleanly with 422.
         mismatch = change(client, f"/radius/materials/{csr1_id}/certificate", {
@@ -263,7 +284,7 @@ def test_complete_csr_pem_chain_and_der_leaf_and_eap_tls_gating(store):
         })
         assert bad_chain.status_code == 422
 
-        # 5. Valid PEM chain (leaf + intermediate CA) promotes CSR -> ready client cert!
+        # 5. Valid PEM chain (leaf + intermediate CA) promotes CSR -> ready client cert in place!
         completed1 = change(client, f"/radius/materials/{csr1_id}/certificate", {
             "certificate": _pem(leaf1) + _pem(inter_cert),
         })
@@ -282,26 +303,16 @@ def test_complete_csr_pem_chain_and_der_leaf_and_eap_tls_gating(store):
         assert mat_ready["csr"] is None
         assert "BEGIN CERTIFICATE" not in json.dumps(state_ready)
         assert "PRIVATE KEY" not in json.dumps(state_ready)
-
-        # Now EAP-TLS supplicant profile accepts the promoted client cert!
-        ok_source = change(client, f"/endpoints/{ep_id}/supplicant", {
-            "source_id": source_id,
-            "profile": {
-                "method": "tls",
-                "identity": "testlaptop",
-                "trust_id": ca_id,
-                "client_identity_id": csr1_id,
-                "server_name": "nps.lab.example",
-            },
-        })
-        assert ok_source.status_code == 200, ok_source.text
+        # Linked endpoint profile remains bound to csr1_id with no re-edit needed.
+        assert state_ready["endpoints"][ep_id]["sources"][0]["supplicant"]["client_identity_id"] == csr1_id
+        assert state_ready["endpoints"][ep_id]["sources"][0]["supplicant"]["server_name"] is None
 
         # 6. Second CSR (ECDSA P-256) completed via raw binary DER (Windows AD CS .cer/.der style)!
         csr2 = change(client, "/radius/materials/csr", {
-            "label": "testlaptop DER",
-            "common_name": "testlaptop-ec",
+            "label": "workstation-02 DER",
+            "common_name": "workstation-02.corp.example",
             "key_type": "ec256",
-            "dns_names": ["testlaptop-ec.lab.example"],
+            "dns_names": ["workstation-02.corp.example"],
         }).json()
         leaf2 = _sign_csr(csr2["csr"], inter_key, inter_cert)
         der_bytes = leaf2.public_bytes(serialization.Encoding.DER)
@@ -321,10 +332,10 @@ def test_complete_csr_pem_chain_and_der_leaf_and_eap_tls_gating(store):
             "label": "ECDSA TLS Template",
             "profile": {
                 "method": "tls",
-                "identity": "testlaptop-ec",
+                "identity": "host/workstation-02.corp.example",
                 "trust_id": ca_id,
                 "client_identity_id": csr2["id"],
-                "server_name": "nps.lab.example",
+                "server_name": "nps.corp.example",
             },
         })
         assert ok_tpl.status_code == 200, ok_tpl.text
@@ -496,3 +507,171 @@ def test_legacy_v5_store_without_csr_fields_loads_cleanly(tmp_path):
         assert loaded.radius.materials[ca.id].endpoint_id is None
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_optional_server_name_validation_and_native_domain_match_config(monkeypatch):
+    import asyncio
+    from pathlib import Path
+    from pydantic import ValidationError
+    from switchlab.csr import CsrParameters, generate_csr
+    from switchlab.models import RadiusServer, SupplicantProfile
+    import switchlab.radius as radius
+
+    # Blank / whitespace server_name normalizes to None; invalid DNS is still rejected.
+    p_none = SupplicantProfile(method="tls", identity="host/workstation-01.corp.example", trust_id="ca-1", server_name=None)
+    p_blank = SupplicantProfile(method="tls", identity="host/workstation-01.corp.example", trust_id="ca-1", server_name="   ")
+    p_set = SupplicantProfile(method="tls", identity="host/workstation-01.corp.example", trust_id="ca-1", server_name="  NPS.Corp.Example ")
+    assert p_none.server_name is None
+    assert p_blank.server_name is None
+    assert p_set.server_name == "nps.corp.example"
+    for bad in ("*.corp.example", "bad host", "bad..example", "-leading.example"):
+        with pytest.raises(ValidationError):
+            SupplicantProfile(method="tls", identity="alice@corp.example", trust_id="ca-1", server_name=bad)
+
+    # Verify native_exchange omits domain_match= when server_name is None, and includes it when set.
+    root_key, root_cert = _make_ca("Native Config CA")
+    generated = generate_csr(CsrParameters(common_name="workstation-01.corp.example", key_type="ec256"))
+    leaf = _sign_csr(generated.csr_pem, root_key, root_cert)
+    cfg = initial_configuration(1)
+    ca = RadiusMaterial(label="Root CA", kind="ca", certificate=_pem(root_cert))
+    client_mat = RadiusMaterial(label="Workstation", kind="client", certificate=_pem(leaf), private_key=generated.private_key_pem)
+    cfg.radius.materials = {ca.id: ca, client_mat.id: client_mat}
+    server = RadiusServer(label="NPS", address="192.0.2.10", secret="synthetic-shared-secret")
+    port = next(iter(cfg.ports.values()))
+
+    captured_configs: list[str] = []
+    monkeypatch.setattr(radius, "eap_capability", lambda executable=None: {"available": True, "reason": None})
+
+    async def fake_exec(*command, **kwargs):
+        conf_path = Path(command[command.index("-c") + 1])
+        captured_configs.append(conf_path.read_text(encoding="utf-8"))
+        raise OSError("stop-after-capture")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    nas = radius.resolve_nas_identity(cfg)
+
+    for sname in (None, "nps.corp.example"):
+        prof = SupplicantProfile(
+            method="tls",
+            identity="host/workstation-01.corp.example",
+            trust_id=ca.id,
+            client_identity_id=client_mat.id,
+            server_name=sname,
+        )
+        with pytest.raises(radius.RadiusError, match="native_unavailable"):
+            await radius.native_exchange(cfg.radius, server, prof, port, "02:00:00:00:00:51", "sess-1", nas_identity=nas)
+
+    assert len(captured_configs) == 2
+    assert "ca_cert=" in captured_configs[0] and "domain_match=" not in captured_configs[0]
+    assert "ca_cert=" in captured_configs[1]
+    assert f"domain_match={'nps.corp.example'.encode().hex()}" in captured_configs[1]
+
+
+@pytest.mark.asyncio
+async def test_pending_csr_and_missing_cert_eap_tls_live_failure_and_promotion():
+    from switchlab.csr import CsrParameters, generate_csr
+    from switchlab.engine import Engine
+    from switchlab.models import Endpoint, RadiusServer, Source, SupplicantProfile
+    from switchlab.radius import AccessResult, NativeObservation, RadiusError, native_exchange, resolve_nas_identity
+
+    root_key, root_cert = _make_ca("Lifecycle CA")
+    cfg = initial_configuration(1)
+    cfg.paused = True
+    ca = RadiusMaterial(label="Lifecycle CA", kind="ca", certificate=_pem(root_cert))
+    generated = generate_csr(CsrParameters(common_name="workstation-01.corp.example", key_type="ec256"))
+    pending = RadiusMaterial(
+        label="workstation-01",
+        kind="client",
+        certificate=None,
+        private_key=generated.private_key_pem,
+        csr=generated.csr_pem,
+        csr_subject=generated.subject,
+        key_type="ec256",
+    )
+    cfg.radius.materials = {ca.id: ca, pending.id: pending}
+    cfg.radius.servers = [RadiusServer(label="NPS", address="192.0.2.20", secret="synthetic-shared-secret")]
+
+    mac = "02:00:00:00:00:61"
+    ep = Endpoint(
+        name="workstation-01",
+        sources=[Source(
+            mac=mac,
+            supplicant=SupplicantProfile(
+                method="tls",
+                identity="host/workstation-01.corp.example",
+                trust_id=ca.id,
+                client_identity_id=None,
+                server_name=None,
+            ),
+        )],
+    )
+    cfg.endpoints[ep.id] = ep
+    pid = next(iter(cfg.ports))
+    cfg.attachments[ep.id] = pid
+    cfg.ports[pid].authentication.control = "auto"
+
+    engine = Engine(cfg)
+    server = cfg.radius.servers[0]
+    port = cfg.ports[pid]
+    nas = resolve_nas_identity(cfg)
+
+    # 1. Missing client certificate fails gracefully in both native_exchange and Authentication.authenticate.
+    with pytest.raises(RadiusError, match="Client certificate not configured"):
+        await native_exchange(cfg.radius, server, ep.sources[0].supplicant, port, mac, "sess-none", nas_identity=nas)
+
+    started1 = await engine.execute("radius-begin", {"port_id": pid, "mac": mac})
+    outcome1 = await engine.authentication.authenticate(pid, mac, started1["attempt_id"])
+    assert outcome1["accepted"] is False
+    client_row1 = engine.snapshot()["authentication_clients"][0]
+    assert client_row1["status"] == "failed"
+    assert client_row1["reason"] == "Client certificate not configured"
+
+    # 2. Pending CSR assigned to endpoint fails gracefully with "Client certificate pending CSR".
+    await engine.execute("source-supplicant-save", {
+        "id": ep.id,
+        "source_id": ep.sources[0].id,
+        "profile": {
+            "method": "tls",
+            "identity": "host/workstation-01.corp.example",
+            "trust_id": ca.id,
+            "client_identity_id": pending.id,
+            "server_name": None,
+        },
+    })
+    with pytest.raises(RadiusError, match="Client certificate pending CSR"):
+        await native_exchange(
+            engine.state.cfg.radius, server, engine.state.cfg.endpoints[ep.id].sources[0].supplicant,
+            port, mac, "sess-pending", nas_identity=nas,
+        )
+
+    started2 = await engine.execute("radius-begin", {"port_id": pid, "mac": mac})
+    outcome2 = await engine.authentication.authenticate(pid, mac, started2["attempt_id"])
+    assert outcome2["accepted"] is False
+    client_row2 = engine.snapshot()["authentication_clients"][0]
+    assert client_row2["status"] == "failed"
+    assert client_row2["reason"] == "Client certificate pending CSR"
+
+    # 3. Importing the signed certificate onto the pending CSR promotes it in place and makes
+    #    the linked endpoint immediately ready for live EAP-TLS without re-editing the profile!
+    signed_leaf = _sign_csr(generated.csr_pem, root_key, root_cert)
+    await engine.execute("radius-material-complete-csr", {
+        "id": pending.id,
+        "certificate": _pem(signed_leaf),
+    })
+    # Prior pending-CSR failure status must have been invalidated by context change.
+    assert engine.state.radius_status[(pid, mac)]["status"] == "invalidated"
+
+    started3 = await engine.execute("radius-begin", {"port_id": pid, "mac": mac})
+    seen_cert: list[str] = []
+
+    async def fake_tls_exchange(settings, srv, profile, p, addr, sess_id, **kwargs):
+        mat = settings.materials[profile.client_identity_id]
+        assert mat.certificate and mat.private_key and mat.csr is None
+        seen_cert.append(mat.certificate)
+        return NativeObservation(AccessResult(2, (), ("192.0.2.20", 1812), bytes(16)), 0, 0, 0, 0, False, False)
+
+    outcome3 = await engine.authentication.authenticate(pid, mac, started3["attempt_id"], exchange=fake_tls_exchange)
+    assert outcome3["accepted"] is True
+    assert len(seen_cert) == 1
+    assert len(engine.snapshot()["authentication_sessions"]) == 1

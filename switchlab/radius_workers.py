@@ -156,7 +156,7 @@ class Authentication:
 
     async def authenticate(self, port_id, address, attempt_id, *, exchange=None):
         """Run one captured exchange without holding the simulation/SNMP lock."""
-        from .radius import native_exchange, mab_exchange
+        from .radius import client_identity_issue, native_exchange, mab_exchange
         engine = self.engine
         key = (port_id, address)
         async with engine.lock:
@@ -168,6 +168,9 @@ class Authentication:
             profile = (next(src.supplicant for eid in engine.state.attached(port_id)
                            for src in cfg.endpoints[eid].sources if src.mac == address and src.supplicant is not None)
                        if attempt.method != "mab" else None)
+        if profile is not None and (issue := client_identity_issue(cfg.radius, profile)):
+            return await engine.execute("radius-result", dict(port_id=port_id, mac=address,
+                attempt_id=attempt_id, result=None, failure=issue))
         exchange = exchange or (mab_exchange if attempt.method == "mab" else native_exchange)
         async def eap_events(events):
             await engine.execute("radius-pae-events", dict(port_id=port_id, mac=address, attempt_id=attempt_id, events=events))

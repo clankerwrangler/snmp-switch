@@ -41,6 +41,16 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
     await viewer.getByRole('combobox',{name:'Account',exact:true}).waitFor({state:'visible'});
     assert.deepEqual(await viewer.getByRole('combobox',{name:'Account',exact:true}).locator('option').allTextContents(),['Local administrator']);
     assert.equal(await viewer.getByLabel('Administrator password').inputValue(),'');
+    const loginPw=viewer.getByLabel('Administrator password');
+    const loginToggle=viewer.locator('#login-password .secret-toggle');
+    await loginPw.fill('synthetic-peek-check');
+    assert.equal(await loginPw.getAttribute('type'),'password');
+    await loginToggle.click();
+    assert.equal(await loginPw.getAttribute('type'),'text');
+    assert.equal(await loginToggle.textContent(),'Hide');
+    await loginToggle.click();
+    assert.equal(await loginPw.getAttribute('type'),'password');
+    await loginPw.fill('');
 
     // Optional access is disabled initially; abandoned secrets never survive reopening.
     await openSettings();

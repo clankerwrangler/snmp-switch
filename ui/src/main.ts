@@ -200,10 +200,10 @@ async function showAuthentication(forceSignIn=false){
   if(epoch!==sessionEpoch)return;
   if(auth.authenticated&&!forceSignIn){acceptSession(auth);await refresh();return;}
   clearSession();
-  app.innerHTML=`<div class="auth-shell"><div class="auth-art"><div class="brand">▦ <strong>switch<span>lab</span></strong></div><div><h1>Switch Lab</h1><div class="art-ports">${Array.from({length:24},(_,i)=>`<i class="${i%3===0?'on':''}"></i>`).join('')}</div></div><small>VENDOR-NEUTRAL · NO PACKET FORWARDING</small></div><div class="auth-form"><div class="eyebrow">${auth.setup_required?'FIRST-RUN SETUP':'LOCAL ACCESS'}</div><h2>${auth.setup_required?'Create administrator':'Sign in'}</h2><form>${auth.setup_required?'':select('Account','provider',opt('local-admin','Local administrator',true)+(auth.providers?.includes('local-viewer')?opt('local-viewer','Local viewer'):''))}<div id="login-password">${input('Administrator password','password','','password',`required maxlength="1024" autocomplete="${auth.setup_required?'new-password':'current-password'}"`)}</div><p class="form-error" role="alert"></p><button class="primary" type="submit">${auth.setup_required?'Create administrator':'Sign in'} <span>→</span></button></form></div></div>`;
+  app.innerHTML=`<div class="auth-shell"><div class="auth-art"><div class="brand">▦ <strong>switch<span>lab</span></strong></div><div><h1>Switch Lab</h1><div class="art-ports">${Array.from({length:24},(_,i)=>`<i class="${i%3===0?'on':''}"></i>`).join('')}</div></div><small>VENDOR-NEUTRAL · NO PACKET FORWARDING</small></div><div class="auth-form"><div class="eyebrow">${auth.setup_required?'FIRST-RUN SETUP':'LOCAL ACCESS'}</div><h2>${auth.setup_required?'Create administrator':'Sign in'}</h2><form>${auth.setup_required?'':select('Account','provider',opt('local-admin','Local administrator',true)+(auth.providers?.includes('local-viewer')?opt('local-viewer','Local viewer'):''))}<div id="login-password">${secretInput('Administrator password','password',`required maxlength="1024" autocomplete="${auth.setup_required?'new-password':'current-password'}"`)}</div><p class="form-error" role="alert"></p><button class="primary" type="submit">${auth.setup_required?'Create administrator':'Sign in'} <span>→</span></button></form></div></div>`;
   const f=app.querySelector('form')!,provider=f.querySelector<HTMLSelectElement>('[name=provider]');
   provider?.addEventListener('change',()=>{
-    f.querySelector('#login-password')!.innerHTML=input(provider.value==='local-viewer'?'Viewer password':'Administrator password','password','','password','required maxlength="1024" autocomplete="current-password"');
+    f.querySelector('#login-password')!.innerHTML=secretInput(provider.value==='local-viewer'?'Viewer password':'Administrator password','password','required maxlength="1024" autocomplete="current-password"');
     f.querySelector('.form-error')!.textContent='';
   });
   f.onsubmit=async e=>{
@@ -261,7 +261,7 @@ function render(mode:'immediate'|'async'|'poll'='immediate'){
   }
   const openDetails=[...document.querySelectorAll<HTMLDetailsElement>('.port-detail details[open], #event-history details[open], .event-list details[open]')].map(el=>el.id);
   const disclosure=simulation(),open=disclosure?.open;
-  const focus=disclosure?.contains(document.activeElement)||document.activeElement?.closest('#radius-config,.port-detail,.switch-endpoints-card,nav,.configuration-actions,#event-history,.event-list')?document.activeElement?.id:undefined;
+  const focus=disclosure?.contains(document.activeElement)||document.activeElement?.closest('#radius-config,.port-detail,nav,.configuration-actions,#event-history,.event-list')?document.activeElement?.id:undefined;
   const position={x:scrollX,y:scrollY};
   const reading=page==='events'&&!historyView.follow?[...document.querySelectorAll<HTMLElement>('#event-history [data-event-id]')].find(el=>el.getBoundingClientRect().bottom>0):undefined;
   const anchor=reading?{id:reading.dataset.eventId,top:reading.getBoundingClientRect().top}:undefined;
@@ -283,43 +283,6 @@ function multiPortDetails(ports:Port[]){
 function countersTableBody(ports:Port[]){
   const writable=can('configuration:write'),allSelected=ports.length>0&&ports.every(p=>selectedPorts.has(p.id));
   return `<div class="table-wrap"><table><thead><tr>${writable?'<th class="col-check"><input id="select-all-ports" type="checkbox" aria-label="Select all ports" '+(allSelected?'checked':'')+'></th>':''}<th>Interface</th><th>ifIndex / bridge port</th><th>VLANs / Speed</th><th>Admin</th><th>Operational</th><th>In octets</th><th>In unicast</th><th>In discards</th><th>Out octets</th></tr></thead><tbody>${ports.map(p=>`<tr>${writable?`<td class="col-check"><input type="checkbox" class="port-select-cb" data-port-id="${esc(p.id)}" aria-label="Select ${esc(p.name)}" ${selectedPorts.has(p.id)?'checked':''}></td>`:''}<td>${button(esc(p.name),writable?'edit-port':'event-port',p.id,'text-button')}</td><td><code>${p.if_index} / ${p.bridge_port}</code></td><td><code>PVID ${p.pvid}</code>${p.admitted.length>1?` <small>allowed ${esc(p.admitted.join(','))}</small>`:''}<small>${formatSpeed(p.speed)}</small></td><td>${p.admin_up?'Up':'Down'}</td><td>${pill(p.operational_up?'Up':'Down',p.operational_up?'green':'')}</td><td>${p.counters.in_octets.toLocaleString()}</td><td>${p.counters.in_ucast.toLocaleString()}</td><td>${p.counters.in_discards.toLocaleString()}</td><td>0</td></tr>`).join('')}</tbody></table></div>`;
-}
-function endpointPortStatus(ep:Endpoint,p:Port,sessionByPortMac:Map<string,AuthSession>,firstSessionByPort:Map<string,AuthSession>,clientByPortMac:Map<string,AuthClient>){
-  if(!p.operational_up)return pill('Link down');
-  if(p.authentication.control==='force-unauthorized')return pill('Unauthorized','amber');
-  if(p.authentication.control==='auto'){
-    const macs=ep.sources.map(s=>s.mac);
-    const activeSession=macs.map(m=>sessionByPortMac.get(`${p.id}\0${m}`)).find(Boolean)??(p.authentication.host_mode==='multi-host'?firstSessionByPort.get(p.id):undefined);
-    if(activeSession)return pill(`Authorized · VLAN ${activeSession.vid}`,'green');
-    const clients=macs.map(m=>clientByPortMac.get(`${p.id}\0${m}`)).filter(Boolean) as AuthClient[];
-    const failed=clients.find(c=>c.status==='failed'||c.status==='blocked');
-    if(failed)return pill(`Auth ${failed.status}`,'amber');
-    return pill('Auth pending','amber');
-  }
-  if(!ep.active)return pill('Traffic off');
-  return pill(`VLAN ${p.pvid}`,'green');
-}
-function switchEndpointsCard(ports:Port[],eps:Endpoint[],multiActive:boolean){
-  const attached:{ep:Endpoint;port:Port}[]=[];
-  for(const port of ports){
-    const rowEps=port.attachments.map(id=>state.endpoints[id]).filter(Boolean).sort((a,b)=>a.name.localeCompare(b.name));
-    for(const ep of rowEps)attached.push({ep,port});
-  }
-  const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>(),clientByPortMac=new Map<string,AuthClient>();
-  for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}
-  for(const c of state.authentication_clients)clientByPortMac.set(`${c.port_id}\0${c.mac}`,c);
-  const enabledRadius=(state.radius?.servers??[]).filter((s:any)=>s.enabled).length;
-  const unattached=Math.max(0,eps.length-attached.length);
-  const subtitle=unattached?`${unattached} unattached in library`:'';
-  const summaryStrip=`<div class="switch-summary-strip"><span class="summary-item"><span class="summary-key">SNMP</span>${pill(state.snmp_status.listener_ready?'Listening':'Setup',state.snmp_status.listener_ready?'green':'amber')}</span><span class="summary-item"><span class="summary-key">RADIUS</span><b>${enabledRadius?`${enabledRadius} server${enabledRadius===1?'':'s'}`:'Off'}</b></span><span class="summary-item"><span class="summary-key">Aging</span><b>${state.switch.aging_seconds}s</b></span></div>`;
-  const list=attached.length
-    ? `<div class="switch-endpoints-list" role="list">${attached.map(({ep,port})=>{
-      const isActive=!multiActive&&selected===port.id;
-      const firstMac=ep.sources[0]?.mac;
-      return `<button id="jump-ep-${esc(ep.id)}" type="button" class="endpoint-jump-row ${isActive?'active':''}" data-jump-port="${esc(port.id)}" role="listitem"><span class="ep-jump-left">${endpointIcon(ep,'sm')}<span class="ep-jump-main"><b>${esc(ep.name)}</b><small>${firstMac?`<code>${esc(firstMac)}</code>${ep.sources.length>1?` +${ep.sources.length-1}`:''}`:'No sources'}</small></span></span><span class="ep-jump-meta"><span class="port-chip">P${String(port.bridge_port).padStart(2,'0')} · ${esc(port.name)}</span>${endpointPortStatus(ep,port,sessionByPortMac,firstSessionByPort,clientByPortMac)}</span></button>`;
-    }).join('')}</div>`
-    : `<div class="switch-endpoints-empty"><p class="muted">No endpoints attached.</p></div>`;
-  return `<section class="card switch-endpoints-card" aria-label="Connected endpoints"><div class="card-head"><div><h2>Connected endpoints <span class="count">${attached.length}</span></h2>${subtitle?`<p>${esc(subtitle)}</p>`:''}</div>${button('Endpoint library →','nav','endpoints','text-button')}</div>${summaryStrip}${list}</section>`;
 }
 function overview(ports:Port[],eps:Endpoint[],up:number){
   const p=state.ports[selected];
@@ -346,8 +309,8 @@ function overview(ports:Port[],eps:Endpoint[],up:number){
   }).join('')}</div>${ports.length?'':'<p class="muted">No ports configured. Add a port to connect endpoints.</p>'}<div class="chassis-foot"><span>● SYSTEM · ${state.paused?'Ⅱ PAUSED':'● RUNNING'}</span>${button('+ Add port','new-port','','quiet-btn')}</div></div>`;
   const countersBody=ports.length?`${countersTableBody(ports)}<div class="counters-foot">${button('+ Add port','new-port','','quiet-btn')}</div>`:`<div class="detail-body"><p class="muted">No ports configured. Add a port to connect endpoints.</p>${button('+ Add port','new-port','','quiet-btn')}</div>`;
   const sidePanel=multiActive?multiPortDetails(ports):(p?portDetails(p):'');
-  const endpointsCard=switchEndpointsCard(ports,eps,multiActive);
-  return `<div class="stats stats-compact">${[['PORTS UP',`${up}`,`of ${ports.length}`],['ATTACHED ENDPOINTS',`${Object.keys(state.attachments).length}`,`${eps.length} in library`],['LEARNED MAC ADDRESSES',`${state.fdb.length}`,`limit ${state.switch.fdb_limit.toLocaleString()}`],['CONFIGURED VLANS',`${Object.keys(state.vlans).length}`,`BRIDGE-MIB VLAN ${state.switch.legacy_vlan}`]].map(([label,v,detail])=>`<div class="stat"><label>${label}</label><strong>${v}</strong><small>${detail}</small></div>`).join('')}</div><div class="overview-columns"><div class="overview-split ${portView==='counters'||!sidePanel?'split-stacked':''}"><section class="card port-card"><div class="card-head"><div><h2>Port map <span class="count">${ports.length}</span></h2></div><div class="actions"><span class="legend"><i></i> Up <i class="down"></i> Down</span>${viewToggle}</div></div>${portView==='faceplate'?faceplateBody:countersBody}</section>${sidePanel}${endpointsCard}</div><section class="card"><div class="card-head compact"><h2>Recent activity</h2>${button('View history →','nav','events','text-button')}</div>${events.length?eventTable(events.slice(-4).reverse()):blank('No recent activity','Attach an endpoint to generate switch events.')}</section></div>`;
+  const recentCard=`<section class="card recent-activity-card" aria-label="Recent activity"><div class="card-head compact"><h2>Recent activity</h2>${button('View history →','nav','events','text-button')}</div>${events.length?eventTable(events.slice(-4).reverse()):blank('No recent activity','Attach an endpoint to generate switch events.')}</section>`;
+  return `<div class="stats stats-compact">${[['PORTS UP',`${up}`,`of ${ports.length}`],['ATTACHED ENDPOINTS',`${Object.keys(state.attachments).length}`,`${eps.length} in library`],['LEARNED MAC ADDRESSES',`${state.fdb.length}`,`limit ${state.switch.fdb_limit.toLocaleString()}`],['CONFIGURED VLANS',`${Object.keys(state.vlans).length}`,`BRIDGE-MIB VLAN ${state.switch.legacy_vlan}`]].map(([label,v,detail])=>`<div class="stat"><label>${label}</label><strong>${v}</strong><small>${detail}</small></div>`).join('')}</div><div class="overview-columns"><div class="overview-split ${portView==='counters'||!sidePanel?'split-stacked':''}"><section class="card port-card"><div class="card-head"><div><h2>Port map <span class="count">${ports.length}</span></h2></div><div class="actions"><span class="legend"><i></i> Up <i class="down"></i> Down</span>${viewToggle}</div></div>${portView==='faceplate'?faceplateBody:countersBody}</section>${sidePanel}${recentCard}</div></div>`;
 }
 function portDetails(p:Port){
   const fact=(label:string,value:unknown)=>`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
@@ -361,7 +324,7 @@ function portDetails(p:Port){
   const quickBar=`<div class="port-quick-bar"><div class="port-quick-status">${statusPill}${p.forced_down?pill('Forced link fault','amber'):''}${!p.admin_up?pill('Admin down'):''}</div><div class="actions">${button(p.admin_up?'Admin down':'Admin up','port-toggle-admin',p.id)}${button(p.forced_down?'Clear link fault':'Force link fault','port-toggle-fault',p.id,p.forced_down?'primary':'')}</div></div>`;
   const linkSection=p.link
     ? `<section class="port-attachments"><div class="subsection-head"><h3>Inter-switch link</h3><div class="actions">${button('Edit link','edit-link',p.link.link_id)}${button('Disconnect link','delete-link',p.link.link_id,'danger')}</div></div><div class="attached"><div class="ep-identity">${kindIcon('switch')}<div class="ep-identity-text"><b>${esc(p.link.peer_switch_name)} · ${esc(p.link.peer_port_name)}</b><small>${p.link.speed_mbps} Mbps · STP ${esc(p.link.stp_state)}${p.link.lldp_neighbor?` · LLDP ${esc(p.link.lldp_neighbor.sys_name)}`:''}</small></div></div><div>${pill(p.link.stp_state==='forwarding'?'Forwarding':p.link.stp_state==='blocking'?'STP blocked':'Down',p.link.stp_state==='forwarding'?'green':p.link.stp_state==='blocking'?'amber':'')}</div></div></section>`
-    : `<section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3><div class="actions">${button('+ Attach endpoint','attach-port',p.id)}</div></div>${p.attachments.map(id=>{const ep=state.endpoints[id];const pendingCsrs=endpointPendingCsrs(id);return `<div class="attached"><div class="ep-identity">${endpointIcon(ep)}<div class="ep-identity-text"><div class="ep-title-row"><b>${esc(ep.name)}</b>${pendingCsrs.length?` ${pill('CSR pending','amber')}`:''}</div><small>${ep.sources.length} traffic source${ep.sources.length===1?'':'s'} · ${ep.active?'Traffic enabled':'Traffic disabled'}</small></div></div><div>${button('Edit','edit-endpoint',id)}${button('Supplicant profiles','supplicants',id)}${pendingCsrs.length?button('Import cert','radius-material-complete-csr',pendingCsrs[0].id):''}${button('CSR','radius-material-csr',id)}<button data-action="detach" data-id="${esc(id)}" aria-label="Disconnect ${esc(ep.name)}" ${disconnecting.has(id)?'disabled':''}>Disconnect</button></div></div>`;}).join('')||'<p class="muted">No endpoint attached.</p>'}</section>`;
+    : `<section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3><div class="actions">${button('+ Attach endpoint','attach-port',p.id)}</div></div>${p.attachments.map(id=>{const ep=state.endpoints[id];const certStatus=endpointCertStatus(ep);return `<div class="attached"><div class="ep-identity">${endpointIcon(ep)}<div class="ep-identity-text"><div class="ep-title-row"><b>${esc(ep.name)}</b>${certStatus.badge?` ${certStatus.badge}`:''}</div><small>${ep.sources.length} traffic source${ep.sources.length===1?'':'s'} · ${ep.active?'Traffic enabled':'Traffic disabled'}</small></div></div><div>${button('Edit','edit-endpoint',id)}${button('Supplicant profiles','supplicants',id)}${certStatus.pendingCsrId?button('Import cert','radius-material-complete-csr',certStatus.pendingCsrId):''}${button('CSR','radius-material-csr',id)}<button data-action="detach" data-id="${esc(id)}" aria-label="Disconnect ${esc(ep.name)}" ${disconnecting.has(id)?'disabled':''}>Disconnect</button></div></div>`;}).join('')||'<p class="muted">No endpoint attached.</p>'}</section>`;
   return `<section class="card port-detail" aria-label="Selected port details"><div class="card-head port-heading"><div><div class="eyebrow">PORT ${String(p.bridge_port).padStart(2,'0')}</div><h2>${esc(p.name)}</h2><div class="port-meta">ifIndex ${p.if_index} · ${formatSpeed(p.speed)} · ${p.learned_count} learned MAC address${p.learned_count===1?'':'es'}</div></div><div class="actions">${pill(p.operational_up?'Link up':'Link down',p.operational_up?'green':'')}${button('Configure port','edit-port',p.id)}${button('Delete port','delete-port',p.id,'danger')}</div></div><div class="detail-body">${quickBar}<div class="port-properties"><section class="port-fact-group"><h3>Link</h3><dl>${fact('Admin / carrier',`${p.admin_up?'Enabled':'Disabled'} / ${p.carrier?'Present':'Absent'}`)}${fact('Mode',p.link?'Inter-switch link':p.mode)}${p.mode==='shared'&&!p.link?fact('Shared link partner',p.shared_partner?'Present':'Absent'):''}${fact('Forced link fault',p.forced_down?'Active':'Off')}${fact('LLDP',state.switch.lldp_enabled?p.lldp_mode:'Off')}</dl></section><section class="port-fact-group"><h3>Configured VLANs</h3><dl>${fact('Port VLAN ID (PVID)',p.pvid)}${fact('Allowed VLANs (configured)',p.admitted.join(', '))}${fact('Untagged VLANs',p.untagged.join(', ')||'—')}${fact('Forbidden VLANs',p.forbidden.join(', ')||'—')}</dl></section></div>${linkSection}<section class="port-authentication">${authenticationDetail(p)}</section></div></section>`;
 }
 function topologyDiagram(){
@@ -370,9 +333,9 @@ function topologyDiagram(){
   const W=760,H=300,cx=W/2,cy=H/2;
   const pos=new Map<string,{x:number;y:number}>();
   if(sws.length===1){pos.set(sws[0].id,{x:cx,y:cy});}
-  else if(sws.length===2){pos.set(sws[0].id,{x:210,y:cy});pos.set(sws[1].id,{x:550,y:cy});}
+  else if(sws.length===2){pos.set(sws[0].id,{x:185,y:cy});pos.set(sws[1].id,{x:575,y:cy});}
   else{
-    const rx=260,ry=102;
+    const rx=240,ry=102;
     sws.forEach((sw,i)=>{const a=-Math.PI/2+(2*Math.PI*i)/sws.length;pos.set(sw.id,{x:Math.round(cx+rx*Math.cos(a)),y:Math.round(cy+ry*Math.sin(a))});});
   }
   const pairCount=new Map<string,number>();
@@ -394,7 +357,14 @@ function topologyDiagram(){
     const active=sw.id===activeSwitch;
     const dot=sw.snmp_status.listener_ready?'#6ea544':'#c79a38';
     const ip=sw.effective_management_ip??sw.snmp.host;
-    return `<g transform="translate(${p.x-78},${p.y-30})"><rect width="156" height="60" rx="8" fill="${active?'#edf5e4':'#ffffff'}" stroke="${active?'#5c8d3e':'#cfd8c8'}" stroke-width="${active?2.2:1.2}"/><circle cx="15" cy="20" r="4.5" fill="${dot}"/><text x="27" y="24" class="topo-node-name">${esc(sw.name.slice(0,18))}</text><text x="14" y="42" class="topo-node-meta">${esc(ip)}:${sw.snmp.port} · ${sw.ports_up}/${sw.port_count} up</text></g>`;
+    const displayName=sw.name.length>24?sw.name.slice(0,23)+'…':sw.name;
+    const meta=`${ip}:${sw.snmp.port} · ${sw.ports_up}/${sw.port_count} up`;
+    const nameNeed=Math.ceil(displayName.length*7.6)+44;
+    const metaNeed=Math.ceil(meta.length*7.2)+34;
+    const nodeW=Math.max(196,Math.min(264,Math.max(nameNeed,metaNeed)));
+    const boxX=Math.max(8,Math.min(W-nodeW-8,Math.round(p.x-nodeW/2)));
+    const boxY=Math.round(p.y-30);
+    return `<g class="topo-node" data-switch-id="${esc(sw.id)}" transform="translate(${boxX},${boxY})"><rect width="${nodeW}" height="60" rx="8" fill="${active?'#edf5e4':'#ffffff'}" stroke="${active?'#5c8d3e':'#cfd8c8'}" stroke-width="${active?2.2:1.2}"/><circle cx="15" cy="20" r="4.5" fill="${dot}"/><text x="27" y="24" class="topo-node-name">${esc(displayName)}</text><text x="14" y="42" class="topo-node-meta">${esc(meta)}</text></g>`;
   }).join('');
   return `<div class="topology-map-wrap"><svg class="topology-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Virtual switch topology graph">${linkSvg}${nodeSvg}</svg></div>`;
 }
@@ -445,7 +415,7 @@ function authenticationDetail(p:Port){
   }).join('')}</tbody></table></div>`:'<p class="muted">No client sources on this port.</p>'}`;
 }
 function sourceConditions(e:Endpoint,sessionByPortMac:Map<string,AuthSession>,firstSessionByPort:Map<string,AuthSession>,portSets:Map<string,{admitted:Set<number>;forbidden:Set<number>}>){const pid=state.attachments[e.id];if(!pid)return '';const p=state.ports[pid];const sets=portSets.get(pid)!;const invalid=e.sources.filter(s=>{const session=p.authentication.control==='auto'?(sessionByPortMac.get(`${pid}\0${s.mac}`)??(p.authentication.host_mode==='multi-host'?firstSessionByPort.get(pid):undefined)):undefined;const vid=session?.vid??(s.tag==='untagged'?p.pvid:s.tag);return !state.vlans[String(vid)]||sets.forbidden.has(vid)||(session?s.tag!=='untagged'&&s.tag!==vid:!sets.admitted.has(vid));});return invalid.length?pill(`${invalid.length} rejected VLAN source${invalid.length>1?'s':''}`,'amber'):'';}
-function endpoints(){const all=values(state.endpoints),needle=search.toLowerCase(),eps=needle?all.filter(e=>`${e.name} ${e.sources.map(s=>s.mac).join(' ')}`.toLowerCase().includes(needle)):all;const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>();for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}const portSets=new Map(values(state.ports).map(p=>[p.id,{admitted:new Set(p.admitted),forbidden:new Set(p.forbidden)}]));return `<section class="card"><div class="card-head"><div><h2>Endpoint library <span class="count">${all.length}</span></h2></div><div class="actions"><input id="search" placeholder="Search name or MAC…" aria-label="Search endpoints" value="${esc(search)}">${button('+ New endpoint','new-endpoint','','primary')}</div></div>${eps.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Source MAC addresses</th><th>Activity</th><th>Attachment</th><th></th></tr></thead><tbody>${eps.map(e=>{const pendingCsrs=endpointPendingCsrs(e.id);return `<tr><td><div class="ep-identity">${endpointIcon(e,'sm')}<div class="ep-title-row"><b>${esc(e.name)}</b>${pendingCsrs.length?` ${pill('CSR pending','amber')}`:''}</div></div></td><td>${e.sources.slice(0,3).map(s=>`<div class="source-line"><code>${esc(s.mac)}</code>${pill(s.tag==='untagged'?'untagged':`VLAN ${s.tag}`)}</div>`).join('')||'<span class="muted">No sources</span>'}${e.sources.length>3?`<small>+${e.sources.length-3} more sources</small>`:''}${sourceConditions(e,sessionByPortMac,firstSessionByPort,portSets)}</td><td>${pill(e.active?'Traffic enabled':'Traffic disabled',e.active?'green':'')}</td><td>${can('configuration:write')?(state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'attachment',e.id,'text-button'):button('Attach →','attachment',e.id,'text-button')):state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'event-port',state.attachments[e.id],'text-button'):'Disconnected'}</td><td class="row-actions">${button('Edit','edit-endpoint',e.id)}${button('Supplicant profiles','supplicants',e.id)}${pendingCsrs.length?button('Import cert','radius-material-complete-csr',pendingCsrs[0].id):''}${button('CSR','radius-material-csr',e.id)}${button('Clone','clone',e.id)}${button('×','delete-endpoint',e.id,'danger')}</td></tr>`;}).join('')}</tbody></table></div>`:blank('No endpoints','Create an endpoint with a MAC source, then attach it to a port.',button('+ Create endpoint','new-endpoint','','primary'))}</section>`;}
+function endpoints(){const all=values(state.endpoints),needle=search.toLowerCase(),eps=needle?all.filter(e=>`${e.name} ${e.sources.map(s=>s.mac).join(' ')}`.toLowerCase().includes(needle)):all;const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>();for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}const portSets=new Map(values(state.ports).map(p=>[p.id,{admitted:new Set(p.admitted),forbidden:new Set(p.forbidden)}]));return `<section class="card"><div class="card-head"><div><h2>Endpoint library <span class="count">${all.length}</span></h2></div><div class="actions"><input id="search" placeholder="Search name or MAC…" aria-label="Search endpoints" value="${esc(search)}">${button('+ New endpoint','new-endpoint','','primary')}</div></div>${eps.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Source MAC addresses</th><th>Activity</th><th>Attachment</th><th></th></tr></thead><tbody>${eps.map(e=>{const certStatus=endpointCertStatus(e);return `<tr><td><div class="ep-identity">${endpointIcon(e,'sm')}<div class="ep-title-row"><b>${esc(e.name)}</b>${certStatus.badge?` ${certStatus.badge}`:''}</div></div></td><td>${e.sources.slice(0,3).map(s=>`<div class="source-line"><code>${esc(s.mac)}</code>${pill(s.tag==='untagged'?'untagged':`VLAN ${s.tag}`)}</div>`).join('')||'<span class="muted">No sources</span>'}${e.sources.length>3?`<small>+${e.sources.length-3} more sources</small>`:''}${sourceConditions(e,sessionByPortMac,firstSessionByPort,portSets)}</td><td>${pill(e.active?'Traffic enabled':'Traffic disabled',e.active?'green':'')}</td><td>${can('configuration:write')?(state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'attachment',e.id,'text-button'):button('Attach →','attachment',e.id,'text-button')):state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'event-port',state.attachments[e.id],'text-button'):'Disconnected'}</td><td class="row-actions">${button('Edit','edit-endpoint',e.id)}${button('Supplicant profiles','supplicants',e.id)}${certStatus.pendingCsrId?button('Import cert','radius-material-complete-csr',certStatus.pendingCsrId):''}${button('CSR','radius-material-csr',e.id)}${button('Clone','clone',e.id)}${button('×','delete-endpoint',e.id,'danger')}</td></tr>`;}).join('')}</tbody></table></div>`:blank('No endpoints','Create an endpoint with a MAC source, then attach it to a port.',button('+ Create endpoint','new-endpoint','','primary'))}</section>`;}
 function vlans(){const admitted=new Map<number,number[]>(),untagged=new Map<number,number[]>(),forbidden=new Map<number,number[]>(),learned=new Map<number,number>();for(const p of values(state.ports)){for(const vid of p.admitted){const a=admitted.get(vid);if(a)a.push(p.bridge_port);else admitted.set(vid,[p.bridge_port]);}for(const vid of p.untagged){const a=untagged.get(vid);if(a)a.push(p.bridge_port);else untagged.set(vid,[p.bridge_port]);}for(const vid of p.forbidden){const a=forbidden.get(vid);if(a)a.push(p.bridge_port);else forbidden.set(vid,[p.bridge_port]);}}for(const r of state.fdb)learned.set(r.vid,(learned.get(r.vid)??0)+1);return `<section class="card"><div class="card-head"><div><h2>VLAN inventory</h2></div>${button('+ Add VLAN','new-vlan','','primary')}</div><div class="table-wrap"><table><thead><tr><th>VLAN</th><th>Name</th><th>FDB ID</th><th>Member ports (configured)</th><th>Untagged ports</th><th>Forbidden ports</th><th>Learned</th><th></th></tr></thead><tbody>${values(state.vlans).sort((a,b)=>a.vid-b.vid).map(v=>`<tr><td>${pill(String(v.vid),v.vid===1?'green':'')}</td><td><b>${esc(v.name)}</b>${v.vid===1?'<small>Permanent default</small>':''}</td><td><code>${v.fdb_id}</code></td><td>${admitted.get(v.vid)?.join(', ')||'—'}</td><td>${untagged.get(v.vid)?.join(', ')||'—'}</td><td>${forbidden.get(v.vid)?.join(', ')||'—'}</td><td>${learned.get(v.vid)??0}</td><td class="row-actions">${button('Rename','edit-vlan',String(v.vid))}${v.vid!==1?button('Delete','delete-vlan',String(v.vid),'danger'):''}</td></tr>`).join('')}</tbody></table></div></section>`;}
 function fdb(){return `<section class="card"><div class="card-head"><div><h2>MAC address table <span class="count">${state.fdb.length}</span></h2><p>Aging ${state.switch.aging_seconds}s · BRIDGE-MIB VLAN ${state.switch.legacy_vlan}</p></div>${button('Clear dynamic MAC entries…','clear')}</div>${state.fdb.length?`<div class="table-wrap"><table><thead><tr><th>MAC address</th><th>VID</th><th>FDB ID</th><th>Bridge port</th><th>ifIndex</th><th>Last observed</th><th>Expires in</th></tr></thead><tbody>${[...state.fdb].sort((a,b)=>a.vid-b.vid||a.mac.localeCompare(b.mac)).map(r=>`<tr><td><code>${esc(r.mac)}</code></td><td>${pill(String(r.vid))}</td><td>${r.fdb_id}</td><td>${r.bridge_port}</td><td>${r.if_index}</td><td><code>${duration(r.last_seen_ms)}</code></td><td><code>${(r.remaining_ms/1000).toFixed(1)}s</code></td></tr>`).join('')}</tbody></table></div>`:blank('No learned MAC addresses','Attach an active endpoint to an up port to begin learning.',button('Open endpoint library →','nav','endpoints','primary'))}</section>`;}
 type HistoryEvent = {id:number;kind:string;simulation_ms:number;revision?:number;uptime?:number;[key:string]:any};
@@ -606,7 +576,17 @@ function snmpwalkCommand(c:any){
 }
 function credentialSection(version:string){
   const users=version==='3',rows=values(state.credentials).filter(c=>c.version===version);
-  return `<section class="card"><div class="card-head"><div><h2>${users?'SNMPv3 users':'SNMPv2c communities'}</h2></div>${button(users?'+ User':'+ Community',users?'user':'credential')}</div><div class="detail-body">${rows.map(c=>`<div class="setting-row"><div><b>${esc(c.label)}</b><small>${users?`${esc(c.username)} · ${esc(credentialSecurity(c))} · `:''}${c.enabled?'enabled':'disabled'}</small><small>${users?`${esc(state.groups[c.group_id]?.label??'No group')} · `:''}${esc(accessLabel(policyOf(c)))}</small></div><div class="row-buttons">${c.enabled?`<button type="button" class="copy-btn" data-copy="${esc(snmpwalkCommand(c))}" data-copy-label="${users?'Copied snmpwalk command (replace <AUTH_PASS>/<PRIV_PASS>)':'Copied snmpwalk command (replace <COMMUNITY>)'}" title="${esc(snmpwalkCommand(c))}">Copy snmpwalk</button>`:''}${button('Edit','credential',c.id)}${button('Delete','delete-credential',c.id,'danger')}</div></div>`).join('')||`<p class="muted">No ${users?'users':'communities'} configured.</p>`}</div></section>`;
+  return `<section class="card"><div class="card-head"><div><h2>${users?'SNMPv3 users':'SNMPv2c communities'}</h2></div>${button(users?'+ User':'+ Community',users?'user':'credential')}</div><div class="detail-body">${rows.map(c=>{
+    let warnBadge='';
+    if(users&&c.enabled){
+      const group=state.groups[c.group_id];
+      if(!group)warnBadge=pill('No group · traps only','amber');
+      else if(securityLevels.indexOf(c.security_level)<securityLevels.indexOf(group.minimum_security_level)){
+        warnBadge=pill(`Blocked · group requires ${group.minimum_security_level}`,'amber');
+      }
+    }
+    return `<div class="setting-row"><div><div class="material-title"><b>${esc(c.label)}</b>${warnBadge?` ${warnBadge}`:''}</div><small>${users?`${esc(c.username)} · ${esc(credentialSecurity(c))} · `:''}${c.enabled?'enabled':'disabled'}</small><small>${users?`${esc(state.groups[c.group_id]?.label??'No group')} · `:''}${esc(accessLabel(policyOf(c)))}</small></div><div class="row-buttons">${c.enabled?`<button type="button" class="copy-btn" data-copy="${esc(snmpwalkCommand(c))}" data-copy-label="${users?'Copied snmpwalk command (replace <AUTH_PASS>/<PRIV_PASS>)':'Copied snmpwalk command (replace <COMMUNITY>)'}" title="${esc(snmpwalkCommand(c))}">Copy snmpwalk</button>`:''}${button('Edit','credential',c.id)}${button('Delete','delete-credential',c.id,'danger')}</div></div>`;
+  }).join('')||`<p class="muted">No ${users?'users':'communities'} configured.</p>`}</div></section>`;
 }
 function generalSettings(){const s=state.switch;return `<div class="settings-grid"><section class="card"><div class="card-head"><div><h2>Switch settings</h2></div>${button('Edit','switch-settings')}</div><div class="detail-body">${[['System name',s.name],['Contact',s.contact||'—'],['Location',s.location||'—'],['Bridge base MAC',s.base_mac],['Management IP',s.management_ip||'Auto (SNMP listen IP)'],['LLDP',s.lldp_enabled?'Enabled':'Disabled'],['MAC aging time',`${s.aging_seconds}s`],['Dynamic FDB capacity',s.fdb_limit]].map(([label,value])=>`<div class="kv"><span>${esc(label)}</span><b>${esc(value)}</b></div>`).join('')}</div></section><section class="card"><div class="card-head"><div><h2>Management reboot</h2></div></div><div class="detail-body"><p class="hint">Restores startup-config and resets dynamic MACs, counters, and uptime. Endpoints and attachments stay connected.</p>${button('Reboot switch…','reboot','','danger')}</div></section>${can('security:write')?`<section class="card" id="viewer-access"><div class="card-head"><h2>Local viewer access</h2></div><div class="detail-body">${button('Manage viewer access','viewer-access')}</div></section>`:''}</div>`;}
 async function editViewerAccess(){
@@ -662,7 +642,7 @@ function snmpSettings(){
 }
 
 
-function radiusSettings(){const r=state.radius;return `<div id="radius-config" class="settings-grid radius-config"><section id="radius-access" class="card"><div class="card-head"><div><h2>RADIUS access</h2></div>${button('Settings','radius-settings')}</div><div class="detail-body">${!r.eap_capability.available?`<p class="hint">EAP helper: ${esc(r.eap_capability.reason)}. Requires the managed helper on Linux.</p>`:''}${!r.nas_identity_ready?'<p class="hint warning">The switch name cannot be used as a NAS identifier. Set an explicit 1–253-byte UTF-8 identifier.</p>':''}<section id="radius-servers"><div class="subsection-head"><h3>Authentication servers (${r.servers.length})</h3><div class="actions">${button('+ Server','radius-server')}</div></div>${r.servers.map((s:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(s.label)}</b><small>${esc(s.address)}:${s.port} · ${s.enabled?esc(r.server_status[s.id]?.status??'Not checked'):'Disabled'}</small></div><div>${button('Edit','radius-server',s.id)}${button('Delete','radius-server-delete',s.id,'danger')}</div></div>`).join('')||'<p class="muted">No authentication servers configured.</p>'}</section></div></section>${caCertificateCard()}<section id="radius-templates" class="card"><div class="card-head"><h2>Supplicant templates (${Object.keys(r.templates).length})</h2><span class="actions">${button('+ Template','radius-template')}</span></div><div class="detail-body">${values<any>(r.templates).map(t=>`<div class="setting-row"><div><b>${esc(t.label)}</b><small>${esc(authenticationMethodLabel(t.profile.method))} · Revision ${t.revision}</small></div><div>${button('Edit','radius-template',t.id)}${button('Delete','radius-template-delete',t.id,'danger')}</div></div>`).join('')||'<p class="muted">No templates configured.</p>'}</div></section>${clientCertificateCard()}${radiusServiceSettings()}</div>`;}
+function radiusSettings(){const r=state.radius;return `<div id="radius-config" class="settings-grid radius-config"><section id="radius-access" class="card"><div class="card-head"><div><h2>RADIUS access</h2></div>${button('Settings','radius-settings')}</div><div class="detail-body">${!r.eap_capability.available?`<p class="hint">EAP helper: ${esc(r.eap_capability.reason)}. Requires the managed helper on Linux.</p>`:''}${!r.nas_identity_ready?'<p class="hint warning">The switch name cannot be used as a NAS identifier. Set an explicit 1–253-byte UTF-8 identifier.</p>':''}<section id="radius-servers"><div class="subsection-head"><h3>Authentication servers (${r.servers.length})</h3><div class="actions">${button('+ Server','radius-server')}</div></div>${r.servers.map((s:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(s.label)}</b><small>${esc(s.address)}:${s.port} · ${s.enabled?esc(r.server_status[s.id]?.status??'Not checked'):'Disabled'}</small></div><div>${button('Edit','radius-server',s.id)}${button('Delete','radius-server-delete',s.id,'danger')}</div></div>`).join('')||'<p class="muted">No authentication servers configured.</p>'}</section></div></section>${caCertificateCard()}<section id="radius-templates" class="card"><div class="card-head"><h2>Supplicant templates (${Object.keys(r.templates).length})</h2><span class="actions">${button('+ Template','radius-template')}</span></div><div class="detail-body">${values<any>(r.templates).map(t=>{const badge=profileCertBadge(t.profile);return `<div class="setting-row"><div><div class="material-title"><b>${esc(t.label)}</b>${badge?` ${badge}`:''}</div><small>${esc(authenticationMethodLabel(t.profile.method))} · Revision ${t.revision}</small></div><div>${button('Edit','radius-template',t.id)}${button('Delete','radius-template-delete',t.id,'danger')}</div></div>`;}).join('')||'<p class="muted">No templates configured.</p>'}</div></section>${clientCertificateCard()}${radiusServiceSettings()}</div>`;}
 function radiusServiceSettings(){const r=state.radius,a=r.accounting,d=r.dynamic_authorization;return `<section id="radius-accounting" class="card"><div class="card-head"><h2>Accounting · ${a.enabled?'Enabled':'Disabled'}</h2><span class="actions">${button('Configure','accounting-settings')}${button('+ Server','accounting-target')}</span></div><div class="detail-body"><p class="hint">${r.accounting_status.queued} queued · ${Object.values<number>(r.accounting_status.drops).reduce((a,b)=>a+b,0)} dropped.</p>${a.targets.map((target:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(target.label)}</b><small>${esc(target.address)}:${target.port} · ${target.enabled?'Enabled':'Disabled'}</small></div><div>${button('Edit','accounting-target',target.id)}${button('Delete','accounting-target-delete',target.id,'danger')}</div></div>`).join('')}</div></section><section id="radius-dynamic" class="card"><div class="card-head"><h2>Dynamic authorization clients (CoA / Disconnect) · ${r.dynamic_status.ready?'Listening':d.enabled?'Not ready':'Disabled'}</h2><span class="actions">${button('Configure','dynamic-settings')}${button('+ Client','dynamic-sender')}</span></div><div class="detail-body"><p class="hint">${esc(d.host)}:${state.fixed_ports.coa??d.port} · ${r.dynamic_status.cached} replay decisions · ${r.dynamic_status.pending} pending.${!r.dynamic_status.clock_safe?' DAS is waiting for the real clock to reach its replay-safety watermark.':''}${r.dynamic_status.reason?' '+esc(r.dynamic_status.reason):''}</p>${d.senders.map((sender:any)=>`<div class="setting-row"><div><b>${esc(sender.label)}</b><small>${esc(sender.address)} · ${sender.enabled?'Enabled':'Disabled'}</small></div><div>${button('Edit','dynamic-sender',sender.id)}${button('Delete','dynamic-sender-delete',sender.id,'danger')}</div></div>`).join('')}</div></section>`;}
 function editAccountingSettings(){const a=state.radius.accounting;form('Accounting settings',`${check('Enable accounting','enabled',a.enabled)}${select('Interim updates','interim_mode',opt('server','Use valid server interval',a.interim_seconds===null)+opt('off','Disabled',a.interim_seconds===0)+opt('local','Local override',a.interim_seconds!==null&&a.interim_seconds>0))}${input('Local interim interval (simulation seconds)','interim_seconds',a.interim_seconds&&a.interim_seconds>0?a.interim_seconds:60,'number','min="60" max="1000000"')}<div class="form-grid">${input('RADIUS response timeout (real seconds)','response_timeout_seconds',a.response_timeout_seconds,'number','min="1" max="60" required')}${input('Attempts per server','attempts',a.attempts,'number','min="1" max="10" required')}${input('Retry backoff base (real seconds)','retry_backoff_seconds',a.retry_backoff_seconds,'number','min="0" max="30" required')}</div><p class="hint">Queued records expire after 300s.</p>`,async (f,commit)=>{const d=data(f);await commit('/radius/accounting','PATCH',{enabled:!!d.enabled,interim_seconds:d.interim_mode==='server'?null:d.interim_mode==='off'?0:Number(d.interim_seconds),response_timeout_seconds:Number(d.response_timeout_seconds),attempts:Number(d.attempts),retry_backoff_seconds:Number(d.retry_backoff_seconds)});});}
 function editDynamicSettings(){const d=state.radius.dynamic_authorization;form('CoA / Disconnect settings',`${check('Enable CoA and Disconnect listener','enabled',d.enabled)}<div class="form-grid">${input('Bind IP address','host',d.host,'text','required')}${fixedPortField('coa',d.port,'SWITCHLAB_COA_PORT')}</div><p class="hint">Requires Message-Authenticator and Event-Timestamp (±300s).</p>`,async (f,commit)=>{const v=data(f);await commit('/radius/dynamic','PATCH',{enabled:!!v.enabled,host:v.host,...(state.fixed_ports.coa?{}:{port:Number(v.port)})});});}
@@ -674,10 +654,81 @@ function editRadiusServer(id?:string,accounting=false){const r=state.radius,list
 type CsrReturnTarget =
   | {kind:'supplicant';eid:string;sid:string;templateId:string;restart:boolean;draft:any}
   | {kind:'template';tid?:string;label:string;draft:any};
+type CsrProfileKind = 'machine'|'user'|'custom';
+const CSR_DOMAIN_KEY='switchlab:csr-domain';
+function readSavedCsrDomain(){try{return (localStorage.getItem(CSR_DOMAIN_KEY)??'').trim().replace(/^\.+|\.+$/g,'');}catch{return '';}}
+function writeSavedCsrDomain(domain:string){try{const clean=domain.trim().replace(/^\.+|\.+$/g,'').toLowerCase();if(clean)localStorage.setItem(CSR_DOMAIN_KEY,clean);}catch{/* ignore storage unavailability */}}
 function keyTypeLabel(keyType?:string|null){return ({rsa2048:'RSA 2048',rsa3072:'RSA 3072',ec256:'ECDSA P-256'} as Record<string,string>)[keyType??'']??'';}
 function isPendingCsr(m:any){return m?.kind==='client'&&!m.has_certificate&&!!m.has_csr;}
 function isSignedClientCert(m:any){return m?.kind==='client'&&!!m.has_certificate;}
-function endpointPendingCsrs(eid:string){return values<any>(state?.radius?.materials??{}).filter(m=>isPendingCsr(m)&&m.endpoint_id===eid);}
+function extractCnFromSubject(subject?:string|null){
+  if(!subject)return '';
+  const match=subject.match(/(?:^|,\s*)CN=([^,]+)/i);
+  return match?match[1].trim():'';
+}
+function dnsSafeStem(raw:string){
+  return raw.trim().toLowerCase().replace(/[^a-z0-9-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,63);
+}
+function profileCertBadge(profile:any){
+  if(profile?.method!=='tls')return '';
+  if(!profile.client_identity_id)return pill('No client cert','amber');
+  const mat=state?.radius?.materials?.[profile.client_identity_id];
+  if(mat&&isPendingCsr(mat))return pill('CSR pending','amber');
+  return '';
+}
+function endpointPendingCsrs(eid:string){
+  const ep=state?.endpoints?.[eid];
+  const referencedIds=new Set((ep?.sources??[]).map(s=>s.supplicant?.client_identity_id).filter(Boolean));
+  return values<any>(state?.radius?.materials??{}).filter(m=>isPendingCsr(m)&&(m.endpoint_id===eid||referencedIds.has(m.id)));
+}
+function endpointCertStatus(ep:Endpoint){
+  const pending=endpointPendingCsrs(ep.id);
+  if(pending.length)return {badge:pill('CSR pending','amber'),pendingCsrId:pending[0].id};
+  if(ep.sources.some(s=>s.supplicant?.method==='tls'&&!s.supplicant.client_identity_id)){
+    return {badge:pill('No client cert','amber'),pendingCsrId:undefined};
+  }
+  return {badge:'',pendingCsrId:undefined};
+}
+function endpointMatchingClientMaterial(eid:string){
+  const ep=state?.endpoints?.[eid];
+  if(!ep)return undefined;
+  const clients=values<any>(state?.radius?.materials??{}).filter(m=>m.kind==='client');
+  const nameLower=ep.name.trim().toLowerCase();
+  return clients.find(m=>isSignedClientCert(m)&&m.endpoint_id===eid)
+    ?? clients.find(m=>isPendingCsr(m)&&m.endpoint_id===eid)
+    ?? clients.find(m=>isSignedClientCert(m)&&(m.label.toLowerCase()===nameLower||m.label.toLowerCase().startsWith(nameLower+'.')))
+    ?? clients.find(m=>isPendingCsr(m)&&(m.label.toLowerCase()===nameLower||m.label.toLowerCase().startsWith(nameLower+'.')));
+}
+function defaultTlsIdentityForEndpoint(eid?:string){
+  if(!eid)return '';
+  const ep=state?.endpoints?.[eid];
+  if(!ep)return '';
+  const mat=endpointMatchingClientMaterial(eid);
+  const cn=extractCnFromSubject(mat?.csr_subject);
+  if(cn)return cn;
+  const name=ep.name.trim();
+  if(!name)return '';
+  const savedDomain=readSavedCsrDomain();
+  if(savedDomain&&!name.includes('.')&&!name.includes('@')){
+    const stem=dnsSafeStem(name)||name;
+    return `host/${stem}.${savedDomain}`;
+  }
+  return name;
+}
+function parseCsrSeed(rawSeed:string):{profile:'machine'|'user';stem:string;domain:string}{
+  const trimmed=rawSeed.trim();
+  if(!trimmed)return {profile:'machine',stem:'',domain:''};
+  if(/^host\//i.test(trimmed)){
+    const rest=trimmed.replace(/^host\//i,'').trim();
+    const dot=rest.indexOf('.');
+    return dot>0?{profile:'machine',stem:rest.slice(0,dot),domain:rest.slice(dot+1)}:{profile:'machine',stem:rest,domain:''};
+  }
+  const at=trimmed.indexOf('@');
+  if(at>0)return {profile:'user',stem:trimmed.slice(0,at),domain:trimmed.slice(at+1)};
+  const dot=trimmed.indexOf('.');
+  if(dot>0)return {profile:'machine',stem:trimmed.slice(0,dot),domain:trimmed.slice(dot+1)};
+  return {profile:'machine',stem:trimmed,domain:''};
+}
 function csrMetaSummary(m:any){
   const parts:string[]=[];
   if(m.csr_subject)parts.push(m.csr_subject);
@@ -716,10 +767,11 @@ async function signedCertPayload(draft:File|string):Promise<{certificate?:string
 function materialUsage(id:string){return {templates:values<any>(state.radius.templates).filter(t=>t.profile.trust_id===id||t.profile.client_identity_id===id).length,copies:values(state.endpoints).flatMap(e=>e.sources).filter(s=>s.supplicant?.trust_id===id||s.supplicant?.client_identity_id===id).length};}
 function materialRows(kind:'ca'|'client'){
   return values<any>(state.radius.materials).filter(m=>m.kind===kind).map(m=>{
-    if(isPendingCsr(m)){
-      return `<div class="setting-row csr-pending-row" data-material-id="${esc(m.id)}"><div><div class="material-title"><b>${esc(m.label)}</b> ${pill('CSR pending','amber')}</div><small>${esc(csrMetaSummary(m))}</small></div><div class="row-buttons"><button type="button" class="copy-btn" data-copy="${esc(m.csr)}" data-copy-label="Copied CSR PEM">Copy CSR</button><button type="button" data-download-csr="${esc(m.id)}">Download .csr</button>${button('Import signed cert','radius-material-complete-csr',m.id)}${button('Delete','radius-material-delete',m.id,'danger')}</div></div>`;
-    }
     const uses=materialUsage(m.id);
+    if(isPendingCsr(m)){
+      const usageLine=(uses.templates||uses.copies)?`<small>${uses.templates} ${uses.templates===1?'template':'templates'} · ${uses.copies} copied source profiles</small>`:'';
+      return `<div class="setting-row csr-pending-row" data-material-id="${esc(m.id)}"><div><div class="material-title"><b>${esc(m.label)}</b> ${pill('CSR pending','amber')}</div><small>${esc(csrMetaSummary(m))}</small>${usageLine}</div><div class="row-buttons"><button type="button" class="copy-btn" data-copy="${esc(m.csr)}" data-copy-label="Copied CSR PEM">Copy CSR</button><button type="button" data-download-csr="${esc(m.id)}">Download .csr</button>${button('Import signed cert','radius-material-complete-csr',m.id)}${button('Delete','radius-material-delete',m.id,'danger')}</div></div>`;
+    }
     const meta=kind==='ca'?'CA trust bundle':`Certificate + private key${m.key_type?` · ${esc(keyTypeLabel(m.key_type))}`:''}${m.csr_subject?` · ${esc(m.csr_subject)}`:''}`;
     return `<div class="setting-row" data-material-id="${esc(m.id)}"><div><b>${esc(m.label)}</b><small>${meta}</small><small>${uses.templates} ${uses.templates===1?'template':'templates'} · ${uses.copies} copied source profiles</small></div><div class="row-buttons">${button('Edit','radius-material',m.id)}${button('Delete','radius-material-delete',m.id,'danger')}</div></div>`;
   }).join('')||`<p class="muted">No ${kind==='ca'?'CA':'client'} certificates added.</p>`;
@@ -748,6 +800,13 @@ function editRadiusMaterial(id?:string,forcedKind?:'ca'|'client'){
   const f=dialog.querySelector('form')!;
   for(const group of f.querySelectorAll<HTMLElement>('.pem-input')){const mode=group.querySelector<HTMLSelectElement>('select')!;mode.addEventListener('change',()=>{group.querySelector<HTMLElement>('[data-file]')!.hidden=mode.value!=='file';group.querySelector<HTMLElement>('[data-paste]')!.hidden=mode.value!=='paste';});}
   f.querySelector<HTMLSelectElement>('[name=kind]')?.addEventListener('change',e=>{const slot=f.querySelector<HTMLElement>('#client-key-fields');if(slot)slot.hidden=(e.target as HTMLSelectElement).value!=='client';});
+  const labelInp=f.querySelector<HTMLInputElement>('[name=label]')!;
+  f.querySelector<HTMLInputElement>('[name=certificate_file]')?.addEventListener('change',e=>{
+    const file=(e.target as HTMLInputElement).files?.[0];
+    if(!file||labelInp.value.trim())return;
+    const base=file.name.replace(/\.[^.]+$/,'').trim().slice(0,80);
+    if(base)labelInp.value=base;
+  });
 }
 function returnToDialog(target:CsrReturnTarget,selectedClientCertId?:string){
   const nextDraft={...target.draft,...(selectedClientCertId?{method:'tls',client_identity_id:selectedClientCertId}:{})};
@@ -756,8 +815,9 @@ function returnToDialog(target:CsrReturnTarget,selectedClientCertId?:string){
 }
 function showCsrResultDialog(result:{id:string;label:string;csr:string;subject?:string;csr_subject?:string;key_type?:string;endpoint_id?:string|null},returnTo?:CsrReturnTarget){
   const subject=result.subject??result.csr_subject??'';
-  dialog.innerHTML=`<div class="csr-result-dialog"><div class="dialog-head"><h2>CSR ready · ${esc(result.label)}</h2><button type="button" class="close" aria-label="Close dialog">×</button></div><div class="dialog-body"><div class="target-strip csr-meta-strip"><code>${esc(subject)}</code>${result.key_type?pill(keyTypeLabel(result.key_type)):''}${pill('CSR pending','amber')}</div><div class="csr-pem-wrap"><textarea class="csr-pem-output" aria-label="CSR PEM" rows="9" readonly spellcheck="false">${esc(result.csr)}</textarea></div><div class="csr-result-actions"><button type="button" class="copy-btn" data-copy="${esc(result.csr)}" data-copy-label="Copied CSR PEM">Copy CSR</button><button type="button" id="csr-result-download">Download .csr</button>${can('security:write')?'<button type="button" id="csr-result-import" class="primary">Import signed cert</button>':''}</div></div><footer><button type="button" class="cancel">${returnTo?'Back to supplicant':'Done'}</button></footer></div>`;
-  const closeAction=()=>{if(returnTo)returnToDialog(returnTo);else dismissForm();};
+  const backLabel=returnTo?(returnTo.kind==='template'?'Back to template':'Back to supplicant'):'Done';
+  dialog.innerHTML=`<div class="csr-result-dialog"><div class="dialog-head"><h2>CSR ready · ${esc(result.label)}</h2><button type="button" class="close" aria-label="Close dialog">×</button></div><div class="dialog-body"><div class="target-strip csr-meta-strip"><code>${esc(subject)}</code>${result.key_type?pill(keyTypeLabel(result.key_type)):''}${pill('CSR pending','amber')}</div><div class="csr-pem-wrap"><textarea class="csr-pem-output" aria-label="CSR PEM" rows="9" readonly spellcheck="false">${esc(result.csr)}</textarea></div><div class="csr-result-actions"><button type="button" class="copy-btn" data-copy="${esc(result.csr)}" data-copy-label="Copied CSR PEM">Copy CSR</button><button type="button" id="csr-result-download">Download .csr</button>${can('security:write')?'<button type="button" id="csr-result-import" class="primary">Import signed cert</button>':''}</div></div><footer><button type="button" class="cancel">${backLabel}</button></footer></div>`;
+  const closeAction=()=>{if(returnTo)returnToDialog(returnTo,result.id);else dismissForm();};
   dialog.querySelector('.close')!.addEventListener('click',closeAction);
   dialog.querySelector('.cancel')!.addEventListener('click',closeAction);
   dialog.oncancel=e=>{e.preventDefault();closeAction();};
@@ -766,11 +826,46 @@ function showCsrResultDialog(result:{id:string;label:string;csr:string;subject?:
   if(!dialog.open)dialog.showModal();
 }
 function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
-  const ep=endpointId?state.endpoints[endpointId]:undefined;
-  const defaultLabel=ep?ep.name.slice(0,80):'';
-  const defaultCn=ep?ep.name.slice(0,64):'';
+  let currentEp=endpointId?state.endpoints[endpointId]:undefined;
   const epList=values(state.endpoints);
-  form(ep?`Generate CSR · ${esc(ep.name)}`:'Generate CSR',`<div class="form-grid">${input('Label','label',defaultLabel,'text','required maxlength="80" placeholder="e.g. testlaptop"')}${input('Common Name (CN)','common_name',defaultCn,'text','required maxlength="64" placeholder="e.g. testlaptop"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${select('Endpoint','endpoint_id',opt('','None',!ep)+epList.map(item=>opt(item.id,item.name,item.id===ep?.id)).join(''))}${input('DNS SANs','dns_names','','text','placeholder="host.example.com, alt.example.com"')}${input('UPN','upn','','text','placeholder="host$@domain.example or user@domain.example"')}${input('Email SAN','email','','email','placeholder="device@example.com"')}</div><details class="csr-subject-drawer"><summary>Subject attributes <span class="badge-tag">O / OU / C</span></summary><div class="form-grid">${input('Organization (O)','organization','','text','maxlength="64"')}${input('Organizational Unit (OU)','organizational_unit','','text','maxlength="64"')}${input('Country (C)','country','','text','maxlength="2" placeholder="US"')}</div></details>`,async (f,commit)=>{
+  const endpointSeed=(ep?:Endpoint)=>ep?.sources.find(s=>s.supplicant?.identity?.trim())?.supplicant?.identity?.trim()||ep?.name?.trim()||'';
+  const initialRawSeed=String(returnTo?.draft?.identity??'').trim()||endpointSeed(currentEp);
+  const initialParsed=parseCsrSeed(initialRawSeed);
+  let currentStem=initialParsed.stem;
+  const initialProfile:CsrProfileKind=initialParsed.profile;
+  const initialDomain=initialParsed.domain||readSavedCsrDomain();
+
+  const computeFields=(profile:CsrProfileKind,stem:string,domain:string,ep?:Endpoint)=>{
+    const cleanDomain=domain.trim().replace(/^\.+|\.+$/g,'');
+    const cleanStem=stem.trim().replace(/^host\//i,'');
+    if(profile==='user'){
+      const userStem=cleanStem.includes('@')?cleanStem.split('@')[0]:cleanStem;
+      const fullUser=userStem&&cleanDomain?`${userStem}@${cleanDomain}`:'';
+      return {
+        label:(ep?ep.name:(fullUser||userStem)).slice(0,80),
+        cn:userStem.slice(0,64),
+        dns:'',
+        upn:fullUser,
+        email:fullUser&&cleanDomain.includes('.')?fullUser:'',
+        key_type:'rsa2048',
+      };
+    }
+    const hostStem=cleanStem.includes('@')?cleanStem.split('@')[0]:cleanStem;
+    const dnsStem=dnsSafeStem(hostStem);
+    const cnBase=cleanDomain?(hostStem?`${dnsStem||hostStem}.${cleanDomain}`:''):hostStem;
+    const dnsBase=cleanDomain?(dnsStem?`${dnsStem}.${cleanDomain}`:''):dnsStem;
+    return {
+      label:(ep?ep.name:cnBase).slice(0,80),
+      cn:cnBase.slice(0,64),
+      dns:dnsBase,
+      upn:'',
+      email:'',
+      key_type:'rsa2048',
+    };
+  };
+  const initVals=computeFields(initialProfile,currentStem,initialDomain,currentEp);
+
+  form(currentEp?`Generate CSR · ${esc(currentEp.name)}`:'Generate CSR',`<div class="form-grid">${select('Profile','csr_profile',opt('machine','Machine',initialProfile==='machine')+opt('user','User',initialProfile==='user')+opt('custom','Custom',false))}<div id="csr-domain-wrap">${input('Domain','csr_domain',initialDomain,'text','placeholder="corp.example"')}</div>${input('Label','label',initVals.label,'text','required maxlength="80" placeholder="e.g. workstation-01"')}${input('Common Name (CN)','common_name',initVals.cn,'text','required maxlength="64" placeholder="e.g. workstation-01.corp.example"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${select('Endpoint','endpoint_id',opt('','None',!currentEp)+epList.map(item=>opt(item.id,item.name,item.id===currentEp?.id)).join(''))}${input('DNS SANs','dns_names',initVals.dns,'text','placeholder="workstation-01.corp.example"')}${input('UPN','upn',initVals.upn,'text','placeholder="alice@corp.example"')}${input('Email SAN','email',initVals.email,'email','placeholder="alice@corp.example"')}</div><details class="csr-subject-drawer"><summary>Subject attributes <span class="badge-tag">O / OU / C</span></summary><div class="form-grid">${input('Organization (O)','organization','','text','maxlength="64"')}${input('Organizational Unit (OU)','organizational_unit','','text','maxlength="64"')}${input('Country (C)','country','','text','maxlength="2" placeholder="US"')}</div></details>`,async (f,commit)=>{
     const d=data(f);
     const body:any={
       label:String(d.label).trim(),
@@ -786,20 +881,143 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     if(String(d.endpoint_id??'').trim())body.endpoint_id=String(d.endpoint_id).trim();
     const created=await commit('/radius/materials/csr','POST',body);
     if(created){
+      const explicitDomain=d.csr_profile!=='custom'?String(d.csr_domain??'').trim():'';
+      const upnDomain=body.upn&&body.upn.includes('@')?body.upn.split('@')[1]:'';
+      const emailDomain=body.email&&body.email.includes('@')?body.email.split('@')[1]:'';
+      const firstDns=body.dns_names?String(body.dns_names).split(/[\s,;]+/)[0]:'';
+      const dnsDomain=firstDns.includes('.')?firstDns.slice(firstDns.indexOf('.')+1):'';
+      const cnDomain=body.common_name.includes('.')?body.common_name.slice(body.common_name.indexOf('.')+1):'';
+      const inferred=explicitDomain||upnDomain||emailDomain||dnsDomain||cnDomain;
+      if(inferred)writeSavedCsrDomain(inferred);
       toast('CSR generated');
       showCsrResultDialog(created,returnTo);
     }
   },'Generate CSR',state.configuration_revision,returnTo?()=>returnToDialog(returnTo):dismissForm);
+
+  const profileSel=dialog.querySelector<HTMLSelectElement>('[name=csr_profile]')!;
+  const domainWrap=dialog.querySelector<HTMLElement>('#csr-domain-wrap')!;
+  const domainInp=dialog.querySelector<HTMLInputElement>('[name=csr_domain]')!;
   const epSel=dialog.querySelector<HTMLSelectElement>('[name=endpoint_id]');
   const labelInp=dialog.querySelector<HTMLInputElement>('[name=label]')!;
   const cnInp=dialog.querySelector<HTMLInputElement>('[name=common_name]')!;
-  let lastAuto=defaultLabel;
+  const keyTypeSel=dialog.querySelector<HTMLSelectElement>('[name=key_type]')!;
+  const dnsInp=dialog.querySelector<HTMLInputElement>('[name=dns_names]')!;
+  const upnInp=dialog.querySelector<HTMLInputElement>('[name=upn]')!;
+  const emailInp=dialog.querySelector<HTMLInputElement>('[name=email]')!;
+
+  const dirty={label:false,cn:false,dns:false,upn:false,email:false,key_type:false,profile:false};
+  const applyPreset=(skipField?:string)=>{
+    const profile=profileSel.value as CsrProfileKind;
+    if(profile==='custom')return;
+    const vals=computeFields(profile,currentStem,domainInp.value,currentEp);
+    if(skipField!=='label'&&!dirty.label)labelInp.value=vals.label;
+    if(skipField!=='cn'&&!dirty.cn)cnInp.value=vals.cn;
+    if(skipField!=='dns'&&!dirty.dns)dnsInp.value=vals.dns;
+    if(skipField!=='upn'&&!dirty.upn)upnInp.value=vals.upn;
+    if(skipField!=='email'&&!dirty.email)emailInp.value=vals.email;
+    if(skipField!=='key_type'&&!dirty.key_type)keyTypeSel.value=vals.key_type;
+  };
+
+  profileSel.addEventListener('change',()=>{
+    dirty.profile=true;
+    domainWrap.hidden=profileSel.value==='custom';
+    applyPreset();
+  });
+  domainInp.addEventListener('input',()=>{
+    if(profileSel.value!=='custom')applyPreset();
+  });
+  cnInp.addEventListener('input',()=>{
+    const profile=profileSel.value as CsrProfileKind;
+    if(profile==='custom'){dirty.cn=true;return;}
+    const v=cnInp.value.trim();
+    if(profile==='machine'){
+      const stripped=v.replace(/^host\//i,'');
+      const dot=stripped.indexOf('.');
+      if(dot>0){
+        currentStem=stripped.slice(0,dot);
+        domainInp.value=stripped.slice(dot+1);
+      }else{
+        currentStem=stripped;
+      }
+      applyPreset('cn');
+    }else{
+      const at=v.indexOf('@');
+      if(at>0){
+        currentStem=v.slice(0,at);
+        if(v.slice(at+1))domainInp.value=v.slice(at+1);
+      }else{
+        currentStem=v;
+      }
+      applyPreset('cn');
+    }
+  });
+  dnsInp.addEventListener('input',()=>{
+    if(profileSel.value==='machine'){
+      const raw=dnsInp.value.trim();
+      const multi=/[\s,;]+/.test(raw);
+      const dot=raw.indexOf('.');
+      if(!multi&&dot>0){
+        const h=raw.slice(0,dot),dom=raw.slice(dot+1);
+        const curDnsStem=dnsSafeStem(currentStem);
+        if(!curDnsStem||h.toLowerCase()===curDnsStem.toLowerCase()){
+          if(!currentStem)currentStem=h;
+          domainInp.value=dom;
+          dirty.dns=false;
+          applyPreset('dns');
+          return;
+        }
+      }
+    }
+    dirty.dns=true;
+  });
+  upnInp.addEventListener('input',()=>{
+    if(profileSel.value==='user'){
+      const raw=upnInp.value.trim();
+      const at=raw.indexOf('@');
+      if(at>0){
+        const u=raw.slice(0,at),dom=raw.slice(at+1);
+        if(!currentStem||u.toLowerCase()===currentStem.toLowerCase()){
+          if(!currentStem)currentStem=u;
+          domainInp.value=dom;
+          dirty.upn=false;
+          applyPreset('upn');
+          return;
+        }
+      }
+    }
+    dirty.upn=true;
+  });
+  emailInp.addEventListener('input',()=>{
+    if(profileSel.value==='user'){
+      const raw=emailInp.value.trim();
+      const at=raw.indexOf('@');
+      if(at>0){
+        const u=raw.slice(0,at),dom=raw.slice(at+1);
+        if(!currentStem||u.toLowerCase()===currentStem.toLowerCase()){
+          if(!currentStem)currentStem=u;
+          domainInp.value=dom;
+          dirty.email=false;
+          applyPreset('email');
+          return;
+        }
+      }
+    }
+    dirty.email=true;
+  });
+  labelInp.addEventListener('input',()=>{dirty.label=true;});
+  keyTypeSel.addEventListener('change',()=>{dirty.key_type=true;});
   epSel?.addEventListener('change',()=>{
-    const chosen=state.endpoints[epSel.value];
-    if(!chosen)return;
-    if(!labelInp.value.trim()||labelInp.value===lastAuto)labelInp.value=chosen.name.slice(0,80);
-    if(!cnInp.value.trim()||cnInp.value===lastAuto.slice(0,64))cnInp.value=chosen.name.slice(0,64);
-    lastAuto=chosen.name.slice(0,80);
+    currentEp=epSel.value?state.endpoints[epSel.value]:undefined;
+    if(currentEp){
+      const parsed=parseCsrSeed(endpointSeed(currentEp));
+      currentStem=parsed.stem;
+      if(parsed.domain)domainInp.value=parsed.domain;
+      if(!dirty.profile&&profileSel.value!=='custom'){
+        profileSel.value=parsed.profile;
+        domainWrap.hidden=false;
+      }
+    }
+    applyPreset();
   });
 }
 function importSignedCertDialog(id:string,returnTo?:CsrReturnTarget){
@@ -842,9 +1060,17 @@ function supplicantFields(profile:any,method:string,endpointId?:string){
   const matchingPending=endpointId?pendingCsrs.filter(m=>m.endpoint_id===endpointId):pendingCsrs;
   const visiblePending=matchingPending.length?matchingPending:pendingCsrs;
   const csrBar=method==='tls'&&can('security:write')?`<div class="supplicant-csr-bar"><div class="supplicant-csr-head"><span>Client CSR</span><button type="button" class="subtle csr-inline-generate" data-csr-endpoint="${esc(endpointId??'')}">+ Generate CSR</button></div>${visiblePending.length?`<div class="supplicant-pending-list">${visiblePending.map(m=>`<div class="supplicant-pending-row"><div class="supplicant-pending-info"><div><b>${esc(m.label)}</b> ${pill('CSR pending','amber')}</div><small>${esc(csrMetaSummary(m))}</small></div><div class="row-buttons"><button type="button" class="copy-btn" data-copy="${esc(m.csr)}" data-copy-label="Copied CSR PEM">Copy CSR</button><button type="button" data-download-csr="${esc(m.id)}">Download .csr</button><button type="button" class="csr-inline-import" data-material-id="${esc(m.id)}">Import signed cert</button></div></div>`).join('')}</div>`:''}</div>`:'';
-  return `<div class="form-grid">${input(method==='peap'?'Outer identity':'EAP identity','identity',profile?.identity??'','text','required')}${select('CA trust certificate','trust_id',opt('','Select a CA certificate',!profile?.trust_id)+caCerts.map(m=>opt(m.id,m.label,m.id===profile?.trust_id)).join(''))}${input('Expected server DNS name','server_name',profile?.server_name??'','text','required')}${method==='tls'?select('Client certificate','client_identity_id',opt('','Select a client certificate',!profile?.client_identity_id)+signedClients.map(m=>opt(m.id,m.label,m.id===profile?.client_identity_id)).join('')):`${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'')}`}</div>${csrBar}${!caCerts.length||(method==='tls'&&!signedClients.length)?'<p class="hint">Add the required CA or signed client certificate in RADIUS → Certificates first.</p>':''}`;
+  const clientOptions=opt('','None (attach later)',!profile?.client_identity_id)
+    + signedClients.map(m=>opt(m.id,m.label,m.id===profile?.client_identity_id)).join('')
+    + pendingCsrs.map(m=>opt(m.id,`${m.label} (CSR pending)`,m.id===profile?.client_identity_id)).join('');
+  return `<div class="form-grid">${input(method==='peap'?'Outer identity':'EAP identity','identity',profile?.identity??'','text','required')}${select('CA trust certificate','trust_id',opt('','Select a CA certificate',!profile?.trust_id)+caCerts.map(m=>opt(m.id,m.label,m.id===profile?.trust_id)).join(''))}${input('Expected server DNS name','server_name',profile?.server_name??'','text','placeholder="radius.example.com (blank = CA only)"')}${method==='tls'?select('Client certificate','client_identity_id',clientOptions):`${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'')}`}</div>${csrBar}${!caCerts.length?'<p class="hint">Add a CA trust certificate in RADIUS → Trusted CA certificates first.</p>':''}`;
 }
-function profileData(f:HTMLFormElement){const d=data(f);return {method:d.method,identity:d.identity,trust_id:d.trust_id,server_name:d.server_name,...(d.method==='tls'?{client_identity_id:d.client_identity_id}:{username:d.username,password:d.password})};}
+function profileData(f:HTMLFormElement){
+  const d=data(f);
+  const serverName=String(d.server_name??'').trim();
+  const clientId=String(d.client_identity_id??'').trim();
+  return {method:d.method,identity:d.identity,trust_id:d.trust_id,server_name:serverName||null,...(d.method==='tls'?{client_identity_id:clientId||null}:{username:d.username,password:d.password})};
+}
 function wireProfileFields(profile:any,endpointId?:string,captureReturn?:()=>CsrReturnTarget){
   const method=dialog.querySelector<HTMLSelectElement>('[name=method]')!;
   const slot=dialog.querySelector<HTMLElement>('#profile-fields')!;
@@ -859,7 +1085,13 @@ function wireProfileFields(profile:any,endpointId?:string,captureReturn?:()=>Csr
   };
   method.addEventListener('change',()=>{
     const current=data(dialog.querySelector('form')!);
-    draft={...draft,...current,password:'',...(method.value==='tls'?{client_identity_id:''}:{})};
+    draft={...draft,...current,password:''};
+    if(method.value==='tls'){
+      if(!String(draft.identity??'').trim()&&endpointId)draft.identity=defaultTlsIdentityForEndpoint(endpointId);
+      if(!String(draft.client_identity_id??'').trim()&&endpointId){
+        draft.client_identity_id=endpointMatchingClientMaterial(endpointId)?.id??'';
+      }
+    }
     slot.innerHTML=supplicantFields(draft,method.value,endpointId);
     wireCsrControls();
   });
@@ -1509,6 +1741,14 @@ window.addEventListener('scroll',()=>{if(page==='events'&&historyView.follow&&sc
 document.addEventListener('click',e=>{if(!simulation()?.contains(e.target as Node))closeSimulation();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&simulation()?.open){e.preventDefault();closeSimulation(true);}});
 app.addEventListener('input',e=>{if((e.target as HTMLElement).id==='search'){search=(e.target as HTMLInputElement).value;const pos=(e.target as HTMLInputElement).selectionStart;render();const el=document.querySelector<HTMLInputElement>('#search')!;el.focus();el.setSelectionRange(pos,pos);}});
+function toggleSecretInput(toggle:HTMLButtonElement){
+  const inp=toggle.previousElementSibling as HTMLInputElement|null;
+  if(!inp)return;
+  const reveal=inp.type==='password';
+  inp.type=reveal?'text':'password';
+  toggle.textContent=reveal?'Hide':'Show';
+  toggle.setAttribute('aria-pressed',String(reveal));
+}
 dialog.addEventListener('click',async e=>{
   const el=e.target as HTMLElement;
   const copyBtn=el.closest<HTMLElement>('[data-copy]');
@@ -1517,16 +1757,7 @@ dialog.addEventListener('click',async e=>{
   if(dlCsr){const m=state.radius.materials[dlCsr.dataset.downloadCsr!];if(m?.csr)downloadCsr(m.csr,m.label);return;}
   const rm=el.closest('.remove-source');if(rm){rm.closest('.source-row')?.remove();return;}
   const toggle=el.closest<HTMLButtonElement>('.secret-toggle');
-  if(toggle){
-    const inp=toggle.previousElementSibling as HTMLInputElement|null;
-    if(inp){
-      const reveal=inp.type==='password';
-      inp.type=reveal?'text':'password';
-      toggle.textContent=reveal?'Hide':'Show';
-      toggle.setAttribute('aria-pressed',String(reveal));
-    }
-    return;
-  }
+  if(toggle){toggleSecretInput(toggle);return;}
   const gen=el.closest<HTMLButtonElement>('.gen-mac');
   if(gen){
     const inp=gen.previousElementSibling as HTMLInputElement|null;
@@ -1546,6 +1777,8 @@ app.addEventListener('dblclick',e=>{
   if(portBtn&&can('configuration:write')&&!dialog.open){lastPortClickId='';lastPortClickAt=0;selectedPorts.clear();selected=portBtn.dataset.id!;lastClickedPort=selected;editPort(selected);}
 });
 app.addEventListener('click',async e=>{
+  const toggle=(e.target as HTMLElement).closest<HTMLButtonElement>('.secret-toggle');
+  if(toggle){toggleSecretInput(toggle);return;}
   const copyBtn=(e.target as HTMLElement).closest<HTMLElement>('[data-copy]');
   if(copyBtn){await copyText(copyBtn.dataset.copy!,copyBtn.dataset.copyLabel);return;}
   const dlCsr=(e.target as HTMLElement).closest<HTMLElement>('[data-download-csr]');
@@ -1556,15 +1789,6 @@ app.addEventListener('click',async e=>{
   if(clearSel){selectedPorts.clear();render();return;}
   const rmSel=(e.target as HTMLElement).closest<HTMLElement>('[data-remove-selected-port]');
   if(rmSel){selectedPorts.delete(rmSel.dataset.removeSelectedPort!);if(selectedPorts.size===1)selected=[...selectedPorts][0];render();return;}
-  const jumpPort=(e.target as HTMLElement).closest<HTMLElement>('[data-jump-port]');
-  if(jumpPort){
-    const pid=jumpPort.dataset.jumpPort!;
-    if(state.ports[pid]){
-      selectedPorts.clear();selected=pid;lastClickedPort=pid;render();
-      if(window.innerWidth<=1100)document.querySelector('.port-detail')?.scrollIntoView({block:'start'});
-    }
-    return;
-  }
   const target=(e.target as HTMLElement).closest<HTMLElement>('[data-action]');if(!target)return;const a=target.dataset.action!,id=target.dataset.id!;if(!actionAllowed(a)){e.preventDefault();return;}if(a!=='select-port'){lastPortClickId='';lastPortClickAt=0;}try{
   if(a==='nav'){closeSimulation();page=id;search='';render();}
   else if(a==='event-port'){selectedPorts.clear();selected=id;lastClickedPort=id;page='overview';render();document.querySelector('.port-detail')?.scrollIntoView({block:'start'});}

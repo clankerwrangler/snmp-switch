@@ -9,6 +9,7 @@ import ipaddress
 import os
 import platform
 import socket
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -733,6 +734,49 @@ def do_reset(*, repo_root: Path, dry_run: bool = False) -> int:
     return 0
 
 
+def resolve_db_path(repo_root: Path, db_override: str | None = None) -> Path:
+    if db_override:
+        return _resolve_host_dir(repo_root, db_override)
+    env_values = parse_env_file(repo_root / ENV_FILENAME)
+    data_raw = env_values.get("SWITCHLAB_DATA_DIR") or os.environ.get("SWITCHLAB_DATA_DIR") or DEFAULT_DATA_DIR
+    return _resolve_host_dir(repo_root, data_raw) / "switch.db"
+
+
+def do_reset_password(*, repo_root: Path, db_path: Path | None = None, dry_run: bool = False) -> int:
+    target = db_path if db_path is not None else resolve_db_path(repo_root)
+    if not target.is_file():
+        print(f"Error: Switch Lab database not found at {target}.", file=sys.stderr)
+        return 1
+    if dry_run:
+        print(f"[dry-run] Would clear kv['admin_hash'] in {target} (keeping all switch configuration).")
+        return 0
+    try:
+        conn = sqlite3.connect(str(target), timeout=5.0)
+        try:
+            has_kv = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv'"
+            ).fetchone()
+            if not has_kv:
+                print(f"Error: {target} does not contain a Switch Lab kv table.", file=sys.stderr)
+                return 1
+            with conn:
+                removed = conn.execute("DELETE FROM kv WHERE key = ?", ("admin_hash",)).rowcount
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as exc:
+        print(
+            f"Error: could not update {target}: {exc} (check file permissions or stop Switch Lab and retry).",
+            file=sys.stderr,
+        )
+        return 1
+    if removed:
+        print(f"Cleared administrator password in {target} (switch configuration preserved).")
+        print("Open the Switch Lab UI to set a new administrator password.")
+    else:
+        print(f"No administrator password was set in {target} (first-run setup is already active).")
+    return 0
+
+
 def interactive_common_prompts(repo_root: Path) -> tuple[str, int, str]:
     existing = parse_env_file(repo_root / ENV_FILENAME)
     default_bind = existing.get("SWITCHLAB_BIND_ADDRESS") or detect_local_ipv4()
@@ -859,6 +903,7 @@ def interactive_menu(repo_root: Path, runner: Runner) -> int:
     print("  5) Status")
     print("  6) Setup / change mode")
     print("  7) Reset")
+    print("  8) Reset admin password")
     print("  0) Quit")
     choice = prompt_line("Choice", "1")
     if choice == "1":
@@ -875,6 +920,10 @@ def interactive_menu(repo_root: Path, runner: Runner) -> int:
         return interactive_setup(repo_root, runner)
     if choice == "7":
         return do_reset(repo_root=repo_root)
+    if choice == "8":
+        if not prompt_yes_no("Reset administrator password? (Switch configuration is kept)", default=False):
+            return 0
+        return do_reset_password(repo_root=repo_root)
     if choice in ("0", "q", "quit"):
         return 0
     raise ValueError(f"Unknown choice: {choice!r}")
@@ -935,6 +984,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_reset = sub.add_parser("reset", help="Reset .env to default single-switch compose.yaml")
     p_reset.add_argument("--dry-run", action="store_true", help="Preview reset without modifying files")
+
+    p_reset_pw = sub.add_parser(
+        "reset-password",
+        help="Clear administrator password hash in switch.db without wiping switch configuration",
+    )
+    p_reset_pw.add_argument("--db", default=None, help="Path to switch.db (default: SWITCHLAB_DATA_DIR/switch.db)")
+    p_reset_pw.add_argument("--dry-run", action="store_true", help="Preview password reset without modifying switch.db")
 
     return parser
 
@@ -1024,6 +1080,9 @@ def main(
             )
         if args.command == "reset":
             return do_reset(repo_root=repo_root, dry_run=args.dry_run)
+        if args.command == "reset-password":
+            db_path = resolve_db_path(repo_root, args.db)
+            return do_reset_password(repo_root=repo_root, db_path=db_path, dry_run=args.dry_run)
     except (EOFError, KeyboardInterrupt):
         print()
         return 0

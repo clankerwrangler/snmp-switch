@@ -14,12 +14,16 @@ RADIUS for web-administrator login. Link state remains independent of access.
    Docker host. This bind address is separate from the advertised NAS IPv4 identity.
 2. For EAP, add a CA trust bundle and client identity under **RADIUS → Trusted CA
    certificates** and **Client certificates (EAP-TLS)**. Upload or paste existing PEM
-   files, or generate a client CSR (from **RADIUS**, an endpoint, or **Supplicant
-   profiles**) and import the signed PEM or DER certificate. TLS requires both a CA
+   files, or generate a client CSR (using the **Machine**, **User**, or **Custom**
+   profile from **RADIUS**, an endpoint, or **Supplicant profiles** / templates) and
+   import the signed PEM or DER certificate. EAP-TLS templates and profiles can be
+   saved with a pending CSR or no client certificate yet and completed later by
+   importing the signed certificate; live EAP-TLS authentication requires both a CA
    trust bundle and a signed client certificate with its matching private key. Then
-   create a supplicant template or edit an endpoint's **Supplicant profiles** directly,
-   and set the expected server DNS name (plus inner username and password for PEAP).
-   Certificate and server-name validation are required.
+   create a supplicant template or edit an endpoint's **Supplicant profiles** directly.
+   **Expected server DNS name** is optional (leave blank to validate only against the
+   selected CA trust bundle, or set an explicit DNS name for server-name matching).
+   PEAP additionally requires an inner username and password.
 3. In **Switch overview**, select the port and **Configure port**. Choose
    **Auto (authentication required)**, the method, and host mode. Existing and new ports
    default to force-authorized; adding a server does not change their access.
@@ -43,15 +47,17 @@ certificate failures, and unusable Access-Accept policy are not NAS Rejects.
 
 Certificate lists separate CA trust from client identities and show references
 to templates and copied source profiles. Generated CSRs keep their private key
-encrypted in storage and remain unavailable for EAP-TLS until a matching signed
-certificate is imported. Labels and short record IDs distinguish selections;
-importing a certificate does not modify existing profiles, except inline import
-inside **Supplicant profiles**, which selects the imported certificate in the
-open draft. Certificate/chain inputs are limited to 256 KiB and keys to 64 KiB.
-Saved private keys, passwords, and certificates are never displayed; pending CSR
-PEM text remains readable for export. Editing without replacement inputs retains
-saved material, canceling discards the draft, and referenced certificates cannot
-be deleted.
+encrypted in storage and can be attached to EAP-TLS templates or profiles before
+signing; live EAP-TLS exchanges fail with a pending-CSR reason until a matching
+signed certificate is imported, after which linked profiles become usable without
+re-editing. Labels and short record IDs distinguish selections; importing a
+certificate does not modify existing profiles, except inline generation or import
+inside **Supplicant profiles** or templates, which selects the record in the open
+draft. Certificate/chain inputs are limited to 256 KiB and keys to 64 KiB. Saved
+private keys, passwords, and certificates are never displayed; pending CSR PEM
+text remains readable for export. Editing without replacement inputs retains saved
+material, canceling discards the draft, and referenced certificates or pending
+CSRs cannot be deleted.
 
 Template application and cloning copy settings; later template edits do not
 change copies. A clone can retain the same credential identity even when its

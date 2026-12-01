@@ -31,8 +31,12 @@ def merge_supplicant(previous, fields):
         return None
     fields = dict(fields)
     method = fields.get("method", previous.method if previous else None)
+    if fields.get("server_name") == "":
+        fields["server_name"] = None
+    if fields.get("client_identity_id") == "":
+        fields["client_identity_id"] = None
     if previous is None or method != previous.method:
-        required = {"identity", "trust_id", "server_name"} | ({"username", "password"} if method == "peap" else {"client_identity_id"})
+        required = {"identity", "trust_id"} | ({"username", "password"} if method == "peap" else set())
         require(required <= fields.keys(), "Select the active identity, trust and credentials for this supplicant type", 422)
     elif fields.get("password") == "":
         fields.pop("password")

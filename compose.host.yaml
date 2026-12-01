@@ -23,6 +23,8 @@ services:
     environment:
       HOME: /tmp
       SWITCHLAB_SECURE_COOKIES: "${SWITCHLAB_SECURE_COOKIES:-0}"
+      SWITCHLAB_BIND_ADDRESS: "${SWITCHLAB_BIND_ADDRESS:-127.0.0.1}"
+      SWITCHLAB_HTTP_PORT: "${SWITCHLAB_HTTP_PORT:-8000}"
       # Leave container listen ports unpinned so each virtual switch chooses its own IP:port.
       SWITCHLAB_SNMP_LISTEN_PORT: ""
       SWITCHLAB_COA_LISTEN_PORT: ""
@@ -46,4 +48,13 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=32m,mode=1777
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; h=(os.environ.get('SWITCHLAB_BIND_ADDRESS') or '').strip(); h='127.0.0.1' if h in ('','0.0.0.0') else ('[::1]' if h=='::' else (f'[{h}]' if ':' in h and not h.startswith('[') else h)); p=(os.environ.get('SWITCHLAB_HTTP_PORT') or '8000').strip() or '8000'; urllib.request.urlopen(f'http://{h}:{p}/healthz', timeout=2)"
+      interval: 20s
+      timeout: 3s
+      start_period: 10s
     restart: "${SWITCHLAB_RESTART:-no}"

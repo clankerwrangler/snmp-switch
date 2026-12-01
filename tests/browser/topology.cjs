@@ -26,19 +26,48 @@ module.exports = async ({page, screenshot}) => {
   await page.locator('#topology-map svg').waitFor();
   assert.equal((await topo()).switches.length, 1);
 
-  // Add a second virtual switch with distinct management IP.
+  // Add a second virtual switch with a full-length RFC 5737 IPv4 address and 4-digit SNMP port.
   await page.locator('#topology-switches').getByRole('button', {name: '+ Add switch', exact: true}).click();
   const dlg = page.getByRole('dialog');
   await dlg.getByLabel('Switch name', {exact: true}).fill('Access-SW2');
   await dlg.getByLabel('Switch ID', {exact: true}).fill('sw-2');
   await dlg.getByLabel('Initial ports', {exact: true}).fill('4');
-  await dlg.getByLabel('Management IP', {exact: true}).fill('127.0.0.2');
+  await dlg.getByLabel('Management IP', {exact: true}).fill('203.0.113.200');
+  const snmpPortInp = dlg.locator('input[name=snmp_port]');
+  if (await snmpPortInp.count()) await snmpPortInp.fill('1161');
   await dlg.getByRole('button', {name: 'Create switch', exact: true}).click();
   await dlg.waitFor({state: 'hidden'});
 
   // Sidebar switch selector now shows both switches.
   await page.locator('#active-switch').waitFor();
   assert.equal((await topo()).switches.length, 2);
+
+  // Verify every Topology SVG node keeps its title and IP:port/ports-up subtitle inside the node rect.
+  const svgBounds = await page.evaluate(() => {
+    const svg = document.querySelector('#topology-map svg');
+    const svgRect = svg.getBoundingClientRect();
+    return [...svg.querySelectorAll('g.topo-node')].map(node => {
+      const rect = node.querySelector('rect').getBoundingClientRect();
+      const name = node.querySelector('.topo-node-name').getBoundingClientRect();
+      const meta = node.querySelector('.topo-node-meta').getBoundingClientRect();
+      return {
+        id: node.getAttribute('data-switch-id'),
+        metaText: node.querySelector('.topo-node-meta').textContent,
+        rectLeft: rect.x,
+        rectRight: rect.x + rect.width,
+        nameRight: name.x + name.width,
+        metaRight: meta.x + meta.width,
+        svgLeft: svgRect.x,
+        svgRight: svgRect.x + svgRect.width,
+      };
+    });
+  });
+  assert.equal(svgBounds.length, 2);
+  for (const node of svgBounds) {
+    assert.ok(node.metaRight <= node.rectRight - 8, `SVG meta overflows node rect: ${JSON.stringify(node)}`);
+    assert.ok(node.nameRight <= node.rectRight - 8, `SVG name overflows node rect: ${JSON.stringify(node)}`);
+    assert.ok(node.rectLeft >= node.svgLeft && node.rectRight <= node.svgRight + 1, `SVG node outside viewBox: ${JSON.stringify(node)}`);
+  }
 
   // Connect primary switch and Access-SW2 with an inter-switch link.
   await page.locator('#topology-links').getByRole('button', {name: '+ Connect switches', exact: true}).first().click();
@@ -59,7 +88,7 @@ module.exports = async ({page, screenshot}) => {
   // Switch back to primary switch via sidebar selector and check LLDP neighbor.
   await page.locator('#active-switch').selectOption('default');
   await page.locator('#topology-lldp').getByText('Access-SW2').first().waitFor();
-  await page.locator('#topology-lldp').getByText('127.0.0.2').first().waitFor();
+  await page.locator('#topology-lldp').getByText('203.0.113.200').first().waitFor();
   if (screenshot) await screenshot('topology-desktop.png');
 
   // Check Overview shows LINK badge and Inter-switch link details.

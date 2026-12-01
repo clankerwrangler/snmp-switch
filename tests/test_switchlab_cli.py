@@ -638,3 +638,122 @@ def test_compose_files_use_host_bind_mounts_and_non_root_defaults() -> None:
     if dockerignore.exists():
         lines = {ln.strip() for ln in dockerignore.read_text(encoding="utf-8").splitlines()}
         assert "data" in lines and "secrets" in lines
+
+
+def test_compose_host_healthcheck_probes_configured_bind_and_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+
+    text = (REPO_ROOT / "compose.host.yaml").read_text(encoding="utf-8")
+    assert 'SWITCHLAB_BIND_ADDRESS: "${SWITCHLAB_BIND_ADDRESS:-127.0.0.1}"' in text
+    assert 'SWITCHLAB_HTTP_PORT: "${SWITCHLAB_HTTP_PORT:-8000}"' in text
+    assert "healthcheck:" in text
+
+    match = re.search(r'^\s*-\s+"(import os, urllib\.request; .+)"\s*$', text, flags=re.MULTILINE)
+    assert match, "Expected Python healthcheck probe in compose.host.yaml"
+    probe_code = match.group(1)
+
+    seen_urls: list[tuple[str, float | None]] = []
+
+    def fake_urlopen(url: str, timeout: float | None = None) -> None:
+        seen_urls.append((url, timeout))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    cases = [
+        ("192.0.2.10", "8000", "http://192.0.2.10:8000/healthz"),
+        ("192.0.2.10", "8088", "http://192.0.2.10:8088/healthz"),
+        ("0.0.0.0", "8000", "http://127.0.0.1:8000/healthz"),
+        ("", "", "http://127.0.0.1:8000/healthz"),
+        ("::", "8000", "http://[::1]:8000/healthz"),
+        ("2001:db8::10", "9000", "http://[2001:db8::10]:9000/healthz"),
+        ("[2001:db8::10]", "9000", "http://[2001:db8::10]:9000/healthz"),
+    ]
+    for bind, port, expected_url in cases:
+        seen_urls.clear()
+        monkeypatch.setenv("SWITCHLAB_BIND_ADDRESS", bind)
+        monkeypatch.setenv("SWITCHLAB_HTTP_PORT", port)
+        exec(compile(probe_code, "compose.host.yaml:healthcheck", "exec"), {})
+        assert seen_urls == [(expected_url, 2)]
+
+
+def test_reset_password_clears_admin_hash_without_wiping_switch_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cryptography.fernet import Fernet
+    from switchlab.engine import Engine
+    from switchlab.models import initial_configuration
+    from switchlab.storage import Store
+
+    monkeypatch.delenv("SWITCHLAB_DATA_DIR", raising=False)
+    data_dir = tmp_path / "custom-data"
+    db_path = data_dir / "switch.db"
+    key = Fernet.generate_key()
+
+    store = Store(str(db_path), key)
+    try:
+        assert store.create_administrator("argon2-hash-placeholder") is True
+        cfg = initial_configuration(4)
+        cfg.switch.name = "Preserved Core Switch"
+        eng = Engine(cfg, store)
+        store.commit(eng.state, eng.idempotency, durable=True, save_startup=True)
+        eid, boots = store.engine_boot()
+        assert store.administrator_hash() == "argon2-hash-placeholder"
+    finally:
+        store.close()
+
+    (tmp_path / ".env").write_text(
+        f"COMPOSE_FILE=compose.host.yaml\nSWITCHLAB_DATA_DIR={data_dir}\n",
+        encoding="utf-8",
+    )
+
+    rec = Recorder()
+    # --dry-run does not modify switch.db
+    assert cli.main(["reset-password", "--dry-run"], repo_root=tmp_path, runner=rec, is_tty=False) == 0
+    assert "[dry-run] Would clear kv['admin_hash']" in capsys.readouterr().out
+    check_store = Store(str(db_path), key)
+    try:
+        assert check_store.administrator_hash() == "argon2-hash-placeholder"
+    finally:
+        check_store.close()
+
+    # Interactive menu option 8 declined keeps admin_hash intact
+    _feed_inputs(monkeypatch, ["8", "n"])
+    assert cli.main([], repo_root=tmp_path, runner=rec, is_tty=True) == 0
+    check_store = Store(str(db_path), key)
+    try:
+        assert check_store.administrator_hash() == "argon2-hash-placeholder"
+    finally:
+        check_store.close()
+
+    # Real reset-password clears only admin_hash and preserves switch config + engine identity
+    assert cli.main(["reset-password"], repo_root=tmp_path, runner=rec, is_tty=False) == 0
+    assert "Cleared administrator password" in capsys.readouterr().out
+    reopened = Store(str(db_path), key)
+    try:
+        assert reopened.administrator_hash() is None
+        loaded = reopened.load()
+        assert loaded is not None and loaded.switch.name == "Preserved Core Switch"
+        assert reopened.get("engine_identity") == eid.hex()
+        assert reopened.get("engine_boots") == boots
+        # Re-create admin password via normal first-run setup path, then test interactive confirm "y"
+        assert reopened.create_administrator("argon2-hash-second") is True
+    finally:
+        reopened.close()
+
+    _feed_inputs(monkeypatch, ["8", "y"])
+    assert cli.main([], repo_root=tmp_path, runner=rec, is_tty=True) == 0
+    assert "Cleared administrator password" in capsys.readouterr().out
+
+    # Second run is idempotent when admin_hash is already cleared
+    assert cli.main(["reset-password", "--db", str(db_path)], repo_root=tmp_path, runner=rec, is_tty=False) == 0
+    assert "No administrator password was set" in capsys.readouterr().out
+
+    # Missing database returns non-zero with a clear error
+    missing_rc = cli.main(
+        ["reset-password", "--db", str(tmp_path / "missing.db")],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert missing_rc == 1
+    assert "database not found" in capsys.readouterr().err

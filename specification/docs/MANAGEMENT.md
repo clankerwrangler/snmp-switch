@@ -41,7 +41,10 @@ logins. The confirmed local administrator credential remains usable to read the
 last confirmed state. Failed rollback or an unknown commit blocks further writes;
 restart from the existing database/key is the recovery path. A known rollback
 preserves the prior viewer policy and sessions. No network-provider fallback or
-password reset is implied.
+HTTP password reset is implied. To recover from a forgotten local administrator
+password on the host without wiping switch configuration, run
+`./switchlab.sh reset-password` (`.\switchlab.ps1 reset-password` on Windows)
+and reopen the UI to set a new administrator password.
 
 Passwords are Argon2 hashes in encrypted storage, excluded from state, scenario
 export, and public policy responses. Password work has four worker-owned slots:

@@ -147,7 +147,7 @@ class SupplicantProfile(Record):
     password: str | None = Field(default=None, max_length=1024, repr=False)
     trust_id: str
     client_identity_id: str | None = None
-    server_name: str = Field(min_length=1, max_length=253)
+    server_name: str | None = Field(default=None, max_length=253)
 
     @field_validator("identity", "username", "password")
     @classmethod
@@ -162,16 +162,24 @@ class SupplicantProfile(Record):
     @field_validator("server_name")
     @classmethod
     def expected_name(cls, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return None
         # One explicit DNS name, not a native-config fragment or a wildcard policy.
-        value = value.encode("idna").decode("ascii").lower()
-        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", value) or any(not label or len(label)>63 for label in value.split(".")):
-            raise ValueError("Enter the expected server DNS name")
+        try:
+            value = value.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            raise ValueError("Enter a valid server DNS name") from None
+        if len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", value) or any(not label or len(label)>63 for label in value.split(".")):
+            raise ValueError("Enter a valid server DNS name")
         return value
 
     @model_validator(mode="after")
     def credentials(self):
-        if self.method == "tls" and not self.client_identity_id:
-            raise ValueError("Select a client certificate and key")
+        if self.client_identity_id == "":
+            self.client_identity_id = None
         if self.method == "peap" and (not self.username or not self.password):
             raise ValueError("PEAP requires an inner username and password")
         return self
@@ -768,15 +776,12 @@ class Configuration(Record):
         if profile is None:
             return
         trust = self.radius.materials.get(profile.trust_id)
-        identity = self.radius.materials.get(profile.client_identity_id)
         if trust is None or trust.kind != "ca":
             configuration_error("Select an existing RADIUS trust bundle")
-        if identity is not None and identity.kind == "client" and not identity.certificate:
-            configuration_error("Import a signed certificate for this pending CSR before using it for EAP-TLS")
-        if profile.method == "tls" and (identity is None or identity.kind != "client"):
-            configuration_error("Select an existing client certificate and key")
-        if profile.client_identity_id is not None and (identity is None or identity.kind != "client"):
-            configuration_error("Unknown client identity reference")
+        if profile.client_identity_id is not None:
+            identity = self.radius.materials.get(profile.client_identity_id)
+            if identity is None or identity.kind != "client":
+                configuration_error("Select an existing client certificate or CSR")
 
     def check_material_dependents(self, ident):
         # Deletion/kind conversion can invalidate unchanged, even inactive,

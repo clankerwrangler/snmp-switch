@@ -495,6 +495,19 @@ def eap_capability(executable="/usr/local/bin/eapol_test"):
     return dict(result)
 
 
+def client_identity_issue(settings, profile) -> str | None:
+    if profile.method != "tls":
+        return None
+    if not profile.client_identity_id:
+        return "Client certificate not configured"
+    identity = settings.materials.get(profile.client_identity_id)
+    if identity is None or identity.kind != "client":
+        return "Client certificate not configured"
+    if not identity.certificate or not identity.private_key:
+        return "Client certificate pending CSR"
+    return None
+
+
 async def native_exchange(settings, server, profile, port, address, session_id, *, nas_identity, state=None, on_response=None, on_eap_events=None,
                           executable="/usr/local/bin/eapol_test", temporary_parent=None):
     """One owned EAP exchange. Cancellation reaps it; only a complete channel returns.
@@ -509,6 +522,8 @@ async def native_exchange(settings, server, profile, port, address, session_id, 
     import tempfile
     from pathlib import Path
 
+    if issue := client_identity_issue(settings, profile):
+        raise RadiusError(issue)
     attributes = access_attributes(settings, port, address, session_id, state, nas_identity=nas_identity)
     capability = eap_capability(executable)
     if not capability["available"]:
@@ -529,9 +544,11 @@ async def native_exchange(settings, server, profile, port, address, session_id, 
         ca = write("ca.pem", trust.certificate.encode())
         config = ["network={", "key_mgmt=IEEE8021X", "eap=" + profile.method.upper(),
                   "identity=" + text(profile.username if profile.method == "peap" else profile.identity),
-                  "ca_cert=" + text(str(ca)), "domain_match=" + text(profile.server_name),
-                  'phase1="tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_3=1"',
-                  "fragment_size=1024", "eapol_flags=0"]
+                  "ca_cert=" + text(str(ca))]
+        if profile.server_name:
+            config.append("domain_match=" + text(profile.server_name))
+        config += ['phase1="tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_3=1"',
+                   "fragment_size=1024", "eapol_flags=0"]
         if profile.method == "peap":
             config += ["anonymous_identity=" + text(profile.identity), "password=" + text(profile.password),
                        'phase2="auth=MSCHAPV2"']
