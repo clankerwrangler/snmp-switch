@@ -81,10 +81,16 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def render_updated_env(existing_text: str | None, updates: dict[str, str]) -> str:
-    """Update key=value pairs in .env text while preserving comments and unrelated keys."""
+def render_updated_env(
+    existing_text: str | None,
+    updates: dict[str, str],
+    *,
+    remove_keys: Iterable[str] = (),
+) -> str:
+    """Update or remove key=value pairs in .env text while preserving comments and unrelated keys."""
     lines = existing_text.splitlines() if existing_text is not None else []
     remaining = dict(updates)
+    to_remove = set(remove_keys) - set(updates)
     out_lines: list[str] = []
     seen_updated: set[str] = set()
 
@@ -92,6 +98,8 @@ def render_updated_env(existing_text: str | None, updates: dict[str, str]) -> st
         stripped = raw_line.strip()
         if stripped and not stripped.startswith("#") and "=" in stripped:
             key = stripped.split("=", 1)[0].strip()
+            if key in to_remove:
+                continue
             if key in remaining:
                 out_lines.append(f"{key}={remaining.pop(key)}")
                 seen_updated.add(key)
@@ -106,9 +114,15 @@ def render_updated_env(existing_text: str | None, updates: dict[str, str]) -> st
     return "\n".join(out_lines) + "\n" if out_lines else ""
 
 
-def update_env_file(env_path: Path, updates: dict[str, str], *, dry_run: bool = False) -> str:
+def update_env_file(
+    env_path: Path,
+    updates: dict[str, str],
+    *,
+    remove_keys: Iterable[str] = (),
+    dry_run: bool = False,
+) -> str:
     existing = env_path.read_text(encoding="utf-8") if env_path.exists() else None
-    rendered = render_updated_env(existing, updates)
+    rendered = render_updated_env(existing, updates, remove_keys=remove_keys)
     if not dry_run:
         env_path.write_text(rendered, encoding="utf-8")
     return rendered
@@ -326,12 +340,12 @@ def format_bridge_cheat_sheet(mappings: Sequence[SwitchMapping], bind: str, http
     lines = [
         f"UI: http://{bind}:{http_port}",
         "Topology switch settings (SNMP / CoA):",
-        f"  {'Switch':<8} {'Host SNMP':<22} {'Listen Port':<13} {'CoA Port':<10} {'Management IP'}",
+        f"  {'Switch':<8} {'Host SNMP':<22} {'Listen IP':<11} {'Listen Port':<13} {'CoA Port':<10} {'Management IP'}",
     ]
     for m in mappings:
         host_snmp = f"{m.host_ip}:{m.host_snmp_port}"
         lines.append(
-            f"  {'sw' + str(m.index):<8} {host_snmp:<22} {m.container_snmp_port:<13} "
+            f"  {'sw' + str(m.index):<8} {host_snmp:<22} {'0.0.0.0':<11} {m.container_snmp_port:<13} "
             f"{m.container_coa_port:<10} {m.management_ip}"
         )
     return "\n".join(lines)
@@ -429,7 +443,12 @@ def do_setup_single(
         "SWITCHLAB_HTTP_PORT": str(http_port),
         "SWITCHLAB_RESTART": restart,
     }
-    rendered_env = update_env_file(env_path, updates, dry_run=dry_run)
+    rendered_env = update_env_file(
+        env_path,
+        updates,
+        remove_keys=("SWITCHLAB_SNMP_PORT", "SWITCHLAB_COA_PORT"),
+        dry_run=dry_run,
+    )
     if not dry_run and override_path.exists():
         override_path.unlink()
 
@@ -474,7 +493,12 @@ def do_setup_host(
         "SWITCHLAB_HTTP_PORT": str(http_port),
         "SWITCHLAB_RESTART": restart,
     }
-    rendered_env = update_env_file(env_path, updates, dry_run=dry_run)
+    rendered_env = update_env_file(
+        env_path,
+        updates,
+        remove_keys=("SWITCHLAB_SNMP_PORT", "SWITCHLAB_COA_PORT"),
+        dry_run=dry_run,
+    )
     if not dry_run and override_path.exists():
         override_path.unlink()
 
@@ -578,6 +602,7 @@ def do_reset(*, repo_root: Path, dry_run: bool = False) -> int:
         rendered = update_env_file(
             env_path,
             {"COMPOSE_PATH_SEPARATOR": ":", "COMPOSE_FILE": DEFAULT_COMPOSE_FILE},
+            remove_keys=("SWITCHLAB_SNMP_PORT", "SWITCHLAB_COA_PORT"),
             dry_run=dry_run,
         )
         changed = True

@@ -577,3 +577,73 @@ def test_bulk_port_edit_is_atomic_and_reconciles_topology(store):
         missing = change(c, "/ports/bulk", {"port_ids": [ports[0], "nonexistent"], "admin_up": False})
         assert missing.status_code == 404
         assert c.get("/api/v1/state").json()["ports"] == before
+
+
+def test_secondary_switch_default_snmp_host_respects_bridge_vs_host_mode(store, monkeypatch):
+    cfg = initial_configuration(4)
+    cfg.paused = True
+    with TestClient(create_app(store, cfg)) as c:
+        sign_in(c, store)
+
+        # Docker bridge runtime sets SWITCHLAB_SNMP_DEFAULT_HOST=0.0.0.0 (and COA=0.0.0.0).
+        # Leaving snmp_host blank must default to 0.0.0.0 instead of management_ip so published
+        # container ports are reachable and do not fail with EADDRNOTAVAIL on a host IP.
+        monkeypatch.setenv("SWITCHLAB_SNMP_DEFAULT_HOST", "0.0.0.0")
+        monkeypatch.setenv("SWITCHLAB_COA_DEFAULT_HOST", "0.0.0.0")
+        r_bridge = change(c, "/switches", {
+            "id": "sw-bridge",
+            "name": "Bridge-SW2",
+            "port_count": 4,
+            "management_ip": "192.0.2.11",
+            "snmp_port": 1162,
+        })
+        assert r_bridge.status_code == 200, r_bridge.text
+        st_bridge = c.get("/api/v1/state?switch_id=sw-bridge").json()
+        assert st_bridge["snmp"]["host"] == "0.0.0.0"
+        assert st_bridge["snmp"]["port"] == 1162
+        assert st_bridge["switch"]["management_ip"] == "192.0.2.11"
+        assert st_bridge["radius"]["dynamic_authorization"]["host"] == "0.0.0.0"
+
+        # Explicit snmp_host is still honored in bridge mode.
+        r_explicit = change(c, "/switches", {
+            "id": "sw-explicit",
+            "name": "Explicit-SW3",
+            "port_count": 2,
+            "management_ip": "192.0.2.12",
+            "snmp_host": "127.0.0.1",
+            "snmp_port": 1163,
+        })
+        assert r_explicit.status_code == 200, r_explicit.text
+        assert c.get("/api/v1/state?switch_id=sw-explicit").json()["snmp"]["host"] == "127.0.0.1"
+
+        # Host-network mode sets SWITCHLAB_SNMP_DEFAULT_HOST to a concrete host bind IP;
+        # leaving snmp_host blank preserves defaulting to management_ip.
+        monkeypatch.setenv("SWITCHLAB_SNMP_DEFAULT_HOST", "192.0.2.10")
+        r_host = change(c, "/switches", {
+            "id": "sw-host",
+            "name": "Host-SW4",
+            "port_count": 2,
+            "management_ip": "192.0.2.13",
+        })
+        assert r_host.status_code == 200, r_host.text
+        assert c.get("/api/v1/state?switch_id=sw-host").json()["snmp"]["host"] == "192.0.2.13"
+
+        # Native mode (env unset) also preserves defaulting to management_ip.
+        monkeypatch.delenv("SWITCHLAB_SNMP_DEFAULT_HOST", raising=False)
+        r_native = change(c, "/switches", {
+            "id": "sw-native",
+            "name": "Native-SW5",
+            "port_count": 2,
+            "management_ip": "192.0.2.14",
+        })
+        assert r_native.status_code == 200, r_native.text
+        assert c.get("/api/v1/state?switch_id=sw-native").json()["snmp"]["host"] == "192.0.2.14"
+
+        # v2 scenario import in Docker bridge mode also keeps snmp.host=0.0.0.0 for new switches.
+        exported = c.get("/api/v1/scenarios/export").json()
+        assert change(c, "/switches/sw-bridge", method="DELETE").status_code == 200
+        monkeypatch.setenv("SWITCHLAB_SNMP_DEFAULT_HOST", "0.0.0.0")
+        assert change(c, "/scenarios/import", {"scenario": exported}).status_code == 200
+        reimported = c.get("/api/v1/state?switch_id=sw-bridge").json()
+        assert reimported["snmp"]["host"] == "0.0.0.0"
+        assert reimported["switch"]["management_ip"] == "192.0.2.11"

@@ -267,6 +267,8 @@ def test_setup_bridge_count_generates_override_and_env(
     }
 
     out = capsys.readouterr().out
+    assert "Listen IP" in out
+    assert "0.0.0.0" in out
     assert "127.0.0.1:1161" in out
     assert "127.0.0.1:1163" in out
 
@@ -300,6 +302,8 @@ def test_setup_bridge_ips_avoids_duplicate_bind_port_conflict(
     assert ports[3] == {"target": "13800", "published": "3799", "host_ip": "192.0.2.12", "protocol": "udp"}
 
     out = capsys.readouterr().out
+    assert "Listen IP" in out
+    assert "0.0.0.0" in out
     assert "192.0.2.10:161" in out
     assert "192.0.2.11:161" in out
     assert "192.0.2.12:161" in out
@@ -350,11 +354,13 @@ def test_setup_bridge_dry_run_and_validation(tmp_path: Path) -> None:
 
 def test_reset_restores_default_compose_and_removes_override(tmp_path: Path) -> None:
     rec = Recorder()
+    (tmp_path / ".env").write_text("# Keep comment\nEXTRA_SETTING=hello\n", encoding="utf-8")
     cli.main(["setup-bridge", "--count", "2"], repo_root=tmp_path, runner=rec, is_tty=False)
-    with (tmp_path / ".env").open("a", encoding="utf-8") as fh:
-        fh.write("EXTRA_SETTING=hello\n")
 
     assert (tmp_path / "compose.multi.override.yaml").exists()
+    before_reset = cli.parse_env_file(tmp_path / ".env")
+    assert before_reset["SWITCHLAB_SNMP_PORT"] == "1161"
+    assert before_reset["SWITCHLAB_COA_PORT"] == "13799"
 
     rc_dry = cli.main(["reset", "--dry-run"], repo_root=tmp_path, runner=rec, is_tty=False)
     assert rc_dry == 0
@@ -363,9 +369,36 @@ def test_reset_restores_default_compose_and_removes_override(tmp_path: Path) -> 
     rc = cli.main(["reset"], repo_root=tmp_path, runner=rec, is_tty=False)
     assert rc == 0
     assert not (tmp_path / "compose.multi.override.yaml").exists()
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "# Keep comment" in env_text
     parsed = cli.parse_env_file(tmp_path / ".env")
     assert parsed["COMPOSE_FILE"] == "compose.yaml"
     assert parsed["EXTRA_SETTING"] == "hello"
+    assert "SWITCHLAB_SNMP_PORT" not in parsed
+    assert "SWITCHLAB_COA_PORT" not in parsed
+
+
+def test_bridge_count_to_interactive_single_setup_clears_stale_ports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = Recorder()
+    (tmp_path / ".env").write_text("# User note\nSWITCHLAB_SECURE_COOKIES=1\n", encoding="utf-8")
+    assert cli.main(["setup-bridge", "--count", "3"], repo_root=tmp_path, runner=rec, is_tty=False) == 0
+    assert (tmp_path / "compose.multi.override.yaml").exists()
+    assert cli.parse_env_file(tmp_path / ".env")["SWITCHLAB_SNMP_PORT"] == "1161"
+    assert cli.parse_env_file(tmp_path / ".env")["SWITCHLAB_COA_PORT"] == "13799"
+
+    # Interactive `setup` -> Mode 1 (Single switch), accept existing bind/port/restart, don't start
+    _feed_inputs(monkeypatch, ["1", "", "", "", "n"])
+    assert cli.main(["setup"], repo_root=tmp_path, runner=rec, is_tty=True) == 0
+    assert not (tmp_path / "compose.multi.override.yaml").exists()
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "# User note" in env_text
+    parsed = cli.parse_env_file(tmp_path / ".env")
+    assert parsed["COMPOSE_FILE"] == "compose.yaml"
+    assert parsed["SWITCHLAB_SECURE_COOKIES"] == "1"
+    assert "SWITCHLAB_SNMP_PORT" not in parsed
+    assert "SWITCHLAB_COA_PORT" not in parsed
 
 
 def test_interactive_zero_arg_first_run_defaults_to_setup_single(

@@ -146,6 +146,19 @@ def compute_stp(engines, links, *, down_switches=frozenset()):
     return op_up, stp_state, root_by_switch
 
 
+def _default_snmp_listen_host(management_ip: str | None, fallback_host: str) -> str:
+    """Resolve default SNMP listen host for a new virtual switch.
+
+    In Docker bridge containers (SWITCHLAB_SNMP_DEFAULT_HOST=0.0.0.0), keep 0.0.0.0
+    so published host ports reach the container instead of binding an unavailable host IP
+    or container loopback. In host-network or native runs, default to management_ip first.
+    """
+    default_host = (os.environ.get("SWITCHLAB_SNMP_DEFAULT_HOST") or "").strip() or fallback_host
+    if default_host == "0.0.0.0":
+        return default_host
+    return management_ip or default_host
+
+
 class Topology:
     """Owns N virtual switches (Engine + SnmpAdapter) and inter-switch links in one process."""
 
@@ -396,9 +409,9 @@ class Topology:
         if "sys_object_id" in payload:
             cfg.switch.identity.sys_object_id = payload["sys_object_id"]
 
-        default_host = os.environ.get("SWITCHLAB_SNMP_DEFAULT_HOST") or cfg.snmp.host
         snmp_in = payload.get("snmp") or {}
-        snmp_host = snmp_in.get("host") or payload.get("snmp_host") or cfg.switch.management_ip or default_host
+        explicit_host = snmp_in.get("host") or payload.get("snmp_host")
+        snmp_host = explicit_host or _default_snmp_listen_host(cfg.switch.management_ip, cfg.snmp.host)
         snmp_port = snmp_in.get("port") if "port" in snmp_in else payload.get("snmp_port", cfg.snmp.port)
         snmp_enabled = snmp_in.get("enabled") if "enabled" in snmp_in else payload.get("snmp_enabled", False)
         cfg.snmp = SnmpSettings(
@@ -407,6 +420,9 @@ class Topology:
             port=snmp_port,
             max_varbinds=snmp_in.get("max_varbinds", cfg.snmp.max_varbinds),
         )
+        if coa_host := (os.environ.get("SWITCHLAB_COA_DEFAULT_HOST") or "").strip():
+            dynamic = cfg.radius.dynamic_authorization
+            cfg.radius.dynamic_authorization = type(dynamic).model_validate({**dynamic.model_dump(), "host": coa_host})
         # Re-validate complete Configuration before persisting anything.
         cfg = Configuration.model_validate(cfg.model_dump(mode="json"))
 
@@ -779,8 +795,11 @@ class Topology:
                 }
             else:
                 base_cfg = initial_configuration(0).model_dump(mode="json")
-                default_host = os.environ.get("SWITCHLAB_SNMP_DEFAULT_HOST") or base_cfg["snmp"]["host"]
-                base_cfg["snmp"]["host"] = imported.get("management_ip") or default_host
+                base_cfg["snmp"]["host"] = _default_snmp_listen_host(
+                    imported.get("management_ip"), base_cfg["snmp"]["host"]
+                )
+                if coa_host := (os.environ.get("SWITCHLAB_COA_DEFAULT_HOST") or "").strip():
+                    base_cfg["radius"]["dynamic_authorization"]["host"] = coa_host
                 saved_auth = {}
                 saved_supplicants = {}
 

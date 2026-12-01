@@ -44,9 +44,9 @@ Switch Lab runs multiple virtual switches and inter-switch links inside one cont
 Run `./switchlab.sh setup` (or `.\switchlab.ps1 setup` on Windows) and choose either:
 
 - **Multi-switch host network (Linux):** configures `.env` to use [`compose.host.yaml`](compose.host.yaml) so each virtual switch binds its own host IP on UDP 161 (for example `192.0.2.11`, `192.0.2.12`, and `192.0.2.13`), prints the exact `net.ipv4.ip_unprivileged_port_start=161` sysctl and secondary NIC IP commands (with an optional prompt to apply them via `sudo`), and offers to start the container immediately.
-- **Multi-switch bridge (Linux, macOS, Windows):** generates a gitignored `compose.multi.override.yaml` that unpins container SNMP/CoA ports and maps either distinct host IPs on UDP 161 or multiple UDP ports on one bind address, updates `.env`, and prints a port/IP cheat sheet for **Topology**.
+- **Multi-switch bridge (Linux, macOS, Windows):** generates a gitignored `compose.multi.override.yaml` that unpins container SNMP/CoA ports and maps either distinct host IPs on UDP 161 or multiple UDP ports on one bind address, updates `.env`, and prints a Listen IP (`0.0.0.0`), Listen Port, CoA Port, and Management IP cheat sheet for **Topology**.
 
-After starting, open **Topology** in the web UI, create additional switches with the printed Listen Port and **Management IP** values, and connect switch ports with **Connect switches**. Each switch responds independently and advertises connected peers through `LLDP-MIB`.
+After starting, open **Topology** in the web UI, create additional switches with the printed Listen Port and **Management IP** values (in Docker bridge mode, use `0.0.0.0` as the container Listen IP — leaving **SNMP listen IP** blank defaults to `0.0.0.0` automatically), and connect switch ports with **Connect switches**. Each switch responds independently and advertises connected peers through `LLDP-MIB`.
 
 For persistent secondary IPv4 addresses on a Debian Linux host using `ifupdown`, create `/etc/network/interfaces.d/switchlab-ips` (replacing `ens192` and the RFC 5737 example addresses with your interface and subnet):
 
