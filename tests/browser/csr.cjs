@@ -127,6 +127,21 @@ module.exports = async function csrChecks({page, screenshot}) {
 
   // Verify immediate CSR ready result view inside the dialog.
   await dialog.getByRole('heading', {name: 'CSR ready · testlaptop', exact: true}).waitFor();
+  async function assertDialogHeadingClearsClose(contextLabel) {
+    const h2Box = await dialog.locator('.dialog-head h2').boundingBox();
+    const closeBox = await dialog.locator('.dialog-head .close').boundingBox();
+    const headBox = await dialog.locator('.dialog-head').boundingBox();
+    assert.ok(h2Box && closeBox && headBox, `${contextLabel}: missing dialog-head bounding boxes`);
+    assert.ok(
+      h2Box.x + h2Box.width <= closeBox.x - 2,
+      `${contextLabel}: modal heading overlaps close button (h2 right=${h2Box.x + h2Box.width}, close left=${closeBox.x})`
+    );
+    assert.ok(
+      h2Box.x + h2Box.width <= headBox.x + headBox.width,
+      `${contextLabel}: modal heading overflows dialog-head`
+    );
+  }
+  await assertDialogHeadingClearsClose('desktop-csr-ready');
   const csrPem1 = await dialog.locator('textarea.csr-pem-output').inputValue();
   assert.ok(csrPem1.includes('-----BEGIN CERTIFICATE REQUEST-----'));
   assert.ok(csrPem1.includes('-----END CERTIFICATE REQUEST-----'));
@@ -262,12 +277,26 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.equal(exportText.includes('PRIVATE KEY'), false);
   assert.equal(exportText.includes('BEGIN CERTIFICATE REQUEST'), false);
 
-  // Verify mobile 390px layout has zero horizontal overflow across overview, endpoints, radius.
+  // Verify mobile 390px layout has zero horizontal overflow across overview, endpoints, radius
+  // and that long modal titles never collide with the top-right close button.
   await page.setViewportSize({width: 390, height: 844});
   for (const dest of ['overview', 'endpoints', 'radius']) {
     await page.locator(`nav button[data-id=${dest}]`).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
   }
+  await clientCard.getByRole('button', {name: '+ Generate CSR', exact: true}).click();
+  await dialog.getByRole('heading', {name: 'Generate CSR', exact: true}).waitFor();
+  await assertDialogHeadingClearsClose('mobile-generate-csr');
+  await dialog.getByLabel('Label', {exact: true}).fill('testlaptop-mobile-long-label');
+  await dialog.getByLabel('Common Name (CN)', {exact: true}).fill('testlaptop-mobile-long-label');
+  await dialog.locator('[name=key_type]').selectOption('ec256');
+  await dialog.getByRole('button', {name: 'Generate CSR', exact: true}).click();
+  await dialog.getByRole('heading', {name: 'CSR ready · testlaptop-mobile-long-label', exact: true}).waitFor();
+  await assertDialogHeadingClearsClose('mobile-csr-ready-long-label');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, 'Mobile overflow with CSR ready modal open');
+  await screenshot('csr-mobile-ready-dialog.png', false);
+  await dialog.locator('.dialog-head .close').click();
+  await dialog.waitFor({state: 'hidden'});
   await page.setViewportSize({width: 1440, height: 1100});
-  console.log('CSR browser checks passed: endpoint prefill, ECDSA/RSA CSR generation, Copy/Download .csr, DER & PEM chain import, mismatch 422, pending CSR excluded from EAP-TLS dropdown, Supplicant auto-select, zero private-key leakage, mobile fit.');
+  console.log('CSR browser checks passed: endpoint prefill, ECDSA/RSA CSR generation, Copy/Download .csr, DER & PEM chain import, mismatch 422, pending CSR excluded from EAP-TLS dropdown, Supplicant auto-select, zero private-key leakage, mobile fit & modal header clearance.');
 };

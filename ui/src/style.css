@@ -165,7 +165,7 @@ header.sticky-bar .configuration-actions button{padding:7px 11px;font-size:11px}
 .quiet-btn{padding:4px 8px;font-size:10px;border-color:#d8dfd0;background:transparent;color:#62735b;font-weight:500}
 .quiet-btn:hover{background:#edf2e6;color:#2c4024}
 .port-card .switch-chassis{margin-bottom:18px}
-.dialog-head{padding:20px 26px 16px}.dialog-head h2{font-size:20px}.close{top:16px}
+.dialog-head{padding:20px 60px 16px 26px}.dialog-head h2{font-size:20px;line-height:1.25;min-width:0;overflow-wrap:anywhere}.close{top:16px}
 .page-heading h1{margin:0}
 .mini-status{padding-top:16px;margin-bottom:12px}
 .badge-tag{display:inline-flex;align-items:center;padding:2px 6px;border-radius:4px;font-size:9px;font-weight:600;letter-spacing:.3px;background:#edf3e5;color:#4a6337;border:1px solid #d6e2c7;margin-left:6px;vertical-align:middle}
