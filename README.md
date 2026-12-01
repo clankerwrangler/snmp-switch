@@ -6,63 +6,67 @@ An SNMP switch simulator with a web UI for single-switch and multi-switch topolo
 
 ## Run with Docker
 
-From this directory:
+From this directory, launch the interactive menu (`.\switchlab.ps1` on Windows PowerShell):
 
 ```sh
-docker compose up --build -d
+./switchlab.sh
 ```
+
+Or use the short commands directly (works out of the box on a fresh clone with default single-switch settings):
+
+```sh
+./switchlab.sh setup     # guided first-time setup (single-switch or multi-switch)
+./switchlab.sh up        # start using the active .env profile
+./switchlab.sh rebuild   # rebuild image and start
+./switchlab.sh stop      # stop Switch Lab
+```
+
+`./switchlab.sh setup` writes `.env` (including `COMPOSE_FILE`) and any bridge port override automatically, so both `./switchlab.sh up` and plain `docker compose up -d` use your chosen profile without extra `-f` flags. Run `./switchlab.sh --help` for `down`, `restart`, `status`, `logs`, `reset`, and non-interactive options.
 
 Open **http://localhost:8000** and create the administrator password; there are no default credentials. Then open **SNMP** and choose **Set up SNMP**: enter the system object ID and a read-only community, and Switch Lab enables and saves SNMP in one step. The system object ID is a full numeric OID under a Private Enterprise Number your organization has registered with IANA. Managers can then query the host on UDP 161.
 
 On first start the container creates the encryption key for saved settings in the `switchlab-key` volume, apart from the `switchlab-data` volume that holds the lab and saved configuration. Back up both: saved settings can only be read with their key.
 
-Compose publishes HTTP TCP 8000, SNMP UDP 161, and CoA/Disconnect UDP 3799 on localhost. To change that, copy [`.env.example`](.env.example) to `.env` and run `docker compose up -d` again. It covers:
+By default, Compose publishes HTTP TCP 8000, SNMP UDP 161, and CoA/Disconnect UDP 3799 on localhost. Run `./switchlab.sh setup` (or edit `.env` from [`.env.example`](.env.example)) to configure:
 
 - **LAN access:** `SWITCHLAB_BIND_ADDRESS` set to an IPv4 address of this host, then open `http://HOST_LAN_ADDRESS:8000` from another device. Connectivity depends on the host firewall and routing. HTTP is unencrypted; HTTPS can be provided by a reverse proxy.
 - **Host ports:** `SWITCHLAB_HTTP_PORT`, `SWITCHLAB_SNMP_PORT` (for example 1161 when the host cannot publish 161) and `SWITCHLAB_COA_PORT`. Inside the container Switch Lab always listens on 8000, 161 and 3799, so nothing in the UI has to match.
-- **Starting after a reboot:** `SWITCHLAB_RESTART=unless-stopped`. By default Switch Lab runs only when you start it (`docker compose up -d`) and stops with `docker compose stop`.
+- **Starting after a reboot:** `SWITCHLAB_RESTART=unless-stopped`. By default Switch Lab runs only when you start it (`./switchlab.sh up`) and stops with `./switchlab.sh stop`.
 
 An administrator can optionally enable a shared read-only viewer under **Settings → Manage viewer access**; it starts disabled. See [management access](specification/docs/MANAGEMENT.md). Physical lab edits persist automatically. Switch settings apply to the running configuration; the page header shows **Unsaved changes** until you choose **Save configuration**, which keeps them across reboot or restart.
 
 For SNMPv3, write access, views and trap destinations, use the detailed sections on the **SNMP** page and the [identity and listener setup guide](specification/docs/IDENTITY_SETUP.md). CoA/Disconnect starts disabled; configure and save its listener and trusted clients using the [RADIUS setup guide](specification/docs/RADIUS.md#coa-and-disconnect).
 
-### Multi-switch topologies and multiple static IPs on Linux
+### Multi-switch topologies
 
 Switch Lab runs multiple virtual switches and inter-switch links inside one container. Each virtual switch owns its own ports, VLANs, FDB, `LLDP-MIB` (`1.0.8802.1.1.2`) agent, `snmpEngineID`, `snmpEngineBoots`, and UDP SNMP listener. Inter-switch links couple physical carrier on both ports, populate bidirectional `LLDP-MIB` neighbor tables, propagate learned MAC addresses across matching VLAN trunks, and apply deterministic spanning-tree blocking on ring topologies so loops do not flap MAC entries.
 
-To give each virtual switch its own IP address on UDP 161 from one Linux host (such as a Debian VM with secondary static IPv4 addresses on one NIC):
+Run `./switchlab.sh setup` (or `.\switchlab.ps1 setup` on Windows) and choose either:
 
-1. Assign static secondary IPv4 addresses on the host interface. On Debian using `ifupdown`, create `/etc/network/interfaces.d/switchlab-ips` (replace `ens192` and the example addresses with your interface and allocated subnet):
+- **Multi-switch host network (Linux):** configures `.env` to use [`compose.host.yaml`](compose.host.yaml) so each virtual switch binds its own host IP on UDP 161 (for example `192.0.2.11`, `192.0.2.12`, and `192.0.2.13`), prints the exact `net.ipv4.ip_unprivileged_port_start=161` sysctl and secondary NIC IP commands (with an optional prompt to apply them via `sudo`), and offers to start the container immediately.
+- **Multi-switch bridge (Linux, macOS, Windows):** generates a gitignored `compose.multi.override.yaml` that unpins container SNMP/CoA ports and maps either distinct host IPs on UDP 161 or multiple UDP ports on one bind address, updates `.env`, and prints a port/IP cheat sheet for **Topology**.
 
-   ```text
-   iface ens192 inet static
-       address 192.0.2.11/24
-   iface ens192 inet static
-       address 192.0.2.12/24
-   iface ens192 inet static
-       address 192.0.2.13/24
-   ```
+After starting, open **Topology** in the web UI, create additional switches with the printed Listen Port and **Management IP** values, and connect switch ports with **Connect switches**. Each switch responds independently and advertises connected peers through `LLDP-MIB`.
 
-   Apply the addresses with `sudo ifup ens192` (or add temporary addresses with `sudo ip addr add 192.0.2.11/24 dev ens192`).
+For persistent secondary IPv4 addresses on a Debian Linux host using `ifupdown`, create `/etc/network/interfaces.d/switchlab-ips` (replacing `ens192` and the RFC 5737 example addresses with your interface and subnet):
 
-2. Allow unprivileged users on the host to bind UDP 161 (container-scoped `sysctls` do not apply with `network_mode: host`), or assign SNMP ports `1024` or higher per switch:
+```text
+iface ens192 inet static
+    address 192.0.2.11/24
+iface ens192 inet static
+    address 192.0.2.12/24
+iface ens192 inet static
+    address 192.0.2.13/24
+```
 
-   ```sh
-   echo 'net.ipv4.ip_unprivileged_port_start=161' | sudo tee /etc/sysctl.d/99-switchlab.conf
-   sudo sysctl --system
-   ```
+Apply with `sudo ifup ens192` (or add temporary addresses with `sudo ip addr add 192.0.2.11/24 dev ens192`), and allow non-root UID 10001 to bind UDP 161 in host-network mode:
 
-3. Start Switch Lab with the [`compose.host.yaml`](compose.host.yaml) profile:
+```sh
+echo 'net.ipv4.ip_unprivileged_port_start=161' | sudo tee /etc/sysctl.d/99-switchlab.conf
+sudo sysctl --system
+```
 
-   ```sh
-   SWITCHLAB_BIND_ADDRESS=192.0.2.10 docker compose -f compose.host.yaml up --build -d
-   ```
-
-   The web UI listens on `http://192.0.2.10:8000`, and container-side SNMP and CoA port pinning is disabled so each switch uses its configured IP and UDP port.
-
-4. Open **Topology** in the web UI, create additional switches with distinct SNMP listen IPs (for example `192.0.2.11`, `192.0.2.12`, and `192.0.2.13` on UDP 161), and connect switch ports with **Connect switches**. Each switch responds independently on its own IP address and advertises connected peers through `LLDP-MIB`.
-
-   If you prefer Docker bridge mode without `network_mode: host`, map additional host IP:port pairs to distinct container UDP ports (for example `192.0.2.11:161:1161/udp` and `192.0.2.12:161:1162/udp`), set `SWITCHLAB_SNMP_LISTEN_PORT=""`, and assign each switch `0.0.0.0:1161`, `0.0.0.0:1162`, and a matching **Management IP** for `LLDP-MIB`.
+To return to default single-switch mode at any time, run `./switchlab.sh reset`.
 
 ### Upgrading from a version with `secrets/config.key`
 

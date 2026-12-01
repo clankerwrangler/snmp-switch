@@ -1,0 +1,487 @@
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Sequence
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "scripts" / "switchlab_cli.py"
+
+if not SCRIPT_PATH.exists():
+    pytest.skip("scripts/switchlab_cli.py not present in test image", allow_module_level=True)
+
+_SPEC = importlib.util.spec_from_file_location("switchlab_cli", SCRIPT_PATH)
+assert _SPEC and _SPEC.loader
+cli = importlib.util.module_from_spec(_SPEC)
+sys.modules["switchlab_cli"] = cli
+_SPEC.loader.exec_module(cli)
+
+
+class Recorder:
+    def __init__(self, rc: int = 0) -> None:
+        self.calls: list[tuple[list[str], Path]] = []
+        self.rc = rc
+
+    def __call__(self, cmd: Sequence[str], cwd: Path) -> int:
+        self.calls.append((list(cmd), cwd))
+        return self.rc
+
+
+def _feed_inputs(monkeypatch: pytest.MonkeyPatch, answers: Sequence[str]) -> None:
+    it = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(it))
+
+
+def _parse_override_ports(yaml_text: str) -> list[dict[str, str]]:
+    """Minimal strict parser for the generated compose.multi.override.yaml ports block."""
+    ports: list[dict[str, str]] = []
+    in_ports = False
+    current: dict[str, str] | None = None
+    for raw in yaml_text.splitlines():
+        if raw.startswith("#") or not raw.strip():
+            continue
+        if raw == "    ports:":
+            in_ports = True
+            continue
+        if in_ports:
+            if not raw.startswith("      "):
+                in_ports = False
+                continue
+            m_item = re.match(r"^\s{6}-\s+(\w+):\s*(.+)$", raw)
+            if m_item:
+                if current is not None:
+                    ports.append(current)
+                current = {m_item.group(1): m_item.group(2).strip().strip('"')}
+                continue
+            m_field = re.match(r"^\s{8}(\w+):\s*(.+)$", raw)
+            if m_field and current is not None:
+                current[m_field.group(1)] = m_field.group(2).strip().strip('"')
+                continue
+            raise AssertionError(f"Unexpected line in ports section: {raw!r}")
+    if current is not None:
+        ports.append(current)
+    return ports
+
+
+def test_non_interactive_zero_args_prints_help(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rec = Recorder()
+    rc = cli.main([], repo_root=tmp_path, runner=rec, is_tty=False)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "usage: switchlab" in out
+    assert "setup" in out
+    assert rec.calls == []
+
+
+def test_short_subcommands_dispatch(tmp_path: Path) -> None:
+    cases = [
+        (["up"], ["docker", "compose", "up", "-d"]),
+        (["up", "--build"], ["docker", "compose", "up", "--build", "-d"]),
+        (["rebuild"], ["docker", "compose", "up", "--build", "-d"]),
+        (["down"], ["docker", "compose", "down"]),
+        (["stop"], ["docker", "compose", "stop"]),
+        (["restart"], ["docker", "compose", "restart"]),
+        (["status"], ["docker", "compose", "ps"]),
+        (["logs"], ["docker", "compose", "logs"]),
+        (["logs", "-f", "--tail", "50"], ["docker", "compose", "logs", "-f", "--tail", "50"]),
+    ]
+    for argv, expected in cases:
+        rec = Recorder()
+        rc = cli.main(argv, repo_root=tmp_path, runner=rec, is_tty=False)
+        assert rc == 0
+        assert rec.calls == [(expected, tmp_path)]
+
+
+def test_setup_host_writes_env_preserves_unrelated_keys_and_prints_guide(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "# Custom comment\n"
+        "SWITCHLAB_SECURE_COOKIES=1\n"
+        "CUSTOM_FLAG=keepme\n"
+        "SWITCHLAB_BIND_ADDRESS=127.0.0.1\n",
+        encoding="utf-8",
+    )
+    override_path = tmp_path / "compose.multi.override.yaml"
+    override_path.write_text("services: {}\n", encoding="utf-8")
+
+    rec = Recorder()
+    rc = cli.main(
+        [
+            "setup-host",
+            "--bind",
+            "192.0.2.10",
+            "--http-port",
+            "8080",
+            "--restart",
+            "unless-stopped",
+            "--iface",
+            "ens192",
+            "--ips",
+            "192.0.2.11/24,192.0.2.12/24",
+        ],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert rc == 0
+    assert rec.calls == []  # Never mutates host networking without --apply-host
+    assert not override_path.exists()
+
+    env_text = env_path.read_text(encoding="utf-8")
+    assert "# Custom comment" in env_text
+    assert "SWITCHLAB_SECURE_COOKIES=1" in env_text
+    assert "CUSTOM_FLAG=keepme" in env_text
+    parsed = cli.parse_env_file(env_path)
+    assert parsed["COMPOSE_PATH_SEPARATOR"] == ":"
+    assert parsed["COMPOSE_FILE"] == "compose.host.yaml"
+    assert parsed["SWITCHLAB_BIND_ADDRESS"] == "192.0.2.10"
+    assert parsed["SWITCHLAB_HTTP_PORT"] == "8080"
+    assert parsed["SWITCHLAB_RESTART"] == "unless-stopped"
+
+    out = capsys.readouterr().out
+    assert "net.ipv4.ip_unprivileged_port_start=161" in out
+    assert "sudo ip addr add 192.0.2.11/24 dev ens192" in out
+    assert "/etc/network/interfaces.d/switchlab-ips" in out
+    assert "address 192.0.2.12/24" in out
+
+    # Idempotent re-run must not duplicate keys
+    rc2 = cli.main(
+        ["setup-host", "--bind", "192.0.2.10", "--http-port", "8080", "--restart", "unless-stopped"],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert rc2 == 0
+    lines = [ln for ln in env_path.read_text(encoding="utf-8").splitlines() if ln.startswith("COMPOSE_FILE=")]
+    assert lines == ["COMPOSE_FILE=compose.host.yaml"]
+
+
+def test_setup_host_apply_host_and_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    rec = Recorder()
+    rc = cli.main(
+        [
+            "setup-host",
+            "--bind",
+            "192.0.2.10",
+            "--iface",
+            "ens192",
+            "--ips",
+            "192.0.2.11/24,192.0.2.12/24",
+            "--apply-host",
+            "--up",
+        ],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert rc == 0
+    assert [c[0] for c in rec.calls] == [
+        ["sudo", "sysctl", "-w", "net.ipv4.ip_unprivileged_port_start=161"],
+        ["sudo", "ip", "addr", "replace", "192.0.2.11/24", "dev", "ens192"],
+        ["sudo", "ip", "addr", "replace", "192.0.2.12/24", "dev", "ens192"],
+        ["docker", "compose", "up", "--build", "-d"],
+    ]
+
+
+def test_setup_host_dry_run_writes_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rec = Recorder()
+    rc = cli.main(
+        [
+            "setup-host",
+            "--bind",
+            "192.0.2.10",
+            "--iface",
+            "ens192",
+            "--ips",
+            "192.0.2.11/24",
+            "--apply-host",
+            "--dry-run",
+            "--up",
+        ],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert rc == 0
+    assert not (tmp_path / ".env").exists()
+    assert rec.calls == []
+    assert "[dry-run] .env:" in capsys.readouterr().out
+
+
+def test_setup_bridge_count_generates_override_and_env(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rec = Recorder()
+    rc = cli.main(
+        [
+            "setup-bridge",
+            "--bind",
+            "127.0.0.1",
+            "--count",
+            "3",
+            "--base-snmp-port",
+            "1161",
+            "--base-coa-port",
+            "13799",
+        ],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert rc == 0
+    parsed = cli.parse_env_file(tmp_path / ".env")
+    assert parsed["COMPOSE_PATH_SEPARATOR"] == ":"
+    assert parsed["COMPOSE_FILE"] == "compose.yaml:compose.multi.override.yaml"
+    assert parsed["SWITCHLAB_BIND_ADDRESS"] == "127.0.0.1"
+    assert parsed["SWITCHLAB_SNMP_PORT"] == "1161"
+    assert parsed["SWITCHLAB_COA_PORT"] == "13799"
+
+    override_text = (tmp_path / "compose.multi.override.yaml").read_text(encoding="utf-8")
+    assert 'SWITCHLAB_SNMP_LISTEN_PORT: ""' in override_text
+    assert 'SWITCHLAB_COA_LISTEN_PORT: ""' in override_text
+
+    # Switch 1 uses compose.yaml's SWITCHLAB_SNMP_PORT/SWITCHLAB_COA_PORT -> 161/3799,
+    # so only Switch 2 (1162/13800) and Switch 3 (1163/13801) appear in the override.
+    ports = _parse_override_ports(override_text)
+    assert len(ports) == 4
+    assert ports[0] == {
+        "target": "1162",
+        "published": "1162",
+        "host_ip": "${SWITCHLAB_BIND_ADDRESS:-127.0.0.1}",
+        "protocol": "udp",
+    }
+    assert ports[3] == {
+        "target": "13801",
+        "published": "13801",
+        "host_ip": "${SWITCHLAB_BIND_ADDRESS:-127.0.0.1}",
+        "protocol": "udp",
+    }
+
+    out = capsys.readouterr().out
+    assert "127.0.0.1:1161" in out
+    assert "127.0.0.1:1163" in out
+
+
+def test_setup_bridge_ips_avoids_duplicate_bind_port_conflict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rec = Recorder()
+    rc = cli.main(
+        [
+            "setup-bridge",
+            "--bind",
+            "192.0.2.10",
+            "--ips",
+            "192.0.2.10,192.0.2.11,192.0.2.12",
+        ],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert rc == 0
+    override_text = (tmp_path / "compose.multi.override.yaml").read_text(encoding="utf-8")
+    ports = _parse_override_ports(override_text)
+
+    # 192.0.2.10 already maps 161/3799 via compose.yaml, so only 192.0.2.11 and 192.0.2.12 appear here
+    assert len(ports) == 4
+    assert all(p["host_ip"] != "192.0.2.10" for p in ports)
+    assert ports[0] == {"target": "1161", "published": "161", "host_ip": "192.0.2.11", "protocol": "udp"}
+    assert ports[1] == {"target": "13799", "published": "3799", "host_ip": "192.0.2.11", "protocol": "udp"}
+    assert ports[2] == {"target": "1162", "published": "161", "host_ip": "192.0.2.12", "protocol": "udp"}
+    assert ports[3] == {"target": "13800", "published": "3799", "host_ip": "192.0.2.12", "protocol": "udp"}
+
+    out = capsys.readouterr().out
+    assert "192.0.2.10:161" in out
+    assert "192.0.2.11:161" in out
+    assert "192.0.2.12:161" in out
+
+
+def test_setup_bridge_dry_run_and_validation(tmp_path: Path) -> None:
+    rec = Recorder()
+    rc = cli.main(["setup-bridge", "--count", "2", "--dry-run"], repo_root=tmp_path, runner=rec, is_tty=False)
+    assert rc == 0
+    assert not (tmp_path / ".env").exists()
+    assert not (tmp_path / "compose.multi.override.yaml").exists()
+
+    rc_missing = cli.main(["setup-bridge"], repo_root=tmp_path, runner=rec, is_tty=False)
+    assert rc_missing == 2
+
+    rc_both = cli.main(
+        ["setup-bridge", "--count", "2", "--ips", "192.0.2.11"],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert rc_both == 2
+
+    rc_collide = cli.main(
+        ["setup-bridge", "--count", "2", "--base-snmp-port", "160"],
+        repo_root=tmp_path,
+        runner=rec,
+        is_tty=False,
+    )
+    assert rc_collide == 2
+
+    # Transitioning from --count (non-default ports) to --ips resets SWITCHLAB_SNMP_PORT/COA_PORT to 161/3799
+    assert cli.main(["setup-bridge", "--count", "2"], repo_root=tmp_path, runner=rec, is_tty=False) == 0
+    assert cli.parse_env_file(tmp_path / ".env")["SWITCHLAB_SNMP_PORT"] == "1161"
+    assert (
+        cli.main(
+            ["setup-bridge", "--bind", "192.0.2.10", "--ips", "192.0.2.10,192.0.2.11"],
+            repo_root=tmp_path,
+            runner=rec,
+            is_tty=False,
+        )
+        == 0
+    )
+    parsed_ips = cli.parse_env_file(tmp_path / ".env")
+    assert parsed_ips["SWITCHLAB_SNMP_PORT"] == "161"
+    assert parsed_ips["SWITCHLAB_COA_PORT"] == "3799"
+
+
+def test_reset_restores_default_compose_and_removes_override(tmp_path: Path) -> None:
+    rec = Recorder()
+    cli.main(["setup-bridge", "--count", "2"], repo_root=tmp_path, runner=rec, is_tty=False)
+    with (tmp_path / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("EXTRA_SETTING=hello\n")
+
+    assert (tmp_path / "compose.multi.override.yaml").exists()
+
+    rc_dry = cli.main(["reset", "--dry-run"], repo_root=tmp_path, runner=rec, is_tty=False)
+    assert rc_dry == 0
+    assert (tmp_path / "compose.multi.override.yaml").exists()
+
+    rc = cli.main(["reset"], repo_root=tmp_path, runner=rec, is_tty=False)
+    assert rc == 0
+    assert not (tmp_path / "compose.multi.override.yaml").exists()
+    parsed = cli.parse_env_file(tmp_path / ".env")
+    assert parsed["COMPOSE_FILE"] == "compose.yaml"
+    assert parsed["EXTRA_SETTING"] == "hello"
+
+
+def test_interactive_zero_arg_first_run_defaults_to_setup_single(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "detect_local_ipv4", lambda: "192.0.2.10")
+    # Menu choice "" -> 1 (Setup)
+    # Mode "" -> 1 (Single switch)
+    # Bind "" -> 192.0.2.10, Port "" -> 8000, Restart "" -> no
+    # Start now "" -> Y
+    _feed_inputs(monkeypatch, ["", "", "", "", "", ""])
+    rec = Recorder()
+    rc = cli.main([], repo_root=tmp_path, runner=rec, is_tty=True)
+    assert rc == 0
+    parsed = cli.parse_env_file(tmp_path / ".env")
+    assert parsed["COMPOSE_FILE"] == "compose.yaml"
+    assert parsed["SWITCHLAB_BIND_ADDRESS"] == "192.0.2.10"
+    assert parsed["SWITCHLAB_HTTP_PORT"] == "8000"
+    assert parsed["SWITCHLAB_RESTART"] == "no"
+    assert rec.calls == [(["docker", "compose", "up", "--build", "-d"], tmp_path)]
+
+
+def test_interactive_configured_menu_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".env").write_text(
+        "COMPOSE_PATH_SEPARATOR=:\n"
+        "COMPOSE_FILE=compose.host.yaml\n"
+        "SWITCHLAB_BIND_ADDRESS=192.0.2.10\n"
+        "SWITCHLAB_HTTP_PORT=8000\n",
+        encoding="utf-8",
+    )
+    menu_checks = [
+        ("1", ["docker", "compose", "up", "-d"]),
+        ("2", ["docker", "compose", "up", "--build", "-d"]),
+        ("3", ["docker", "compose", "stop"]),
+        ("4", ["docker", "compose", "logs", "-f"]),
+        ("5", ["docker", "compose", "ps"]),
+    ]
+    for choice, expected_cmd in menu_checks:
+        _feed_inputs(monkeypatch, [choice])
+        rec = Recorder()
+        rc = cli.main([], repo_root=tmp_path, runner=rec, is_tty=True)
+        assert rc == 0
+        assert rec.calls == [(expected_cmd, tmp_path)]
+        assert "Multi-switch (host)" in capsys.readouterr().out
+
+
+def test_interactive_setup_zero_flag_host_and_bridge_fallthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "detect_local_ipv4", lambda: "192.0.2.10")
+
+    # Zero-flag `setup-host` in a TTY falls through to interactive host prompts
+    _feed_inputs(
+        monkeypatch,
+        [
+            "192.0.2.10",
+            "8000",
+            "unless-stopped",
+            "ens192",
+            "192.0.2.11/24,192.0.2.12/24",
+            "n",  # do not apply host sysctl/IPs
+            "n",  # do not start now
+        ],
+    )
+    rec = Recorder()
+    rc = cli.main(["setup-host"], repo_root=tmp_path, runner=rec, is_tty=True)
+    assert rc == 0
+    assert rec.calls == []
+    assert cli.parse_env_file(tmp_path / ".env")["COMPOSE_FILE"] == "compose.host.yaml"
+
+    # Zero-flag `setup-bridge` in a TTY falls through to interactive bridge prompts
+    _feed_inputs(
+        monkeypatch,
+        [
+            "127.0.0.1",
+            "8000",
+            "no",
+            "192.0.2.11,192.0.2.12",
+            "y",  # start now
+        ],
+    )
+    rec2 = Recorder()
+    rc2 = cli.main(["setup-bridge"], repo_root=tmp_path, runner=rec2, is_tty=True)
+    assert rc2 == 0
+    assert cli.parse_env_file(tmp_path / ".env")["COMPOSE_FILE"] == "compose.yaml:compose.multi.override.yaml"
+    assert (tmp_path / "compose.multi.override.yaml").exists()
+    assert rec2.calls == [(["docker", "compose", "up", "--build", "-d"], tmp_path)]
+
+
+def test_interactive_setup_command_bridge_count_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "detect_local_ipv4", lambda: "127.0.0.1")
+    # Mode 3 (bridge), defaults for bind/port/restart, default "3" switches, don't start
+    _feed_inputs(monkeypatch, ["3", "", "", "", "", "n"])
+    rec = Recorder()
+    rc = cli.main(["setup"], repo_root=tmp_path, runner=rec, is_tty=True)
+    assert rc == 0
+    assert rec.calls == []
+    override_text = (tmp_path / "compose.multi.override.yaml").read_text(encoding="utf-8")
+    ports = _parse_override_ports(override_text)
+    assert len(ports) == 4
+    parsed = cli.parse_env_file(tmp_path / ".env")
+    assert parsed["SWITCHLAB_SNMP_PORT"] == "1161"
+    assert parsed["SWITCHLAB_COA_PORT"] == "13799"
+
+
+def test_shell_and_powershell_wrappers() -> None:
+    sh_path = REPO_ROOT / "switchlab.sh"
+    ps_path = REPO_ROOT / "switchlab.ps1"
+    assert sh_path.exists()
+    assert ps_path.exists()
+    assert os.access(sh_path, os.X_OK)
+
+    check = subprocess.run(["sh", "-n", str(sh_path)], capture_output=True, text=True, check=False)
+    assert check.returncode == 0, check.stderr
+    assert "scripts/switchlab_cli.py" in ps_path.read_text(encoding="utf-8")

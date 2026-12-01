@@ -9,3 +9,4 @@ work/
 *.db*
 *.log
 .env
+compose.multi.override.yaml
