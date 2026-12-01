@@ -21,6 +21,7 @@ from cryptography.fernet import Fernet
 from pydantic import Field, ValidationError, create_model, model_validator
 
 from .engine import CommandError, Engine
+from .csr import generate_csr, validate_csr_parameters
 from .models import Configuration, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Identity, Link, Record, SnmpSettings, Source, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip, initial_configuration
 from .common import fixed_port, require
 from .snmp import SnmpAdapter
@@ -151,6 +152,61 @@ AccountingSettingsWrite = patch_model("AccountingSettingsWrite", AccountingSetti
 DynamicSettingsWrite = patch_model("DynamicSettingsWrite", DynamicSettings, [name for name in DynamicSettings.model_fields if name != "senders"])
 DynamicSenderWrite = patch_model("DynamicSenderWrite", DynamicSender, list(DynamicSender.model_fields))
 RadiusMaterialWrite = patch_model("RadiusMaterialWrite", RadiusMaterial, list(RadiusMaterial.model_fields))
+
+
+class RadiusMaterialCsrCreate(Revision):
+    label: str = Field(min_length=1, max_length=80)
+    common_name: str = Field(min_length=1, max_length=64)
+    key_type: Literal["rsa2048", "rsa3072", "ec256"] = "rsa2048"
+    dns_names: list[str] | str | None = None
+    upn: str | None = Field(default=None, max_length=256)
+    email: str | None = Field(default=None, max_length=254)
+    organization: str | None = Field(default=None, max_length=64)
+    organizational_unit: str | None = Field(default=None, max_length=64)
+    country: str | None = Field(default=None, max_length=2)
+    endpoint_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def valid_csr_request(self):
+        self.label = self.label.strip()
+        if not self.label:
+            raise ValueError("Label is required")
+        params = validate_csr_parameters(
+            common_name=self.common_name,
+            key_type=self.key_type,
+            dns_names=self.dns_names,
+            upn=self.upn,
+            email=self.email,
+            organization=self.organization,
+            organizational_unit=self.organizational_unit,
+            country=self.country,
+        )
+        self.common_name = params.common_name
+        self.dns_names = list(params.dns_names)
+        self.upn = params.upn
+        self.email = params.email
+        self.organization = params.organization
+        self.organizational_unit = params.organizational_unit
+        self.country = params.country
+        if self.endpoint_id is not None:
+            cleaned = self.endpoint_id.strip()
+            self.endpoint_id = cleaned or None
+        return self
+
+
+class RadiusMaterialCompleteCsr(Revision):
+    certificate: str | None = Field(default=None, max_length=262144, repr=False)
+    certificate_der: str | None = Field(default=None, max_length=360000, repr=False)
+
+    @model_validator(mode="after")
+    def one_certificate_source(self):
+        has_pem = bool(self.certificate and self.certificate.strip())
+        has_der = bool(self.certificate_der and self.certificate_der.strip())
+        if has_pem == has_der:
+            raise ValueError("Supply either a PEM certificate or an uploaded DER/PEM certificate file")
+        return self
+
+
 SupplicantPatch = create_model("SupplicantPatch", __base__=Record, **{
     name: (field.annotation | None, None) for name,field in SupplicantProfile.model_fields.items()})
 RadiusTemplateWrite = create_model("RadiusTemplateWrite", __base__=Revision,
@@ -531,7 +587,48 @@ def create_app(store=None, configuration=None):
     mutation("POST", "/radius/servers", RadiusServerWrite, "radius-server-save")
     mutation("DELETE", "/radius/servers/{id}", Revision, "radius-server-delete", lambda d,p: {"id":p["id"]})
     mutation("POST", "/radius/materials", RadiusMaterialWrite, "radius-material-save")
+    mutation("POST", "/radius/materials/{id}/certificate", RadiusMaterialCompleteCsr, "radius-material-complete-csr", lambda d, p: {"id": p["id"], **d})
     mutation("DELETE", "/radius/materials/{id}", Revision, "radius-material-delete", lambda d,p: {"id":p["id"]})
+
+    route_permissions.add("POST", "/api/v1/radius/materials/csr", ACTION_PERMISSIONS["radius-material-csr"])
+    @app.post("/api/v1/radius/materials/csr", tags=["radius"])
+    async def create_radius_material_csr(request: Request, body: RadiusMaterialCsrCreate):
+        topology = app.state.topology
+        switch_id = request.query_params.get("switch_id") or Topology.PRIMARY
+        topology.get_engine(switch_id)
+        params = validate_csr_parameters(
+            common_name=body.common_name,
+            key_type=body.key_type,
+            dns_names=body.dns_names,
+            upn=body.upn,
+            email=body.email,
+            organization=body.organization,
+            organizational_unit=body.organizational_unit,
+            country=body.country,
+        )
+        generated = await asyncio.to_thread(generate_csr, params)
+        payload = {
+            "label": body.label,
+            "private_key": generated.private_key_pem,
+            "csr": generated.csr_pem,
+            "csr_subject": generated.subject,
+            "key_type": generated.key_type,
+            "endpoint_id": body.endpoint_id,
+        }
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["radius-material-csr"])
+            eng = topology.get_engine(switch_id)
+            adapter = topology.get_adapter(switch_id)
+            result = await eng.execute(
+                "radius-material-csr",
+                payload,
+                body.expected_revision,
+                request.headers.get("idempotency-key"),
+                body.expected_configuration_revision,
+            )
+            await adapter._reconcile()
+            await eng.dynamic.reconcile()
+        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
     mutation("POST", "/radius/templates", RadiusTemplateWrite, "radius-template-save")
     mutation("DELETE", "/radius/templates/{id}", Revision, "radius-template-delete", lambda d,p: {"id":p["id"]})
     mutation("POST", "/endpoints/{id}/supplicant", SourceSupplicantWrite, "source-supplicant-save", lambda d,p: {"id":p["id"], **d})

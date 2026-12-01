@@ -108,6 +108,13 @@ def compose_configuration(lab, startup, *, legacy=False):
             if isinstance(credential, dict):
                 credential.setdefault("auth_protocol", "sha256")
                 credential.setdefault("priv_protocol", "aes128")
+    if isinstance(raw.get("radius"), dict) and isinstance(raw["radius"].get("materials"), dict):
+        for material in raw["radius"]["materials"].values():
+            if isinstance(material, dict):
+                material.setdefault("csr", None)
+                material.setdefault("csr_subject", None)
+                material.setdefault("key_type", None)
+                material.setdefault("endpoint_id", None)
     cfg = Configuration.model_validate(raw)
     _complete_shape(raw, cfg.model_dump(mode="json"))
     return cfg

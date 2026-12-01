@@ -180,6 +180,7 @@ def main(argv=None):
                            SWITCHLAB_TEST_URL=url, SWITCHLAB_TEST_PASSWORD="synthetic-fixture",
                            SWITCHLAB_TEST_COVERAGE=args.mode, SWITCHLAB_TEST_RADIUS_CA_FILE=str(directory / "ca.pem"),
                            SWITCHLAB_TEST_RADIUS_KEY_FILE=str(directory / "client.key"),
+                           SWITCHLAB_TEST_PYTHON=sys.executable,
                            SWITCHLAB_TEST_SCREENSHOTS=str(output) if output else "0")
         if args.mode == "full":
             browser_env["SWITCHLAB_TEST_EVENT_FIXTURE"] = str(directory / "events.json")

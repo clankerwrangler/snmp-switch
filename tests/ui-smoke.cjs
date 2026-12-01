@@ -1445,6 +1445,7 @@ const path = require('node:path');
   await require('./browser/quick-setup.cjs')({page});
   await require('./browser/topology.cjs')({page,screenshot});
   await require('./browser/ux-polish.cjs')({page,screenshot});
+  await require('./browser/csr.cjs')({page,screenshot});
   if(errors.length)throw new Error(errors.join('\n'));
   } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exit(1);});

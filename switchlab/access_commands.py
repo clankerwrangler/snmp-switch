@@ -10,6 +10,7 @@ from dataclasses import replace
 
 from .access_state import AccessSession
 from .common import event_resource_label, require
+from .csr import parse_signed_certificate_bundle, verify_certificate_matches_key
 from .models import (AccountingOptions, DynamicOptions, DynamicSender, RadiusMaterial, RadiusOptions, RadiusServer,
                      SupplicantProfile, SupplicantTemplate, check_collection_limit, uid, update_options)
 from .radius import AccessResult, RadiusError, access_attributes, authorization
@@ -19,7 +20,8 @@ ACCESS_ACTIONS = frozenset({
     "accounting-settings", "accounting-target-save", "accounting-target-delete",
     "accounting-prune", "accounting-event", "accounting-result", "radius-shutdown",
     "radius-settings", "radius-server-save", "radius-server-delete",
-    "radius-material-save", "radius-template-save", "radius-material-delete", "radius-template-delete",
+    "radius-material-save", "radius-material-csr", "radius-material-complete-csr",
+    "radius-template-save", "radius-material-delete", "radius-template-delete",
     "source-supplicant-save", "source-authentication", "radius-session-action",
     "radius-begin", "radius-discover", "radius-pae-events", "radius-result",
 })
@@ -163,6 +165,53 @@ def apply_access(engine, s, action, d):
         cfg.radius.servers = [value for value in cfg.radius.servers if value.id != d["id"]]
         s.event(action, resource_id=d["id"], resource_label=event_resource_label(server))
         return
+    if action == "radius-material-csr":
+        fields = dict(d)
+        record = RadiusMaterial.model_validate({**fields, "kind": "client", "certificate": None})
+        cfg.radius.materials[record.id] = record
+        check_collection_limit(cfg.radius, "materials", ("radius", "materials"))
+        endpoint_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in cfg.endpoints else {}
+        s.event(action, resource_id=record.id, resource_label=event_resource_label(record), **endpoint_extra)
+        return {
+            "id": record.id,
+            "label": record.label,
+            "kind": record.kind,
+            "status": "pending_csr",
+            "csr": record.csr,
+            "subject": record.csr_subject,
+            "csr_subject": record.csr_subject,
+            "key_type": record.key_type,
+            "endpoint_id": record.endpoint_id,
+        }
+    if action == "radius-material-complete-csr":
+        previous = get(cfg.radius.materials, d["id"])
+        require(previous.kind == "client", "Only client certificates or pending CSRs can import a signed certificate", 422)
+        require(bool(previous.private_key), "No stored private key for this record", 422)
+        try:
+            normalized_pem, certs = parse_signed_certificate_bundle(
+                certificate=d.get("certificate"),
+                certificate_der=d.get("certificate_der"),
+            )
+        except ValueError as exc:
+            require(False, str(exc), 422)
+        try:
+            matched = verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password)
+        except Exception:
+            require(False, "Stored private key could not be loaded", 422)
+        require(matched, "Certificate public key does not match the stored private key", 422)
+        record = RadiusMaterial.model_validate({**previous.model_dump(), "certificate": normalized_pem, "csr": None})
+        cfg.radius.materials[record.id] = record
+        endpoint_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in cfg.endpoints else {}
+        s.event(action, resource_id=record.id, resource_label=event_resource_label(record), **endpoint_extra)
+        return {
+            "id": record.id,
+            "label": record.label,
+            "kind": record.kind,
+            "status": "ready",
+            "subject": certs[0].subject.rfc4514_string(),
+            "chain_length": len(certs),
+            "endpoint_id": record.endpoint_id,
+        }
     if action in ("radius-material-save", "radius-template-save"):
         fields = dict(d)
         collection = cfg.radius.materials if action == "radius-material-save" else cfg.radius.templates
@@ -172,6 +221,8 @@ def apply_access(engine, s, action, d):
                 for name in ("certificate", "private_key", "key_password"):
                     if fields.get(name) == "":
                         fields.pop(name)
+                if fields.get("certificate") and "csr" not in fields:
+                    fields["csr"] = None
             record = RadiusMaterial.model_validate({**(previous.model_dump() if previous else {}), **fields})
         else:
             if "profile" in fields:
@@ -183,7 +234,7 @@ def apply_access(engine, s, action, d):
         check_collection_limit(cfg.radius, family, ("radius", family))
         if family == "templates":
             cfg.check_profile(record.profile)
-        elif previous is not None and previous.kind != record.kind:
+        elif previous is not None and (previous.kind != record.kind or bool(previous.certificate) != bool(record.certificate)):
             cfg.check_material_dependents(record.id)
         s.event(action, resource_id=record.id, resource_label=event_resource_label(record))
         return {"id": record.id}

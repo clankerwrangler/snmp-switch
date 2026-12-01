@@ -725,6 +725,8 @@ class Engine:
         for material in data["radius"]["materials"].values():
             for name in ("certificate", "private_key", "key_password"):
                 material["has_" + name] = bool(material.pop(name))
+            material["has_csr"] = bool(material.get("csr"))
+            material["status"] = "pending_csr" if (material["kind"] == "client" and not material["has_certificate"] and material["has_csr"]) else "ready"
         profiles = [t["profile"] for t in data["radius"]["templates"].values()] + [src["supplicant"] for e in data["endpoints"].values() for src in e["sources"] if src["supplicant"] is not None]
         for profile in profiles:
             profile["has_password"] = bool(profile.pop("password"))

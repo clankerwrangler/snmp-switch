@@ -74,7 +74,8 @@ const endpointIcon=(e:Pick<Endpoint,'name'|'metadata'|'active'>,size:'sm'|'md'='
 const can=(permission:string)=>ready&&permissions.has(permission);
 const readActions=new Set(['nav','select-port','select-switch','event-port','event-client','event-endpoint','event-latest','event-next','event-previous']);
 const simulationActions=new Set(['pause','resume','advance1','advance','cancel-advance']);
-function actionAllowed(action:string){return action==='logout'?ready:can(action==='export'?'scenario:export':readActions.has(action)?'state:read':action==='viewer-access'?'security:write':simulationActions.has(action)?'simulation:write':'configuration:write');}
+const securityActions=new Set(['viewer-access','radius-material-csr','radius-material-complete-csr']);
+function actionAllowed(action:string){return action==='logout'?ready:can(action==='export'?'scenario:export':readActions.has(action)?'state:read':securityActions.has(action)?'security:write':simulationActions.has(action)?'simulation:write':'configuration:write');}
 const disconnecting=new Set<string>();
 let lastShellTemplate='',pointerState:'idle'|'down'|'settling'='idle',pointerReleaseTimer:number|undefined,deferredRender=false,toastTimer:number|undefined;
 function resetPointerTracking(){clearTimeout(pointerReleaseTimer);pointerReleaseTimer=undefined;pointerState='idle';deferredRender=false;}
@@ -135,7 +136,7 @@ function scopedPath(path:string){
 }
 async function api(path:string,method='GET',data?:unknown){
   if(method!=='GET'&&!path.startsWith('/auth/')){
-    const permission=path.startsWith('/management/')?'security:write':path.startsWith('/clock/')?'simulation:write':'configuration:write';
+    const permission=path.startsWith('/management/')||path.startsWith('/radius/materials/')?'security:write':path.startsWith('/clock/')?'simulation:write':'configuration:write';
     if(!can(permission))throw Error('Your session does not allow this change.');
   }
   const epoch=sessionEpoch,response=await fetch('/api/v1'+scopedPath(path),{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:data===undefined?undefined:JSON.stringify(data)});
@@ -168,16 +169,16 @@ async function write(path:string,method:string,data:any={},revision?:number){
 }
 function dismissForm(){const f=dialog.querySelector('form');dialog.close();f?.reset();dialog.replaceChildren();}
 type FormCommit=(path:string,method:string,data?:any,expectedRevision?:number)=>Promise<any>;
-function form(title:string,content:string,save:(f:HTMLFormElement,commit:FormCommit,submitter:HTMLElement|null)=>Promise<void|string>,label='Apply',revision=state.configuration_revision){
+function form(title:string,content:string,save:(f:HTMLFormElement,commit:FormCommit,submitter:HTMLElement|null)=>Promise<void|string>,label='Apply',revision=state.configuration_revision,onCancel:()=>void=dismissForm){
   if(!can('configuration:write')&&!can('simulation:write')&&!can('security:write'))throw Error('Your session does not allow this change.');
   const epoch=sessionEpoch;
   dialog.innerHTML=`<form><div class="dialog-head"><h2>${title}</h2><button type="button" class="close" aria-label="Close dialog">×</button></div><div class="dialog-body">${content}</div><p class="form-error" role="alert"></p><footer><button type="button" class="cancel">Cancel</button><button class="primary" type="submit">${label}</button></footer></form>`;
-  dialog.querySelector('.close')!.addEventListener('click',dismissForm);dialog.querySelector('.cancel')!.addEventListener('click',dismissForm);dialog.oncancel=e=>{e.preventDefault();dismissForm();};
+  dialog.querySelector('.close')!.addEventListener('click',onCancel);dialog.querySelector('.cancel')!.addEventListener('click',onCancel);dialog.oncancel=e=>{e.preventDefault();onCancel();};
   dialog.querySelector('form')!.onsubmit=async e=>{e.preventDefault();const f=e.currentTarget as HTMLFormElement;const submits=[...f.querySelectorAll<HTMLButtonElement>('[type=submit]')];if(submits.some(button=>button.disabled))return;submits.forEach(button=>button.disabled=true);
     const current=()=>ready&&epoch===sessionEpoch&&dialog.open&&dialog.contains(f);
     const commit:FormCommit=async(path,method,data,expectedRevision=revision)=>{if(current()){const result=await write(path,method,data,expectedRevision);if(current())return result;}};
     try{if(!current())return;const message=await save(f,commit,e.submitter);if(current()){dismissForm();render();toast(message??(label.startsWith('Save')?'Changes saved':'Changes applied'));}}catch(err){if(current())f.querySelector('.form-error')!.textContent=(err as Error).message;}finally{submits.forEach(button=>button.disabled=false);}};
-  const currentForm=dialog.querySelector('form')!;dialog.addEventListener('close',()=>{if(!dialog.open&&dialog.contains(currentForm)){currentForm.reset();dialog.replaceChildren();}},{once:true});dialog.showModal();
+  const currentForm=dialog.querySelector('form')!;dialog.addEventListener('close',()=>{if(!dialog.open&&dialog.contains(currentForm)){currentForm.reset();dialog.replaceChildren();}},{once:true});if(!dialog.open)dialog.showModal();
 }
 const data=(f:HTMLFormElement)=>Object.fromEntries(new FormData(f));
 
@@ -361,7 +362,7 @@ function portDetails(p:Port){
   const quickBar=`<div class="port-quick-bar"><div class="port-quick-status">${statusPill}${p.forced_down?pill('Forced link fault','amber'):''}${!p.admin_up?pill('Admin down'):''}</div><div class="actions">${button(p.admin_up?'Admin down':'Admin up','port-toggle-admin',p.id)}${button(p.forced_down?'Clear link fault':'Force link fault','port-toggle-fault',p.id,p.forced_down?'primary':'')}</div></div>`;
   const linkSection=p.link
     ? `<section class="port-attachments"><div class="subsection-head"><h3>Inter-switch link</h3><div class="actions">${button('Edit link','edit-link',p.link.link_id)}${button('Disconnect link','delete-link',p.link.link_id,'danger')}</div></div><div class="attached"><div class="ep-identity">${kindIcon('switch')}<div class="ep-identity-text"><b>${esc(p.link.peer_switch_name)} · ${esc(p.link.peer_port_name)}</b><small>${p.link.speed_mbps} Mbps · STP ${esc(p.link.stp_state)}${p.link.lldp_neighbor?` · LLDP: ${esc(p.link.lldp_neighbor.sys_name)} (${esc(p.link.lldp_neighbor.chassis_mac)})`:' · No LLDP neighbor'}</small></div></div><div>${pill(p.link.stp_state==='forwarding'?'Forwarding':p.link.stp_state==='blocking'?'STP blocked':'Down',p.link.stp_state==='forwarding'?'green':p.link.stp_state==='blocking'?'amber':'')}</div></div></section>`
-    : `<section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3><div class="actions">${button('+ Attach endpoint','attach-port',p.id)}</div></div>${p.attachments.map(id=>{const ep=state.endpoints[id];return `<div class="attached"><div class="ep-identity">${endpointIcon(ep)}<div class="ep-identity-text"><b>${esc(ep.name)}</b><small>${ep.sources.length} traffic source${ep.sources.length===1?'':'s'} · ${ep.active?'Traffic enabled':'Traffic disabled'}</small></div></div><div>${button('Edit','edit-endpoint',id)}${button('Supplicant profiles','supplicants',id)}<button data-action="detach" data-id="${esc(id)}" aria-label="Disconnect ${esc(ep.name)}" ${disconnecting.has(id)?'disabled':''}>Disconnect</button></div></div>`;}).join('')||'<p class="muted">No endpoint attached.</p>'}</section>`;
+    : `<section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3><div class="actions">${button('+ Attach endpoint','attach-port',p.id)}</div></div>${p.attachments.map(id=>{const ep=state.endpoints[id];const pendingCsrs=endpointPendingCsrs(id);return `<div class="attached"><div class="ep-identity">${endpointIcon(ep)}<div class="ep-identity-text"><div class="ep-title-row"><b>${esc(ep.name)}</b>${pendingCsrs.length?` ${pill('CSR pending','amber')}`:''}</div><small>${ep.sources.length} traffic source${ep.sources.length===1?'':'s'} · ${ep.active?'Traffic enabled':'Traffic disabled'}</small></div></div><div>${button('Edit','edit-endpoint',id)}${button('Supplicant profiles','supplicants',id)}${pendingCsrs.length?button('Import cert','radius-material-complete-csr',pendingCsrs[0].id):''}${button('Generate CSR','radius-material-csr',id)}<button data-action="detach" data-id="${esc(id)}" aria-label="Disconnect ${esc(ep.name)}" ${disconnecting.has(id)?'disabled':''}>Disconnect</button></div></div>`;}).join('')||'<p class="muted">No endpoint attached.</p>'}</section>`;
   return `<section class="card port-detail" aria-label="Selected port details"><div class="card-head port-heading"><div><div class="eyebrow">PORT ${String(p.bridge_port).padStart(2,'0')}</div><h2>${esc(p.name)}</h2><div class="port-meta">ifIndex ${p.if_index} · ${formatSpeed(p.speed)} · ${p.learned_count} learned MAC address${p.learned_count===1?'':'es'}</div></div><div class="actions">${pill(p.operational_up?'Link up':'Link down',p.operational_up?'green':'')}${button('Configure port','edit-port',p.id)}${button('Delete port','delete-port',p.id,'danger')}</div></div><div class="detail-body">${quickBar}<div class="port-properties"><section class="port-fact-group"><h3>Link</h3><dl>${fact('Admin / carrier',`${p.admin_up?'Enabled':'Disabled'} / ${p.carrier?'Present':'Absent'}`)}${fact('Mode',p.link?'Inter-switch link':p.mode)}${p.mode==='shared'&&!p.link?fact('Shared link partner',p.shared_partner?'Present':'Absent'):''}${fact('Forced link fault',p.forced_down?'Active':'Off')}${fact('LLDP mode',state.switch.lldp_enabled?p.lldp_mode:'disabled (switch LLDP off)')}</dl></section><section class="port-fact-group"><h3>Configured VLANs</h3><dl>${fact('Port VLAN ID (PVID)',p.pvid)}${fact('Allowed VLANs (configured)',p.admitted.join(', '))}${fact('Untagged VLANs',p.untagged.join(', ')||'—')}${fact('Forbidden VLANs',p.forbidden.join(', ')||'—')}</dl></section></div>${linkSection}<section class="port-authentication">${authenticationDetail(p)}</section></div></section>`;
 }
 function topologyDiagram(){
@@ -445,7 +446,7 @@ function authenticationDetail(p:Port){
   }).join('')}</tbody></table></div>`:'<p class="muted">No client sources on this port.</p>'}`;
 }
 function sourceConditions(e:Endpoint,sessionByPortMac:Map<string,AuthSession>,firstSessionByPort:Map<string,AuthSession>,portSets:Map<string,{admitted:Set<number>;forbidden:Set<number>}>){const pid=state.attachments[e.id];if(!pid)return '';const p=state.ports[pid];const sets=portSets.get(pid)!;const invalid=e.sources.filter(s=>{const session=p.authentication.control==='auto'?(sessionByPortMac.get(`${pid}\0${s.mac}`)??(p.authentication.host_mode==='multi-host'?firstSessionByPort.get(pid):undefined)):undefined;const vid=session?.vid??(s.tag==='untagged'?p.pvid:s.tag);return !state.vlans[String(vid)]||sets.forbidden.has(vid)||(session?s.tag!=='untagged'&&s.tag!==vid:!sets.admitted.has(vid));});return invalid.length?pill(`${invalid.length} rejected VLAN source${invalid.length>1?'s':''}`,'amber'):'';}
-function endpoints(){const all=values(state.endpoints),needle=search.toLowerCase(),eps=needle?all.filter(e=>`${e.name} ${e.sources.map(s=>s.mac).join(' ')}`.toLowerCase().includes(needle)):all;const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>();for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}const portSets=new Map(values(state.ports).map(p=>[p.id,{admitted:new Set(p.admitted),forbidden:new Set(p.forbidden)}]));return `<section class="card"><div class="card-head"><div><h2>Endpoint library <span class="count">${all.length}</span></h2></div><div class="actions"><input id="search" placeholder="Search name or MAC…" aria-label="Search endpoints" value="${esc(search)}">${button('+ New endpoint','new-endpoint','','primary')}</div></div>${eps.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Source MAC addresses</th><th>Activity</th><th>Attachment</th><th></th></tr></thead><tbody>${eps.map(e=>`<tr><td><div class="ep-identity">${endpointIcon(e,'sm')}<b>${esc(e.name)}</b></div></td><td>${e.sources.slice(0,3).map(s=>`<div class="source-line"><code>${esc(s.mac)}</code>${pill(s.tag==='untagged'?'untagged':`VLAN ${s.tag}`)}</div>`).join('')||'<span class="muted">No sources</span>'}${e.sources.length>3?`<small>+${e.sources.length-3} more sources</small>`:''}${sourceConditions(e,sessionByPortMac,firstSessionByPort,portSets)}</td><td>${pill(e.active?'Traffic enabled':'Traffic disabled',e.active?'green':'')}</td><td>${can('configuration:write')?(state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'attachment',e.id,'text-button'):button('Attach →','attachment',e.id,'text-button')):state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'event-port',state.attachments[e.id],'text-button'):'Disconnected'}</td><td class="row-actions">${button('Edit','edit-endpoint',e.id)}${button('Supplicant profiles','supplicants',e.id)}${button('Clone','clone',e.id)}${button('×','delete-endpoint',e.id,'danger')}</td></tr>`).join('')}</tbody></table></div>`:blank('No endpoints','Create an endpoint with a MAC source, then attach it to a port.',button('+ Create endpoint','new-endpoint','','primary'))}</section>`;}
+function endpoints(){const all=values(state.endpoints),needle=search.toLowerCase(),eps=needle?all.filter(e=>`${e.name} ${e.sources.map(s=>s.mac).join(' ')}`.toLowerCase().includes(needle)):all;const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>();for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}const portSets=new Map(values(state.ports).map(p=>[p.id,{admitted:new Set(p.admitted),forbidden:new Set(p.forbidden)}]));return `<section class="card"><div class="card-head"><div><h2>Endpoint library <span class="count">${all.length}</span></h2></div><div class="actions"><input id="search" placeholder="Search name or MAC…" aria-label="Search endpoints" value="${esc(search)}">${button('+ New endpoint','new-endpoint','','primary')}</div></div>${eps.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Source MAC addresses</th><th>Activity</th><th>Attachment</th><th></th></tr></thead><tbody>${eps.map(e=>{const pendingCsrs=endpointPendingCsrs(e.id);return `<tr><td><div class="ep-identity">${endpointIcon(e,'sm')}<div class="ep-title-row"><b>${esc(e.name)}</b>${pendingCsrs.length?` ${pill('CSR pending','amber')}`:''}</div></div></td><td>${e.sources.slice(0,3).map(s=>`<div class="source-line"><code>${esc(s.mac)}</code>${pill(s.tag==='untagged'?'untagged':`VLAN ${s.tag}`)}</div>`).join('')||'<span class="muted">No sources</span>'}${e.sources.length>3?`<small>+${e.sources.length-3} more sources</small>`:''}${sourceConditions(e,sessionByPortMac,firstSessionByPort,portSets)}</td><td>${pill(e.active?'Traffic enabled':'Traffic disabled',e.active?'green':'')}</td><td>${can('configuration:write')?(state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'attachment',e.id,'text-button'):button('Attach →','attachment',e.id,'text-button')):state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'event-port',state.attachments[e.id],'text-button'):'Disconnected'}</td><td class="row-actions">${button('Edit','edit-endpoint',e.id)}${button('Supplicant profiles','supplicants',e.id)}${pendingCsrs.length?button('Import cert','radius-material-complete-csr',pendingCsrs[0].id):''}${button('Generate CSR','radius-material-csr',e.id)}${button('Clone','clone',e.id)}${button('×','delete-endpoint',e.id,'danger')}</td></tr>`;}).join('')}</tbody></table></div>`:blank('No endpoints','Create an endpoint with a MAC source, then attach it to a port.',button('+ Create endpoint','new-endpoint','','primary'))}</section>`;}
 function vlans(){const admitted=new Map<number,number[]>(),untagged=new Map<number,number[]>(),forbidden=new Map<number,number[]>(),learned=new Map<number,number>();for(const p of values(state.ports)){for(const vid of p.admitted){const a=admitted.get(vid);if(a)a.push(p.bridge_port);else admitted.set(vid,[p.bridge_port]);}for(const vid of p.untagged){const a=untagged.get(vid);if(a)a.push(p.bridge_port);else untagged.set(vid,[p.bridge_port]);}for(const vid of p.forbidden){const a=forbidden.get(vid);if(a)a.push(p.bridge_port);else forbidden.set(vid,[p.bridge_port]);}}for(const r of state.fdb)learned.set(r.vid,(learned.get(r.vid)??0)+1);return `<section class="card"><div class="card-head"><div><h2>VLAN inventory</h2></div>${button('+ Add VLAN','new-vlan','','primary')}</div><div class="table-wrap"><table><thead><tr><th>VLAN</th><th>Name</th><th>FDB ID</th><th>Member ports (configured)</th><th>Untagged ports</th><th>Forbidden ports</th><th>Learned</th><th></th></tr></thead><tbody>${values(state.vlans).sort((a,b)=>a.vid-b.vid).map(v=>`<tr><td>${pill(String(v.vid),v.vid===1?'green':'')}</td><td><b>${esc(v.name)}</b>${v.vid===1?'<small>Permanent default</small>':''}</td><td><code>${v.fdb_id}</code></td><td>${admitted.get(v.vid)?.join(', ')||'—'}</td><td>${untagged.get(v.vid)?.join(', ')||'—'}</td><td>${forbidden.get(v.vid)?.join(', ')||'—'}</td><td>${learned.get(v.vid)??0}</td><td class="row-actions">${button('Rename','edit-vlan',String(v.vid))}${v.vid!==1?button('Delete','delete-vlan',String(v.vid),'danger'):''}</td></tr>`).join('')}</tbody></table></div></section>`;}
 function fdb(){return `<section class="card"><div class="card-head"><div><h2>MAC address table <span class="count">${state.fdb.length}</span></h2><p>Aging ${state.switch.aging_seconds}s · BRIDGE-MIB VLAN ${state.switch.legacy_vlan}</p></div>${button('Clear dynamic MAC entries…','clear')}</div>${state.fdb.length?`<div class="table-wrap"><table><thead><tr><th>MAC address</th><th>VID</th><th>FDB ID</th><th>Bridge port</th><th>ifIndex</th><th>Last observed</th><th>Expires in</th></tr></thead><tbody>${[...state.fdb].sort((a,b)=>a.vid-b.vid||a.mac.localeCompare(b.mac)).map(r=>`<tr><td><code>${esc(r.mac)}</code></td><td>${pill(String(r.vid))}</td><td>${r.fdb_id}</td><td>${r.bridge_port}</td><td>${r.if_index}</td><td><code>${duration(r.last_seen_ms)}</code></td><td><code>${(r.remaining_ms/1000).toFixed(1)}s</code></td></tr>`).join('')}</tbody></table></div>`:blank('No learned MAC addresses','Attach an active endpoint to an up port to begin learning.',button('Open endpoint library →','nav','endpoints','primary'))}</section>`;}
 type HistoryEvent = {id:number;kind:string;simulation_ms:number;revision?:number;uptime?:number;[key:string]:any};
@@ -477,6 +478,7 @@ const eventNames:Record<string,string>={
   'authentication-logoff':'Client logged off','pae-initialize':'Port authentication initialized','pae-reauthenticate':'Reauthentication requested',
   'dynamic-coa':'Authorization changed','accounting':'RADIUS accounting','accounting-warning':'Accounting warning',
   'notification':'Trap delivery','coldStart':'coldStart notification','source-supplicant-save':'Supplicant profile saved',
+  'radius-material-csr':'Client CSR generated','radius-material-complete-csr':'Signed certificate imported',
   'radius-settings':'RADIUS settings applied','snmp-settings':'SNMP settings applied',
 };
 function eventSummary(e:HistoryEvent){if(e.kind==='attach'&&e.before_port_id&&e.after_port_id&&e.before_port_id!==e.after_port_id)return 'Endpoint moved';return eventNames[e.kind]??e.kind.replaceAll('-',' ');}
@@ -487,7 +489,7 @@ function eventEndpoint(e:HistoryEvent){if(e.endpoint_name!==undefined)return e.e
 function eventDestination(e:HistoryEvent){if(e.destination!==undefined)return e.destination;const target=state.targets[e.target_id];return target?`${destinationLabel(target)} (current)`:'Destination unavailable';}
 function eventServer(e:HistoryEvent){if(e.server_label!==undefined)return e.server_label;const server=state.radius.accounting.targets.find((target:any)=>target.id===e.target_id);return server?`${server.label} (current)`:'Server unavailable';}
 function eventResource(e:HistoryEvent){
-  const kind=e.kind.replace(/-(save|delete)$/,'');
+  const kind=e.kind.replace(/-(save|delete|csr|complete-csr)$/,'');
   const resources:Record<string,[string,any]>={
     credential:['Credential',state.credentials[e.resource_id]],group:['Group',state.groups[e.resource_id]],view:['View',state.views[e.resource_id]],target:['Destination',state.targets[e.resource_id]],
     'radius-server':['Authentication server',state.radius.servers.find((s:any)=>s.id===e.resource_id)],
@@ -670,15 +672,61 @@ function fixedPortField(service:'snmp'|'coa',port:number,variable:string){const 
 function editDynamicSender(id?:string){const s=state.radius.dynamic_authorization.senders.find((s:any)=>s.id===id);form(s?'Edit dynamic authorization client':'Add dynamic authorization client',`${input('Label','label',s?.label??'','text','required maxlength="80"')}${input('Client IP address','address',s?.address??'','text','required')}${input('Shared secret','secret','','password',s?'placeholder="Leave blank to keep saved"':'required')}${check('Enabled','enabled',s?.enabled??true)}`,async (f,commit)=>{const d=data(f);await commit('/radius/dynamic/senders','POST',{...(id?{id}:{}),label:d.label,address:d.address,secret:d.secret,enabled:!!d.enabled});});}
 function editRadiusSettings(){const r=state.radius;form('RADIUS authentication settings',`<div class="form-grid">${input('NAS-Identifier','nas_identifier',r.nas_identifier??'','text','placeholder="Defaults to switch name"')}${input('NAS-IP-Address','nas_ip_address',r.nas_ip_address??'','text','placeholder="Optional IPv4"')}${input('RADIUS response timeout (real seconds)','response_timeout_seconds',r.response_timeout_seconds,'number','min="1" max="60"')}${input('Attempts per server','attempts',r.attempts,'number','min="1" max="10"')}${input('EAP authentication timeout (real seconds)','exchange_timeout_seconds',r.exchange_timeout_seconds,'number','min="1" max="60"')}${input('Authentication retry delay (simulation seconds)','failed_cycle_retry_seconds',r.failed_cycle_retry_seconds,'number','min="1" max="86400"')}${input('Supplicant discovery timeout (simulation seconds)','discovery_seconds',r.discovery_seconds,'number','min="1" max="3600"')}${input('Periodic reauthentication (simulation seconds, 0 = off)','reauthentication_seconds',r.reauthentication_seconds,'number','min="0" max="1000000"')}${input('Local idle timeout (simulation seconds, 0 = off)','inactivity_seconds',r.inactivity_seconds,'number','min="0" max="1000000"')}${select('MAB username/password case','mab_case',opt('lower','Lowercase',r.mab_case==='lower')+opt('upper','Uppercase',r.mab_case==='upper'))}${select('MAB username/password separator','mab_separator',opt('','None',r.mab_separator==='')+opt(':','Colon',r.mab_separator===':')+opt('-','Hyphen',r.mab_separator==='-'))}${select('Station ID case','station_case',opt('lower','Lowercase',r.station_case==='lower')+opt('upper','Uppercase',r.station_case==='upper'))}${select('Station ID separator','station_separator',opt('','None',r.station_separator==='')+opt(':','Colon',r.station_separator===':')+opt('-','Hyphen',r.station_separator==='-'))}</div>`,async (f,commit)=>{const d=data(f),body:any={};for(const k of ['response_timeout_seconds','attempts','exchange_timeout_seconds','failed_cycle_retry_seconds','discovery_seconds','reauthentication_seconds','inactivity_seconds'])body[k]=Number(d[k]);for(const k of ['mab_case','mab_separator','station_case','station_separator'])body[k]=d[k];body.nas_identifier=d.nas_identifier===''?null:d.nas_identifier;body.nas_ip_address=d.nas_ip_address===''?null:d.nas_ip_address;await commit('/radius/settings','PATCH',body);});}
 function editRadiusServer(id?:string,accounting=false){const r=state.radius,list=accounting?r.accounting.targets:r.servers,s=list.find((s:any)=>s.id===id);form(s?(accounting?'Edit accounting server':'Edit authentication server'):(accounting?'Add accounting server':'Add authentication server'),`<div class="form-grid">${input('Label','label',s?.label??'','text','required maxlength="80"')}${input('Server IP address','address',s?.address??'','text','required')}${input('UDP port','port',s?.port??(accounting?1813:1812),'number','min="1" max="65535" required')}${input('Local source IP','source_address',s?.source_address??'','text','placeholder="Auto"')}${input('Shared secret','secret','','password',s?'placeholder="Leave blank to keep saved"':'required')}${input('Position in ordered list','position',s?list.findIndex((v:any)=>v.id===id)+1:list.length+1,'number','min="1" max="16"')}</div>${check('Enabled','enabled',s?.enabled??true)}<p class="hint">In Docker bridge mode, the local source IP must exist inside the container.</p>`,async (f,commit)=>{const d=data(f);await commit(accounting?'/radius/accounting/targets':'/radius/servers','POST',{...(id?{id}:{}),label:d.label,address:d.address,port:Number(d.port),source_address:d.source_address===''?null:d.source_address,secret:d.secret,enabled:!!d.enabled,position:Number(d.position)-1});});}
+type CsrReturnTarget =
+  | {kind:'supplicant';eid:string;sid:string;templateId:string;restart:boolean;draft:any}
+  | {kind:'template';tid?:string;label:string;draft:any};
+function keyTypeLabel(keyType?:string|null){return ({rsa2048:'RSA 2048',rsa3072:'RSA 3072',ec256:'ECDSA P-256'} as Record<string,string>)[keyType??'']??'';}
+function isPendingCsr(m:any){return m?.kind==='client'&&!m.has_certificate&&!!m.has_csr;}
+function isSignedClientCert(m:any){return m?.kind==='client'&&!!m.has_certificate;}
+function endpointPendingCsrs(eid:string){return values<any>(state?.radius?.materials??{}).filter(m=>isPendingCsr(m)&&m.endpoint_id===eid);}
+function csrMetaSummary(m:any){
+  const parts:string[]=[];
+  if(m.csr_subject)parts.push(m.csr_subject);
+  const kt=keyTypeLabel(m.key_type);
+  if(kt)parts.push(kt);
+  const ep=m.endpoint_id?state.endpoints[m.endpoint_id]:undefined;
+  if(ep)parts.push(ep.name);
+  return parts.join(' · ')||'Pending client CSR';
+}
+function csrFilename(label:string){
+  const slug=label.toLowerCase().replace(/[^a-z0-9._-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,64);
+  return `${slug||'client'}.csr`;
+}
+function downloadCsr(csrPem:string,label:string){
+  const url=URL.createObjectURL(new Blob([csrPem],{type:'application/pkcs10'}));
+  const link=document.createElement('a');
+  link.href=url;link.download=csrFilename(label);link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function bytesToBase64(bytes:Uint8Array){
+  let binary='';
+  for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+  return btoa(binary);
+}
+async function signedCertPayload(draft:File|string):Promise<{certificate?:string;certificate_der?:string}>{
+  if(typeof draft==='string')return {certificate:draft};
+  const bytes=new Uint8Array(await draft.arrayBuffer());
+  if(!bytes.length)throw Error('Certificate file is empty.');
+  if(bytes.length>262144)throw Error('Certificate file exceeds its 256 KiB limit.');
+  try{
+    const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+    if(text.includes('-----BEGIN CERTIFICATE-----'))return {certificate:text};
+  }catch{/* binary DER */}
+  return {certificate_der:bytesToBase64(bytes)};
+}
 function materialUsage(id:string){return {templates:values<any>(state.radius.templates).filter(t=>t.profile.trust_id===id||t.profile.client_identity_id===id).length,copies:values(state.endpoints).flatMap(e=>e.sources).filter(s=>s.supplicant?.trust_id===id||s.supplicant?.client_identity_id===id).length};}
 function materialRows(kind:'ca'|'client'){
   return values<any>(state.radius.materials).filter(m=>m.kind===kind).map(m=>{
+    if(isPendingCsr(m)){
+      return `<div class="setting-row csr-pending-row" data-material-id="${esc(m.id)}"><div><div class="material-title"><b>${esc(m.label)}</b> ${pill('CSR pending','amber')}</div><small>${esc(csrMetaSummary(m))}</small></div><div class="row-buttons"><button type="button" class="copy-btn" data-copy="${esc(m.csr)}" data-copy-label="Copied CSR PEM">Copy CSR</button><button type="button" data-download-csr="${esc(m.id)}">Download .csr</button>${button('Import signed cert','radius-material-complete-csr',m.id)}${button('Delete','radius-material-delete',m.id,'danger')}</div></div>`;
+    }
     const uses=materialUsage(m.id);
-    return `<div class="setting-row"><div><b>${esc(m.label)}</b><small>${kind==='ca'?'CA trust bundle':'Certificate + private key'}</small><small>${uses.templates} ${uses.templates===1?'template':'templates'} · ${uses.copies} copied source profiles</small></div><div class="row-buttons">${button('Edit','radius-material',m.id)}${button('Delete','radius-material-delete',m.id,'danger')}</div></div>`;
+    const meta=kind==='ca'?'CA trust bundle':`Certificate + private key${m.key_type?` · ${esc(keyTypeLabel(m.key_type))}`:''}${m.csr_subject?` · ${esc(m.csr_subject)}`:''}`;
+    return `<div class="setting-row" data-material-id="${esc(m.id)}"><div><b>${esc(m.label)}</b><small>${meta}</small><small>${uses.templates} ${uses.templates===1?'template':'templates'} · ${uses.copies} copied source profiles</small></div><div class="row-buttons">${button('Edit','radius-material',m.id)}${button('Delete','radius-material-delete',m.id,'danger')}</div></div>`;
   }).join('')||`<p class="muted">No ${kind==='ca'?'CA':'client'} certificates added.</p>`;
 }
 function caCertificateCard(){return `<section id="radius-ca-materials" class="card" aria-label="Trusted CA certificates"><div class="card-head"><div><h2>Trusted CA certificates</h2></div><span class="actions">${button('+ Add CA certificate','radius-material-ca')}</span></div><div class="detail-body">${materialRows('ca')}</div></section>`;}
-function clientCertificateCard(){return `<section id="radius-client-materials" class="card" aria-label="Client certificates (EAP-TLS)"><div class="card-head"><div><h2>Client certificates (EAP-TLS)</h2></div><span class="actions">${button('+ Add client certificate','radius-material-client')}</span></div><div class="detail-body">${materialRows('client')}</div></section>`;}
+function clientCertificateCard(){return `<section id="radius-client-materials" class="card" aria-label="Client certificates (EAP-TLS)"><div class="card-head"><div><h2>Client certificates (EAP-TLS)</h2></div><span class="actions">${button('+ Generate CSR','radius-material-csr')}${button('+ Add client certificate','radius-material-client')}</span></div><div class="detail-body">${materialRows('client')}</div></section>`;}
 function pemInput(label:string,name:string,limit:number){return `<div class="pem-input" data-pem="${name}"><div class="pem-head"><span class="pem-title">${label} <span class="badge-tag">PEM · ≤${Math.floor(limit/1024)} KiB</span></span><select name="${name}_input" class="pem-mode" aria-label="${label} source">${opt('file','Upload file',true)+opt('paste','Paste PEM')}</select></div><div data-file><input name="${name}_file" type="file" aria-label="${label} file" accept=".pem,.crt,.cer,.key,text/plain,application/x-pem-file"></div><div data-paste hidden><textarea name="${name}" aria-label="${label} PEM" rows="5" maxlength="${limit}" placeholder="-----BEGIN ...-----" spellcheck="false" autocomplete="off"></textarea></div></div>`;}
 function pemDraft(f:HTMLFormElement,name:string,limit:number):File|string{const mode=f.querySelector<HTMLSelectElement>(`[name=${name}_input]`)!.value;if(mode==='paste'){const value=(f.elements.namedItem(name) as HTMLTextAreaElement).value;if(new TextEncoder().encode(value).length>limit)throw Error('PEM input exceeds its size limit.');return value;}const file=(f.elements.namedItem(name+'_file') as HTMLInputElement).files?.[0];if(!file)return '';if(!file.size)throw Error('PEM file is empty.');if(file.size>limit)throw Error('PEM file exceeds its size limit.');return file;}
 async function pemValue(draft:File|string){if(typeof draft==='string')return draft;try{return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await draft.arrayBuffer());}catch{throw Error('Could not read the PEM file as UTF-8 text. Choose it again or paste PEM text.');}}
@@ -702,12 +750,149 @@ function editRadiusMaterial(id?:string,forcedKind?:'ca'|'client'){
   for(const group of f.querySelectorAll<HTMLElement>('.pem-input')){const mode=group.querySelector<HTMLSelectElement>('select')!;mode.addEventListener('change',()=>{group.querySelector<HTMLElement>('[data-file]')!.hidden=mode.value!=='file';group.querySelector<HTMLElement>('[data-paste]')!.hidden=mode.value!=='paste';});}
   f.querySelector<HTMLSelectElement>('[name=kind]')?.addEventListener('change',e=>{const slot=f.querySelector<HTMLElement>('#client-key-fields');if(slot)slot.hidden=(e.target as HTMLSelectElement).value!=='client';});
 }
+function returnToDialog(target:CsrReturnTarget,selectedClientCertId?:string){
+  const nextDraft={...target.draft,...(selectedClientCertId?{method:'tls',client_identity_id:selectedClientCertId}:{})};
+  if(target.kind==='supplicant')editSupplicant(target.eid,target.sid,{profile:nextDraft,templateId:target.templateId,restart:target.restart});
+  else editRadiusTemplate(target.tid,{label:target.label,profile:nextDraft});
+}
+function showCsrResultDialog(result:{id:string;label:string;csr:string;subject?:string;csr_subject?:string;key_type?:string;endpoint_id?:string|null},returnTo?:CsrReturnTarget){
+  const subject=result.subject??result.csr_subject??'';
+  dialog.innerHTML=`<div class="csr-result-dialog"><div class="dialog-head"><h2>CSR ready · ${esc(result.label)}</h2><button type="button" class="close" aria-label="Close dialog">×</button></div><div class="dialog-body"><div class="target-strip csr-meta-strip"><code>${esc(subject)}</code>${result.key_type?pill(keyTypeLabel(result.key_type)):''}${pill('CSR pending','amber')}</div><div class="csr-pem-wrap"><textarea class="csr-pem-output" aria-label="CSR PEM" rows="9" readonly spellcheck="false">${esc(result.csr)}</textarea></div><div class="csr-result-actions"><button type="button" class="copy-btn" data-copy="${esc(result.csr)}" data-copy-label="Copied CSR PEM">Copy CSR</button><button type="button" id="csr-result-download">Download .csr</button>${can('security:write')?'<button type="button" id="csr-result-import" class="primary">Import signed cert</button>':''}</div></div><footer><button type="button" class="cancel">${returnTo?'Back to supplicant':'Done'}</button></footer></div>`;
+  const closeAction=()=>{if(returnTo)returnToDialog(returnTo);else dismissForm();};
+  dialog.querySelector('.close')!.addEventListener('click',closeAction);
+  dialog.querySelector('.cancel')!.addEventListener('click',closeAction);
+  dialog.oncancel=e=>{e.preventDefault();closeAction();};
+  dialog.querySelector('#csr-result-download')!.addEventListener('click',()=>downloadCsr(result.csr,result.label));
+  dialog.querySelector('#csr-result-import')?.addEventListener('click',()=>importSignedCertDialog(result.id,returnTo));
+  if(!dialog.open)dialog.showModal();
+}
+function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
+  const ep=endpointId?state.endpoints[endpointId]:undefined;
+  const defaultLabel=ep?ep.name.slice(0,80):'';
+  const defaultCn=ep?ep.name.slice(0,64):'';
+  const epList=values(state.endpoints);
+  form(ep?`Generate CSR · ${esc(ep.name)}`:'Generate CSR',`<div class="form-grid">${input('Label','label',defaultLabel,'text','required maxlength="80" placeholder="e.g. testlaptop"')}${input('Common Name (CN)','common_name',defaultCn,'text','required maxlength="64" placeholder="e.g. testlaptop"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${select('Endpoint','endpoint_id',opt('','None',!ep)+epList.map(item=>opt(item.id,item.name,item.id===ep?.id)).join(''))}${input('DNS SANs','dns_names','','text','placeholder="host.example.com, alt.example.com"')}${input('UPN','upn','','text','placeholder="host$@domain.example or user@domain.example"')}${input('Email SAN','email','','email','placeholder="device@example.com"')}</div><details class="csr-subject-drawer"><summary>Subject attributes <span class="badge-tag">O / OU / C</span></summary><div class="form-grid">${input('Organization (O)','organization','','text','maxlength="64"')}${input('Organizational Unit (OU)','organizational_unit','','text','maxlength="64"')}${input('Country (C)','country','','text','maxlength="2" placeholder="US"')}</div></details>`,async (f,commit)=>{
+    const d=data(f);
+    const body:any={
+      label:String(d.label).trim(),
+      common_name:String(d.common_name).trim(),
+      key_type:d.key_type,
+    };
+    if(String(d.dns_names??'').trim())body.dns_names=String(d.dns_names).trim();
+    if(String(d.upn??'').trim())body.upn=String(d.upn).trim();
+    if(String(d.email??'').trim())body.email=String(d.email).trim();
+    if(String(d.organization??'').trim())body.organization=String(d.organization).trim();
+    if(String(d.organizational_unit??'').trim())body.organizational_unit=String(d.organizational_unit).trim();
+    if(String(d.country??'').trim())body.country=String(d.country).trim();
+    if(String(d.endpoint_id??'').trim())body.endpoint_id=String(d.endpoint_id).trim();
+    const created=await commit('/radius/materials/csr','POST',body);
+    if(created){
+      toast('CSR generated');
+      showCsrResultDialog(created,returnTo);
+    }
+  },'Generate CSR',state.configuration_revision,returnTo?()=>returnToDialog(returnTo):dismissForm);
+  const epSel=dialog.querySelector<HTMLSelectElement>('[name=endpoint_id]');
+  const labelInp=dialog.querySelector<HTMLInputElement>('[name=label]')!;
+  const cnInp=dialog.querySelector<HTMLInputElement>('[name=common_name]')!;
+  let lastAuto=defaultLabel;
+  epSel?.addEventListener('change',()=>{
+    const chosen=state.endpoints[epSel.value];
+    if(!chosen)return;
+    if(!labelInp.value.trim()||labelInp.value===lastAuto)labelInp.value=chosen.name.slice(0,80);
+    if(!cnInp.value.trim()||cnInp.value===lastAuto.slice(0,64))cnInp.value=chosen.name.slice(0,64);
+    lastAuto=chosen.name.slice(0,80);
+  });
+}
+function importSignedCertDialog(id:string,returnTo?:CsrReturnTarget){
+  const m=state.radius.materials[id];
+  if(!m){toast('Certificate record not found.',true);return;}
+  const metaStrip=(m.csr_subject||m.key_type)?`<div class="target-strip csr-meta-strip"><code>${esc(m.csr_subject??'')}</code>${m.key_type?pill(keyTypeLabel(m.key_type)):''}</div>`:'';
+  form(`Import signed certificate · ${esc(m.label)}`,`${metaStrip}<div class="pem-input" data-pem="signed_cert"><div class="pem-head"><span class="pem-title">Signed certificate / chain <span class="badge-tag">PEM / DER · ≤256 KiB</span></span><select name="signed_cert_input" class="pem-mode" aria-label="Signed certificate source">${opt('file','Upload file',true)+opt('paste','Paste PEM')}</select></div><div data-file><input name="signed_cert_file" type="file" aria-label="Signed certificate file" accept=".pem,.crt,.cer,.der,application/x-pem-file,application/pkix-cert,application/x-x509-ca-cert,text/plain"></div><div data-paste hidden><textarea name="signed_cert" aria-label="Signed certificate PEM" rows="6" maxlength="262144" placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false" autocomplete="off"></textarea></div></div>`,async (f,commit)=>{
+    const mode=f.querySelector<HTMLSelectElement>('[name=signed_cert_input]')!.value;
+    let payload:{certificate?:string;certificate_der?:string};
+    if(mode==='paste'){
+      const value=(f.elements.namedItem('signed_cert') as HTMLTextAreaElement).value;
+      if(!value.trim())throw Error('Paste a signed PEM certificate.');
+      if(new TextEncoder().encode(value).length>262144)throw Error('Certificate exceeds its 256 KiB limit.');
+      payload={certificate:value};
+    }else{
+      const file=(f.elements.namedItem('signed_cert_file') as HTMLInputElement).files?.[0];
+      if(!file)throw Error('Choose a signed certificate file (.pem, .crt, .cer, or .der).');
+      payload=await signedCertPayload(file);
+    }
+    const result=await commit(`/radius/materials/${encodeURIComponent(id)}/certificate`,'POST',payload);
+    if(result&&returnTo){
+      toast('Signed certificate imported');
+      returnToDialog(returnTo,id);
+      return;
+    }
+    return 'Signed certificate imported';
+  },'Import certificate',state.configuration_revision,returnTo?()=>returnToDialog(returnTo):dismissForm);
+  const f=dialog.querySelector('form')!;
+  const group=f.querySelector<HTMLElement>('.pem-input')!;
+  const mode=group.querySelector<HTMLSelectElement>('select')!;
+  mode.addEventListener('change',()=>{group.querySelector<HTMLElement>('[data-file]')!.hidden=mode.value!=='file';group.querySelector<HTMLElement>('[data-paste]')!.hidden=mode.value!=='paste';});
+}
 
-function supplicantFields(profile:any,method:string){if(method==='none')return '';const r=state.radius;return `<div class="form-grid">${input(method==='peap'?'Outer identity':'EAP identity','identity',profile?.identity??'','text','required')}${select('CA trust certificate','trust_id',opt('','Select a CA certificate',!profile?.trust_id)+values<any>(r.materials).filter(m=>m.kind==='ca').map(m=>opt(m.id,m.label,m.id===profile?.trust_id)).join(''))}${input('Expected server DNS name','server_name',profile?.server_name??'','text','required')}${method==='tls'?select('Client certificate','client_identity_id',opt('','Select a client certificate',!profile?.client_identity_id)+values<any>(r.materials).filter(m=>m.kind==='client').map(m=>opt(m.id,m.label,m.id===profile?.client_identity_id)).join('')):`${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'')}`}</div>${!values<any>(r.materials).some(m=>m.kind==='ca')||method==='tls'&&!values<any>(r.materials).some(m=>m.kind==='client')?'<p class="hint">Add the required CA or client certificate in RADIUS → Certificates first.</p>':''}`;}
+function supplicantFields(profile:any,method:string,endpointId?:string){
+  if(method==='none')return '';
+  const r=state.radius;
+  const caCerts=values<any>(r.materials).filter(m=>m.kind==='ca');
+  const signedClients=values<any>(r.materials).filter(m=>isSignedClientCert(m));
+  const pendingCsrs=values<any>(r.materials).filter(m=>isPendingCsr(m));
+  const matchingPending=endpointId?pendingCsrs.filter(m=>m.endpoint_id===endpointId):pendingCsrs;
+  const visiblePending=matchingPending.length?matchingPending:pendingCsrs;
+  const csrBar=method==='tls'&&can('security:write')?`<div class="supplicant-csr-bar"><div class="supplicant-csr-head"><span>Client CSR</span><button type="button" class="subtle csr-inline-generate" data-csr-endpoint="${esc(endpointId??'')}">+ Generate CSR</button></div>${visiblePending.length?`<div class="supplicant-pending-list">${visiblePending.map(m=>`<div class="supplicant-pending-row"><div class="supplicant-pending-info"><div><b>${esc(m.label)}</b> ${pill('CSR pending','amber')}</div><small>${esc(csrMetaSummary(m))}</small></div><div class="row-buttons"><button type="button" class="copy-btn" data-copy="${esc(m.csr)}" data-copy-label="Copied CSR PEM">Copy CSR</button><button type="button" data-download-csr="${esc(m.id)}">Download .csr</button><button type="button" class="csr-inline-import" data-material-id="${esc(m.id)}">Import signed cert</button></div></div>`).join('')}</div>`:''}</div>`:'';
+  return `<div class="form-grid">${input(method==='peap'?'Outer identity':'EAP identity','identity',profile?.identity??'','text','required')}${select('CA trust certificate','trust_id',opt('','Select a CA certificate',!profile?.trust_id)+caCerts.map(m=>opt(m.id,m.label,m.id===profile?.trust_id)).join(''))}${input('Expected server DNS name','server_name',profile?.server_name??'','text','required')}${method==='tls'?select('Client certificate','client_identity_id',opt('','Select a client certificate',!profile?.client_identity_id)+signedClients.map(m=>opt(m.id,m.label,m.id===profile?.client_identity_id)).join('')):`${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'')}`}</div>${csrBar}${!caCerts.length||(method==='tls'&&!signedClients.length)?'<p class="hint">Add the required CA or signed client certificate in RADIUS → Certificates first.</p>':''}`;
+}
 function profileData(f:HTMLFormElement){const d=data(f);return {method:d.method,identity:d.identity,trust_id:d.trust_id,server_name:d.server_name,...(d.method==='tls'?{client_identity_id:d.client_identity_id}:{username:d.username,password:d.password})};}
-function wireProfileFields(profile:any){const method=dialog.querySelector<HTMLSelectElement>('[name=method]')!;let draft={...profile,password:''};method.addEventListener('change',()=>{const current=data(dialog.querySelector('form')!);draft={...draft,...current,password:'',...(method.value==='tls'?{client_identity_id:''}:{})};dialog.querySelector('#profile-fields')!.innerHTML=supplicantFields(draft,method.value);});}
-function editRadiusTemplate(id?:string){const t=id?state.radius.templates[id]:undefined,p=t?.profile;form(t?'Edit supplicant template':'Add supplicant template',`${input('Template label','label',t?.label??'','text','required maxlength="80"')}${select('Supplicant type','method',opt('tls','EAP-TLS',p?.method!=='peap')+opt('peap','PEAP-MSCHAPv2',p?.method==='peap'))}<div id="profile-fields">${supplicantFields(p,p?.method??'tls')}</div>`,async (f,commit)=>{await commit('/radius/templates','POST',{...(id?{id}:{}),label:data(f).label,profile:profileData(f)});},'Save changes');wireProfileFields(p);}
-function editSupplicant(eid:string,sid?:string){const e=state.endpoints[eid],s=e.sources.find(s=>s.id===sid)??e.sources[0];if(!s){toast('Add a source to this endpoint first.',true);return;}const profile=s.supplicant;form('Supplicant profiles · '+esc(s.mac),`${select('Traffic source','source_id',e.sources.map(s2=>opt(s2.id,s2.mac,s2.id===s.id)).join(''))}${select('Copy from template','template_id',opt('','Keep/edit this copy')+values<any>(state.radius.templates).map(t=>opt(t.id,`${t.label} · revision ${t.revision}`)).join(''))}${select('Supplicant type','method',opt('none','No supplicant',!profile)+opt('tls','EAP-TLS',profile?.method==='tls')+opt('peap','PEAP-MSCHAPv2',profile?.method==='peap'))}<div id="profile-fields">${supplicantFields(profile,profile?.method??'none')}</div>${check('Restart authentication after saving','restart',false)}<p class="hint">Restart re-runs auth without bouncing link carrier.</p>`,async (f,commit)=>{const d=data(f);const body:any={source_id:s.id,restart:!!d.restart,profile:d.method==='none'?null:profileData(f)};if(d.template_id&&d.method!=='none')body.template_id=d.template_id;await commit(`/endpoints/${encodeURIComponent(eid)}/supplicant`,'POST',body);},'Save changes');wireProfileFields(profile);dialog.querySelector<HTMLSelectElement>('[name=source_id]')!.addEventListener('change',e2=>{const id=(e2.target as HTMLSelectElement).value;dialog.close();editSupplicant(eid,id);});dialog.querySelector<HTMLSelectElement>('[name=template_id]')!.addEventListener('change',e2=>{const id=(e2.target as HTMLSelectElement).value;const selected=id?state.radius.templates[id].profile:profile;dialog.querySelector<HTMLSelectElement>('[name=method]')!.value=selected?.method??'none';dialog.querySelector('#profile-fields')!.innerHTML=supplicantFields(selected,selected?.method??'none');});}
+function wireProfileFields(profile:any,endpointId?:string,captureReturn?:()=>CsrReturnTarget){
+  const method=dialog.querySelector<HTMLSelectElement>('[name=method]')!;
+  const slot=dialog.querySelector<HTMLElement>('#profile-fields')!;
+  let draft={...profile,password:''};
+  const wireCsrControls=()=>{
+    slot.querySelector<HTMLButtonElement>('.csr-inline-generate')?.addEventListener('click',()=>{
+      generateCsrDialog(endpointId||undefined,captureReturn?.());
+    });
+    slot.querySelectorAll<HTMLButtonElement>('.csr-inline-import').forEach(btn=>btn.addEventListener('click',()=>{
+      importSignedCertDialog(btn.dataset.materialId!,captureReturn?.());
+    }));
+  };
+  method.addEventListener('change',()=>{
+    const current=data(dialog.querySelector('form')!);
+    draft={...draft,...current,password:'',...(method.value==='tls'?{client_identity_id:''}:{})};
+    slot.innerHTML=supplicantFields(draft,method.value,endpointId);
+    wireCsrControls();
+  });
+  wireCsrControls();
+  return wireCsrControls;
+}
+function editRadiusTemplate(id?:string,restored?:{label:string;profile:any}){
+  const t=id?state.radius.templates[id]:undefined;
+  const p=restored?.profile??t?.profile;
+  const initialLabel=restored?.label??t?.label??'';
+  const initialMethod=p?.method??'tls';
+  form(t?'Edit supplicant template':'Add supplicant template',`${input('Template label','label',initialLabel,'text','required maxlength="80"')}${select('Supplicant type','method',opt('tls','EAP-TLS',initialMethod!=='peap')+opt('peap','PEAP-MSCHAPv2',initialMethod==='peap'))}<div id="profile-fields">${supplicantFields(p,initialMethod)}</div>`,async (f,commit)=>{await commit('/radius/templates','POST',{...(id?{id}:{}),label:data(f).label,profile:profileData(f)});},'Save changes');
+  wireProfileFields(p,undefined,()=>{
+    const f=dialog.querySelector('form')!;
+    const d=data(f);
+    return {kind:'template',tid:id,label:String(d.label??''),draft:profileData(f)};
+  });
+}
+function editSupplicant(eid:string,sid?:string,restored?:{profile:any;templateId:string;restart:boolean}){
+  const e=state.endpoints[eid],s=e.sources.find(s=>s.id===sid)??e.sources[0];
+  if(!s){toast('Add a source to this endpoint first.',true);return;}
+  const profile=restored?.profile??s.supplicant;
+  const initialMethod=profile?.method??'none';
+  form('Supplicant profiles · '+esc(s.mac),`${select('Traffic source','source_id',e.sources.map(s2=>opt(s2.id,s2.mac,s2.id===s.id)).join(''))}${select('Copy from template','template_id',opt('','Keep/edit this copy',!restored?.templateId)+values<any>(state.radius.templates).map(t=>opt(t.id,`${t.label} · revision ${t.revision}`,t.id===restored?.templateId)).join(''))}${select('Supplicant type','method',opt('none','No supplicant',initialMethod==='none')+opt('tls','EAP-TLS',initialMethod==='tls')+opt('peap','PEAP-MSCHAPv2',initialMethod==='peap'))}<div id="profile-fields">${supplicantFields(profile,initialMethod,eid)}</div>${check('Restart authentication after saving','restart',restored?.restart??false)}<p class="hint">Restart re-runs auth without bouncing link carrier.</p>`,async (f,commit)=>{const d=data(f);const body:any={source_id:s.id,restart:!!d.restart,profile:d.method==='none'?null:profileData(f)};if(d.template_id&&d.method!=='none')body.template_id=d.template_id;await commit(`/endpoints/${encodeURIComponent(eid)}/supplicant`,'POST',body);},'Save changes');
+  const wireCsrControls=wireProfileFields(profile,eid,()=>{
+    const f=dialog.querySelector('form')!;
+    const d=data(f);
+    return {kind:'supplicant',eid,sid:s.id!,templateId:String(d.template_id??''),restart:!!d.restart,draft:profileData(f)};
+  });
+  dialog.querySelector<HTMLSelectElement>('[name=source_id]')!.addEventListener('change',e2=>{const id=(e2.target as HTMLSelectElement).value;dialog.close();editSupplicant(eid,id);});
+  dialog.querySelector<HTMLSelectElement>('[name=template_id]')!.addEventListener('change',e2=>{const id=(e2.target as HTMLSelectElement).value;const selected=id?state.radius.templates[id].profile:s.supplicant;dialog.querySelector<HTMLSelectElement>('[name=method]')!.value=selected?.method??'none';dialog.querySelector('#profile-fields')!.innerHTML=supplicantFields(selected,selected?.method??'none',eid);wireCsrControls();});
+}
 function radiusSessionAction(id:string,action:string){const session=state.authentication_sessions.find(s=>s.id===id);if(!session)return;const p=state.ports[session.port_id];form(action==='restart'?'Restart authentication':'Reauthenticate session',`<p>${esc(session.mac)} on ${esc(p.name)}${p.authentication.host_mode==='multi-host'?' (shared port session)':''}. ${action==='restart'?'Ends current authorization; carrier unchanged.':'Renews without dropping access.'}</p>`,async (_f,commit)=>{await commit(`/radius/sessions/${encodeURIComponent(id)}`,'POST',{action});},action==='restart'?'Restart authentication':'Reauthenticate');}
 function speedPresetSelect(currentBps:number){
   const matched=SPEED_PRESETS.some(([v])=>v===currentBps);
@@ -1328,8 +1513,12 @@ window.addEventListener('scroll',()=>{if(page==='events'&&historyView.follow&&sc
 document.addEventListener('click',e=>{if(!simulation()?.contains(e.target as Node))closeSimulation();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&simulation()?.open){e.preventDefault();closeSimulation(true);}});
 app.addEventListener('input',e=>{if((e.target as HTMLElement).id==='search'){search=(e.target as HTMLInputElement).value;const pos=(e.target as HTMLInputElement).selectionStart;render();const el=document.querySelector<HTMLInputElement>('#search')!;el.focus();el.setSelectionRange(pos,pos);}});
-dialog.addEventListener('click',e=>{
+dialog.addEventListener('click',async e=>{
   const el=e.target as HTMLElement;
+  const copyBtn=el.closest<HTMLElement>('[data-copy]');
+  if(copyBtn){await copyText(copyBtn.dataset.copy!,copyBtn.dataset.copyLabel);return;}
+  const dlCsr=el.closest<HTMLElement>('[data-download-csr]');
+  if(dlCsr){const m=state.radius.materials[dlCsr.dataset.downloadCsr!];if(m?.csr)downloadCsr(m.csr,m.label);return;}
   const rm=el.closest('.remove-source');if(rm){rm.closest('.source-row')?.remove();return;}
   const toggle=el.closest<HTMLButtonElement>('.secret-toggle');
   if(toggle){
@@ -1363,6 +1552,8 @@ app.addEventListener('dblclick',e=>{
 app.addEventListener('click',async e=>{
   const copyBtn=(e.target as HTMLElement).closest<HTMLElement>('[data-copy]');
   if(copyBtn){await copyText(copyBtn.dataset.copy!,copyBtn.dataset.copyLabel);return;}
+  const dlCsr=(e.target as HTMLElement).closest<HTMLElement>('[data-download-csr]');
+  if(dlCsr){const m=state.radius.materials[dlCsr.dataset.downloadCsr!];if(m?.csr)downloadCsr(m.csr,m.label);return;}
   const viewBtn=(e.target as HTMLElement).closest<HTMLElement>('[data-port-view]');
   if(viewBtn){portView=viewBtn.dataset.portView as 'faceplate'|'counters';render();return;}
   const clearSel=(e.target as HTMLElement).closest<HTMLElement>('[data-clear-selection]');
@@ -1444,6 +1635,8 @@ app.addEventListener('click',async e=>{
   else if(a==='radius-material')editRadiusMaterial(id||undefined);
   else if(a==='radius-material-ca')editRadiusMaterial(undefined,'ca');
   else if(a==='radius-material-client')editRadiusMaterial(undefined,'client');
+  else if(a==='radius-material-csr')generateCsrDialog(id||undefined);
+  else if(a==='radius-material-complete-csr')importSignedCertDialog(id);
   else if(a==='radius-template')editRadiusTemplate(id||undefined);
   else if(a==='supplicants')editSupplicant(id);
   else if(a==='radius-restart'||a==='radius-reauthenticate')radiusSessionAction(id,a==='radius-restart'?'restart':'reauthenticate');

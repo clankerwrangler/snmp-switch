@@ -12,11 +12,15 @@ RADIUS for web-administrator login. Link state remains independent of access.
    Leave **Local source IP address** blank for automatic source selection. An explicit
    address must exist in the application's network namespace—not just on the
    Docker host. This bind address is separate from the advertised NAS IPv4 identity.
-2. For EAP, open **Certificates → Add certificate**. Choose CA trust or a client
-   identity, then select PEM files or paste PEM text. TLS needs both a CA trust
-   bundle and a client certificate with its matching private key. Save the
-   certificates, then create a supplicant template or edit an endpoint's
-   **Supplicant profiles** directly.
+2. For EAP, add a CA trust bundle and client identity under **RADIUS → Trusted CA
+   certificates** and **Client certificates (EAP-TLS)** (or click **Generate CSR**
+   directly from an endpoint or inside **Supplicant profiles**). You can upload/paste
+   existing PEM files, or generate an RSA 2048/3072 or ECDSA P-256 client CSR (with
+   optional DNS SANs, Microsoft UPN `OtherName`, email SAN, and subject O/OU/C), sign
+   it with your CA, and import the signed PEM chain or DER `.cer`/`.der` certificate.
+   TLS needs both a CA trust bundle and a signed client certificate with its matching
+   private key. Save the certificates, then create a supplicant template or edit an
+   endpoint's **Supplicant profiles** directly.
    Set the expected server DNS name. PEAP additionally needs an inner username
    and password. Certificate and server-name validation are required.
 3. In **Switch overview**, select the port and **Configure port**. Choose
@@ -41,11 +45,17 @@ observed from the represented EAP peer. Invalid integrity, missing helpers,
 certificate failures, and unusable Access-Accept policy are not NAS Rejects.
 
 Certificate lists separate CA trust from client identities and show references
-to templates and copied source profiles. Labels and short record IDs distinguish
-selections; importing alone does not select a certificate for any profile.
-Certificate/chain inputs are limited to 256 KiB and keys to 64 KiB. Saved contents
-are not displayed. Editing without replacement inputs retains them; canceling
-discards the local draft. Referenced certificates cannot be deleted.
+to templates and copied source profiles. Pending CSRs keep their generated private
+key encrypted in storage and cannot be selected for EAP-TLS until a matching signed
+certificate is imported (leaf public key must match the stored private key). Labels
+and short record IDs distinguish selections; importing alone does not select a
+certificate for any profile (except inline import inside **Supplicant profiles**,
+which pre-selects the newly signed certificate in the open draft).
+Certificate/chain inputs are limited to 256 KiB and keys to 64 KiB. Saved private
+keys, passwords, and certificates are never displayed (public CSR PEM remains
+available for copy/download while pending). Editing without replacement inputs
+retains them; canceling discards the local draft. Referenced certificates cannot be
+deleted.
 
 Template application and cloning copy settings; later template edits do not
 change copies. A clone can retain the same credential identity even when its

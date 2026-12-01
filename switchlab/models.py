@@ -181,26 +181,45 @@ class RadiusMaterial(Record):
     id: str = Field(default_factory=uid)
     label: str = Field(min_length=1, max_length=80)
     kind: Literal["ca", "client"]
-    certificate: str = Field(min_length=1, max_length=262144, repr=False)
+    certificate: str | None = Field(default=None, max_length=262144, repr=False)
     private_key: str | None = Field(default=None, max_length=65536, repr=False)
     key_password: str | None = Field(default=None, max_length=1024, repr=False)
+    csr: str | None = Field(default=None, max_length=65536, repr=False)
+    csr_subject: str | None = Field(default=None, max_length=512)
+    key_type: Literal["rsa2048", "rsa3072", "ec256"] | None = None
+    endpoint_id: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
     def valid_material(self):
         from cryptography import x509
         from cryptography.hazmat.primitives import serialization
+        public = lambda k: k.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
         try:
-            certificates = x509.load_pem_x509_certificates(self.certificate.encode())
-            if not certificates:
-                raise ValueError()
             if self.kind == "ca":
-                if self.private_key or self.key_password or any(not c.extensions.get_extension_for_class(x509.BasicConstraints).value.ca for c in certificates):
+                if (not self.certificate or self.private_key or self.key_password or
+                        self.csr or self.csr_subject or self.key_type or self.endpoint_id):
                     raise ValueError()
-            else:
+                certificates = x509.load_pem_x509_certificates(self.certificate.encode())
+                if not certificates or any(not c.extensions.get_extension_for_class(x509.BasicConstraints).value.ca for c in certificates):
+                    raise ValueError()
+            elif self.certificate:
+                if self.csr:
+                    raise ValueError()
+                certificates = x509.load_pem_x509_certificates(self.certificate.encode())
+                if not certificates:
+                    raise ValueError()
                 key = serialization.load_pem_private_key((self.private_key or "").encode(), self.key_password.encode() if self.key_password else None)
-                public = lambda k: k.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
                 if public(key.public_key()) != public(certificates[0].public_key()):
                     raise ValueError()
+            elif self.csr:
+                csr = x509.load_pem_x509_csr(self.csr.encode())
+                if not csr.is_signature_valid:
+                    raise ValueError()
+                key = serialization.load_pem_private_key((self.private_key or "").encode(), self.key_password.encode() if self.key_password else None)
+                if public(key.public_key()) != public(csr.public_key()):
+                    raise ValueError()
+            else:
+                raise ValueError()
         except Exception:
             raise ValueError("Invalid certificate, key, or key password") from None
         return self
@@ -752,6 +771,8 @@ class Configuration(Record):
         identity = self.radius.materials.get(profile.client_identity_id)
         if trust is None or trust.kind != "ca":
             configuration_error("Select an existing RADIUS trust bundle")
+        if identity is not None and identity.kind == "client" and not identity.certificate:
+            configuration_error("Import a signed certificate for this pending CSR before using it for EAP-TLS")
         if profile.method == "tls" and (identity is None or identity.kind != "client"):
             configuration_error("Select an existing client certificate and key")
         if profile.client_identity_id is not None and (identity is None or identity.kind != "client"):
