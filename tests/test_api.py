@@ -264,6 +264,14 @@ def test_setup_validation_origin_and_auth_rate_limit(store):
         assert c.post('/api/v1/auth/login', json={'password': 'x'}).status_code == 429
 
 
+def test_non_auth_api_rate_limit_allows_bursts_above_1200(store):
+    with session(store) as c:
+        sign_in(c, store)
+        for i in range(1250):
+            r = c.get('/api/v1/snmp/status')
+            assert r.status_code == 200, f'Unexpected status {r.status_code} at request {i + 1}: {r.text}'
+
+
 def test_setup_is_atomic_across_independent_connections(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier

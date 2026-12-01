@@ -14,6 +14,15 @@ const path = require('node:path');
   const page = await browser.newPage({viewport:{width:1440,height:1100}});
   page.setDefaultTimeout(10000);
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  let apiRequestCount=0;
+  const api429s=[];
+  page.on('response',r=>{
+    const p=new URL(r.url()).pathname;
+    if(p.startsWith('/api/')){
+      apiRequestCount++;
+      if(r.status()===429&&!p.startsWith('/api/v1/auth/'))api429s.push(`${r.request().method()} ${p}`);
+    }
+  });
   const state=()=>page.evaluate(async()=> (await fetch('/api/v1/state')).json());
   const screenshots=process.env.SWITCHLAB_TEST_SCREENSHOTS||'0';
   async function screenshot(name,fullPage=true){if(screenshots==='0')return;fs.mkdirSync(screenshots,{recursive:true});await page.screenshot({path:path.join(screenshots,name),fullPage});}
@@ -1472,6 +1481,8 @@ const path = require('node:path');
   await require('./browser/topology.cjs')({page,screenshot});
   await require('./browser/ux-polish.cjs')({page,screenshot});
   await require('./browser/csr.cjs')({page,screenshot});
+  assert.deepEqual(api429s,[],`Unexpected non-auth HTTP 429 rate-limit responses: ${JSON.stringify(api429s)}`);
+  console.log(`Total browser /api/ requests: ${apiRequestCount} (0 non-auth 429s)`);
   if(errors.length)throw new Error(errors.join('\n'));
   } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exit(1);});

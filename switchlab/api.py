@@ -453,7 +453,7 @@ def create_app(store=None, configuration=None):
             bucket = buckets[bkey]
             while bucket and bucket[0] < now-60:
                 bucket.popleft()
-            if len(bucket) >= (20 if group == "auth" and request.method == "POST" else 1200):
+            if len(bucket) >= (20 if group == "auth" and request.method == "POST" else 6000):
                 return JSONResponse({"detail": "Rate limit exceeded"}, 429)
             if request.method != "GET" or group != "auth":
                 bucket.append(now)

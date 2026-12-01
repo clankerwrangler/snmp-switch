@@ -4,6 +4,18 @@ module.exports = async ({page, screenshot}) => {
   const state = () => page.evaluate(async () => (await fetch('/api/v1/state')).json());
   const topo = () => page.evaluate(async () => (await fetch('/api/v1/topology')).json());
   const primaryName = (await state()).switch.name;
+  const waitHidden = async (dialogLocator, step) => {
+    try {
+      await dialogLocator.waitFor({state: 'hidden'});
+    } catch (err) {
+      const info = await dialogLocator.evaluate(el => ({
+        open: el.open,
+        heading: el.querySelector('h2')?.textContent?.trim() || '',
+        formError: el.querySelector('.form-error')?.textContent?.trim() || '',
+      })).catch(() => null);
+      throw new Error(`${step}: dialog did not close (${JSON.stringify(info)}): ${err.message}`);
+    }
+  };
 
   // Ensure the primary switch has a free port (earlier smoke steps attach an endpoint to its sole port).
   const initialState = await state();
@@ -15,7 +27,7 @@ module.exports = async ({page, screenshot}) => {
     const dlg = page.getByRole('dialog');
     await dlg.getByLabel('Name', {exact: true}).fill('Uplink1');
     await dlg.getByRole('button', {name: 'Add port', exact: true}).click();
-    await dlg.waitFor({state: 'hidden'});
+    await waitHidden(dlg, 'Add uplink port');
     const updated = await state();
     addedUplinkId = Object.values(updated.ports).find(p => p.name === 'Uplink1').id;
   }
@@ -40,7 +52,7 @@ module.exports = async ({page, screenshot}) => {
   assert.equal(await copyRadiusCb.count(), 1, 'Add virtual switch must offer Copy RADIUS settings checkbox');
   await copyRadiusCb.check();
   await dlg.getByRole('button', {name: 'Create switch', exact: true}).click();
-  await dlg.waitFor({state: 'hidden'});
+  await waitHidden(dlg, 'Create switch sw-2');
 
   // Sidebar switch selector now shows both switches, with distinct non-overlapping MAC blocks.
   await page.locator('#active-switch').waitFor();
@@ -59,7 +71,7 @@ module.exports = async ({page, screenshot}) => {
   await page.getByRole('button', {name: 'Copy from switch…', exact: true}).click();
   await dlg.getByRole('heading', {name: 'Copy settings to Access-SW2', exact: true}).waitFor();
   await dlg.getByRole('button', {name: 'Copy settings', exact: true}).click();
-  await dlg.waitFor({state: 'hidden'});
+  await waitHidden(dlg, 'Copy settings to sw-2');
   await page.locator('nav button[data-id=snmp]').click();
   await page.getByRole('button', {name: 'Copy from switch…', exact: true}).waitFor();
 
@@ -75,14 +87,14 @@ module.exports = async ({page, screenshot}) => {
     const moveOptText = await dlg.locator('select[name=endpoint] option:checked').textContent();
     assert.ok(moveOptText.includes(`On ${origAtt.switch_name} · ${origAtt.port_name} — will move`), `Unexpected option text: ${moveOptText}`);
     await dlg.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
-    await dlg.waitFor({state: 'hidden'});
+    await waitHidden(dlg, 'Move endpoint to sw-2');
     assert.equal((await topo()).endpoint_attachments[moveEpId].switch_id, 'sw-2', 'Endpoint must move cleanly from Switch 1 to Switch 2');
     // Move endpoint back to primary switch so subsequent link wiring keeps free ports clean.
     await page.locator('#active-switch').selectOption('default');
     await moveRow.getByRole('button', {name: /Access-SW2 ·/}).click();
     await dlg.locator('select[name=port]').selectOption(origAtt.port_id);
     await dlg.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
-    await dlg.waitFor({state: 'hidden'});
+    await waitHidden(dlg, 'Move endpoint back to default');
     const sw2Refresh = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/api/v1/state?switch_id=sw-2') && r.status() === 200);
     await page.locator('#active-switch').selectOption('sw-2');
     await sw2Refresh;
@@ -120,7 +132,7 @@ module.exports = async ({page, screenshot}) => {
   await page.locator('#topology-links').getByRole('button', {name: '+ Connect switches', exact: true}).first().click();
   await dlg.getByRole('heading', {name: 'Connect switches', exact: true}).waitFor();
   await dlg.getByRole('button', {name: 'Connect link', exact: true}).click();
-  await dlg.waitFor({state: 'hidden'});
+  await waitHidden(dlg, 'Connect inter-switch link');
 
   const linked = await topo();
   assert.equal(linked.links.length, 1);
@@ -154,14 +166,14 @@ module.exports = async ({page, screenshot}) => {
   // Disconnect link and delete secondary switch via calm Manage dialog to restore clean single-switch state.
   await page.locator('#topology-links').getByRole('button', {name: 'Disconnect', exact: true}).click();
   await dlg.getByRole('button', {name: 'Disconnect link', exact: true}).click();
-  await dlg.waitFor({state: 'hidden'});
+  await waitHidden(dlg, 'Disconnect inter-switch link');
   await page.locator('#topology-links').getByText('No inter-switch links', {exact: true}).waitFor();
   assert.equal((await topo()).links.length, 0);
 
   await page.locator('#topology-switches').locator('button[data-action=manage-switch][data-id=sw-2]').click();
   await dlg.getByRole('button', {name: 'Delete switch…', exact: true}).click();
   await dlg.getByRole('button', {name: 'Delete switch', exact: true}).click();
-  await dlg.waitFor({state: 'hidden'});
+  await waitHidden(dlg, 'Delete switch sw-2');
   await page.waitForFunction(() => document.querySelectorAll('#topology-switches tbody tr').length === 1);
   assert.equal((await topo()).switches.length, 1);
   assert.equal((await state()).switch_id, 'default');
