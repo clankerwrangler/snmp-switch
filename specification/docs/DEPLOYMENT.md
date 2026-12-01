@@ -25,7 +25,7 @@ On Linux, `./switchlab.sh` automatically creates `./data` and `./secrets` (`0700
 
 ## Multi-switch topologies
 
-Switch Lab runs multiple virtual switches and inter-switch links inside one container. Each switch owns its own ports, VLANs, FDB, `LLDP-MIB` agent, `snmpEngineID`, `snmpEngineBoots`, and UDP SNMP listener.
+Switch Lab runs multiple virtual switches and inter-switch links inside one container. Each switch has its own ports, VLANs, FDB, and SNMP listener.
 
 Run `./switchlab.sh setup` and choose one of the two multi-switch profiles:
 

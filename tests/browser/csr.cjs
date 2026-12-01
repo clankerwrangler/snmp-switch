@@ -111,7 +111,7 @@ module.exports = async function csrChecks({page, screenshot}) {
 
   // 2. Launch Generate CSR directly from Port Inspector -> Attached endpoints.
   const attachedRow = page.locator('.port-attachments .attached').filter({hasText: 'testlaptop'});
-  await attachedRow.getByRole('button', {name: 'Generate CSR', exact: true}).click();
+  await attachedRow.getByRole('button', {name: 'CSR', exact: true}).click();
   await dialog.getByRole('heading', {name: 'Generate CSR · testlaptop', exact: true}).waitFor();
   assert.equal(await dialog.getByLabel('Label', {exact: true}).inputValue(), 'testlaptop');
   assert.equal(await dialog.getByLabel('Common Name (CN)', {exact: true}).inputValue(), 'testlaptop');
