@@ -30,6 +30,47 @@ const MIB_CHIPS:readonly {label:string;oids:string[]}[]=[
   {label:'Q-BRIDGE-MIB (.17.7)',oids:['1.3.6.1.2.1.17.7']},
   {label:'LLDP-MIB (1.0.8802.1.1.2)',oids:['1.0.8802.1.1.2']},
 ];
+type EndpointIconKind='laptop'|'workstation'|'phone'|'printer'|'ap'|'camera'|'server'|'switch'|'endpoint';
+const ENDPOINT_ICONS:Record<EndpointIconKind,{label:string;svg:string}>={
+  laptop:{label:'Laptop',svg:'<rect x="2.75" y="3.25" width="10.5" height="7.25" rx="1.2"/><path d="M1.25 12.75h13.5"/>'},
+  workstation:{label:'Workstation',svg:'<rect x="2" y="2.5" width="12" height="8" rx="1.2"/><path d="M8 10.5v2.75M5 13.25h6"/>'},
+  phone:{label:'VoIP phone',svg:'<rect x="2.5" y="3" width="3.25" height="10" rx="1.2"/><rect x="5.75" y="4.25" width="7.75" height="8.25" rx="1.2"/><path d="M8 6.75h3.25M8 9.25h1.25M10.75 9.25h.5"/>'},
+  printer:{label:'Printer',svg:'<path d="M4.5 5.5V2.75h7V5.5"/><rect x="2" y="5.5" width="12" height="5.25" rx="1.2"/><path d="M4.5 9.25h7v4h-7z"/>'},
+  ap:{label:'Access point',svg:'<circle cx="8" cy="11.75" r="1.15" fill="currentColor" stroke="none"/><path d="M5.25 9.25a4 4 0 0 1 5.5 0"/><path d="M2.75 6.75a7.5 7.5 0 0 1 10.5 0"/>'},
+  camera:{label:'IP camera',svg:'<rect x="1.75" y="4.5" width="9" height="7" rx="1.3"/><path d="M10.75 6.75L14.25 5v6l-3.5-1.75"/>'},
+  server:{label:'Server',svg:'<rect x="2.25" y="2.5" width="11.5" height="4.5" rx="1.1"/><rect x="2.25" y="9" width="11.5" height="4.5" rx="1.1"/><circle cx="4.75" cy="4.75" r=".7" fill="currentColor" stroke="none"/><circle cx="4.75" cy="11.25" r=".7" fill="currentColor" stroke="none"/><path d="M7.5 4.75h4M7.5 11.25h4"/>'},
+  switch:{label:'Switch / uplink',svg:'<rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5"/><path d="M4.5 6.25h7m-2-1.75 2 1.75-2 1.75M11.5 9.75h-7m2-1.75-2 1.75 2 1.75"/>'},
+  endpoint:{label:'Endpoint',svg:'<rect x="2.25" y="4.25" width="11.5" height="7.5" rx="1.6"/><circle cx="5.25" cy="8" r="1" fill="currentColor" stroke="none"/><path d="M8.25 8h3"/>'},
+};
+const ENDPOINT_ICON_OPTIONS:readonly [EndpointIconKind,string][]=[
+  ['laptop','Laptop'],['workstation','Workstation / Desktop'],['phone','VoIP phone'],['printer','Printer'],
+  ['ap','Access point / Wi-Fi'],['camera','IP camera'],['server','Server'],['switch','Switch / Uplink'],['endpoint','Generic endpoint'],
+];
+function matchIconText(raw:string):EndpointIconKind|null{
+  const s=raw.trim().toLowerCase();
+  if(!s)return null;
+  if(s in ENDPOINT_ICONS)return s as EndpointIconKind;
+  if(/laptop|notebook|macbook|thinkpad|chromebook|ultrabook/.test(s))return 'laptop';
+  if(/voip|phone|telephone|handset|sip[-_ ]?phone|yealink|polycom|snom|grandstream|avaya/.test(s))return 'phone';
+  if(/printer|laserjet|copier|plotter|scanner|(?:^|[^a-z])mfp(?:$|[^a-z])|xerox|ricoh|kyocera|brother/.test(s))return 'printer';
+  if(/ip[-_ ]?cam|camera|cctv|surveillance|(?:^|[^a-z])nvr(?:$|[^a-z])|(?:^|[^a-z])cam(?:\d|$|[^a-z])/.test(s))return 'camera';
+  if(/access[-_ ]?point|wlan|wi-?fi|wireless|(?:^|[^a-z])w?ap(?:\d|$|[^a-z])/.test(s))return 'ap';
+  if(/server|hypervisor|esxi|proxmox|(?:^|[^a-z])(?:srv|nas|vm|db|radius|dhcp|dns)(?:\d|$|[^a-z])/.test(s))return 'server';
+  if(/switch|router|gateway|firewall|uplink|bridge|(?:^|[^a-z])(?:sw|gw|fw)(?:\d|$|[^a-z])/.test(s))return 'switch';
+  if(/workstation|desktop|computer|imac|terminal|thin[-_ ]?client|kiosk|stationonly|(?:^|[^a-z])pc(?:\d|$|[^a-z])/.test(s))return 'workstation';
+  return null;
+}
+function inferEndpointIcon(e:Pick<Endpoint,'name'|'metadata'>):EndpointIconKind{
+  const meta=e.metadata??{};
+  const explicit=meta.icon?.trim().toLowerCase();
+  if(explicit&&explicit in ENDPOINT_ICONS)return explicit as EndpointIconKind;
+  const metaHints=['icon','device_type','deviceType','type','role','kind','category','profile','class','lldp_capabilities','lldp','vendor','model']
+    .map(k=>meta[k]).filter(Boolean).join(' ');
+  return matchIconText(metaHints)??matchIconText(e.name)??'endpoint';
+}
+const iconSvg=(kind:EndpointIconKind,cls='ep-icon-svg')=>`<svg class="${cls}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ENDPOINT_ICONS[kind].svg}</svg>`;
+const kindIcon=(kind:EndpointIconKind,size:'sm'|'md'='md',muted=false)=>`<span class="ep-icon ep-icon-${size}${muted?' muted-icon':''}" data-icon-kind="${kind}" title="${ENDPOINT_ICONS[kind].label}">${iconSvg(kind)}</span>`;
+const endpointIcon=(e:Pick<Endpoint,'name'|'metadata'|'active'>,size:'sm'|'md'='md')=>kindIcon(inferEndpointIcon(e),size,e.active===false);
 const can=(permission:string)=>ready&&permissions.has(permission);
 const readActions=new Set(['nav','select-port','select-switch','event-port','event-client','event-endpoint','event-latest','event-next','event-previous']);
 const simulationActions=new Set(['pause','resume','advance1','advance','cancel-advance']);
@@ -180,7 +221,7 @@ function render(){
   if(!ready||dialog.open)return;
   const openDetails=[...document.querySelectorAll<HTMLDetailsElement>('.port-detail details[open], #event-history details[open], .event-list details[open]')].map(el=>el.id);
   const disclosure=simulation(),open=disclosure?.open;
-  const focus=disclosure?.contains(document.activeElement)||document.activeElement?.closest('#radius-config,.port-detail,nav,.configuration-actions,#event-history,.event-list')?document.activeElement?.id:undefined;
+  const focus=disclosure?.contains(document.activeElement)||document.activeElement?.closest('#radius-config,.port-detail,.switch-endpoints-card,nav,.configuration-actions,#event-history,.event-list')?document.activeElement?.id:undefined;
   const position={x:scrollX,y:scrollY};
   const reading=page==='events'&&!historyView.follow?[...document.querySelectorAll<HTMLElement>('#event-history [data-event-id]')].find(el=>el.getBoundingClientRect().bottom>0):undefined;
   const anchor=reading?{id:reading.dataset.eventId,top:reading.getBoundingClientRect().top}:undefined;
@@ -218,6 +259,46 @@ function countersTableBody(ports:Port[]){
   const writable=can('configuration:write'),allSelected=ports.length>0&&ports.every(p=>selectedPorts.has(p.id));
   return `<div class="table-wrap"><table><thead><tr>${writable?'<th class="col-check"><input id="select-all-ports" type="checkbox" aria-label="Select all ports" '+(allSelected?'checked':'')+'></th>':''}<th>Interface</th><th>ifIndex / bridge port</th><th>VLANs / Speed</th><th>Admin</th><th>Operational</th><th>In octets</th><th>In unicast</th><th>In discards</th><th>Out octets</th></tr></thead><tbody>${ports.map(p=>`<tr>${writable?`<td class="col-check"><input type="checkbox" class="port-select-cb" data-port-id="${esc(p.id)}" aria-label="Select ${esc(p.name)}" ${selectedPorts.has(p.id)?'checked':''}></td>`:''}<td>${button(esc(p.name),writable?'edit-port':'event-port',p.id,'text-button')}</td><td><code>${p.if_index} / ${p.bridge_port}</code></td><td><code>PVID ${p.pvid}</code>${p.admitted.length>1?` <small>allowed ${esc(p.admitted.join(','))}</small>`:''}<small>${formatSpeed(p.speed)} · LLDP ${esc(p.lldp_mode)}</small></td><td>${p.admin_up?'Up':'Down'}</td><td>${pill(p.operational_up?'Up':'Down',p.operational_up?'green':'')}</td><td>${p.counters.in_octets.toLocaleString()}</td><td>${p.counters.in_ucast.toLocaleString()}</td><td>${p.counters.in_discards.toLocaleString()}</td><td>0</td></tr>`).join('')}</tbody></table></div>`;
 }
+function endpointPortStatus(ep:Endpoint,p:Port,sessionByPortMac:Map<string,AuthSession>,firstSessionByPort:Map<string,AuthSession>,clientByPortMac:Map<string,AuthClient>){
+  if(!p.operational_up)return pill('Link down');
+  if(p.authentication.control==='force-unauthorized')return pill('Unauthorized','amber');
+  if(p.authentication.control==='auto'){
+    const macs=ep.sources.map(s=>s.mac);
+    const activeSession=macs.map(m=>sessionByPortMac.get(`${p.id}\0${m}`)).find(Boolean)??(p.authentication.host_mode==='multi-host'?firstSessionByPort.get(p.id):undefined);
+    if(activeSession)return pill(`Authorized · VLAN ${activeSession.vid}`,'green');
+    const clients=macs.map(m=>clientByPortMac.get(`${p.id}\0${m}`)).filter(Boolean) as AuthClient[];
+    const failed=clients.find(c=>c.status==='failed'||c.status==='blocked');
+    if(failed)return pill(`Auth ${failed.status}`,'amber');
+    return pill('Auth pending','amber');
+  }
+  if(!ep.active)return pill('Traffic off');
+  return pill(`VLAN ${p.pvid}`,'green');
+}
+function switchEndpointsCard(ports:Port[],eps:Endpoint[],multiActive:boolean){
+  const attached:{ep:Endpoint;port:Port}[]=[];
+  for(const port of ports){
+    const rowEps=port.attachments.map(id=>state.endpoints[id]).filter(Boolean).sort((a,b)=>a.name.localeCompare(b.name));
+    for(const ep of rowEps)attached.push({ep,port});
+  }
+  const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>(),clientByPortMac=new Map<string,AuthClient>();
+  for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}
+  for(const c of state.authentication_clients)clientByPortMac.set(`${c.port_id}\0${c.mac}`,c);
+  const enabledRadius=(state.radius?.servers??[]).filter((s:any)=>s.enabled).length;
+  const lldpCount=(state.lldp_neighbors??[]).length;
+  const unattached=Math.max(0,eps.length-attached.length);
+  const subtitle=attached.length
+    ? `${attached.length} attached${unattached?` · ${unattached} unattached in library`:''}`
+    : eps.length?`${eps.length} saved in library · attach from any port`:'No endpoints created yet';
+  const summaryStrip=`<div class="switch-summary-strip"><span class="summary-item"><span class="summary-key">SNMP</span>${pill(state.snmp_status.listener_ready?'Listening':'Setup',state.snmp_status.listener_ready?'green':'amber')}</span><span class="summary-item"><span class="summary-key">LLDP</span><b>${state.switch.lldp_enabled?(lldpCount?`On · ${lldpCount} neighbor${lldpCount===1?'':'s'}`:'On'):'Off'}</b></span><span class="summary-item"><span class="summary-key">RADIUS</span><b>${enabledRadius?`${enabledRadius} server${enabledRadius===1?'':'s'}`:'Not configured'}</b></span><span class="summary-item"><span class="summary-key">Aging</span><b>${state.switch.aging_seconds}s</b></span></div>`;
+  const list=attached.length
+    ? `<div class="switch-endpoints-list" role="list">${attached.map(({ep,port})=>{
+      const isActive=!multiActive&&selected===port.id;
+      const firstMac=ep.sources[0]?.mac;
+      return `<button id="jump-ep-${esc(ep.id)}" type="button" class="endpoint-jump-row ${isActive?'active':''}" data-jump-port="${esc(port.id)}" role="listitem"><span class="ep-jump-left">${endpointIcon(ep,'sm')}<span class="ep-jump-main"><b>${esc(ep.name)}</b><small>${firstMac?`<code>${esc(firstMac)}</code>${ep.sources.length>1?` +${ep.sources.length-1}`:''}`:'No sources'}</small></span></span><span class="ep-jump-meta"><span class="port-chip">P${String(port.bridge_port).padStart(2,'0')} · ${esc(port.name)}</span>${endpointPortStatus(ep,port,sessionByPortMac,firstSessionByPort,clientByPortMac)}</span></button>`;
+    }).join('')}</div>`
+    : `<div class="switch-endpoints-empty"><p class="muted">${eps.length?`${eps.length} endpoint${eps.length===1?'':'s'} saved in the library. Select a port and use Attach endpoint to connect one.`:'No endpoints attached to this switch yet. Create an endpoint or attach one from the port inspector.'}</p></div>`;
+  return `<section class="card switch-endpoints-card" aria-label="Connected endpoints"><div class="card-head"><div><h2>Connected endpoints <span class="count">${attached.length}</span></h2><p>${esc(subtitle)}</p></div>${button('Endpoint library →','nav','endpoints','text-button')}</div>${summaryStrip}${list}</section>`;
+}
 function overview(ports:Port[],eps:Endpoint[],up:number){
   const p=state.ports[selected];
   const writable=can('configuration:write');
@@ -226,11 +307,25 @@ function overview(ports:Port[],eps:Endpoint[],up:number){
   const faceplateBody=`<div class="switch-chassis"><div class="chassis-label"><b>${esc(state.switch.name)}</b><span>BRIDGE ${esc(state.switch.base_mac)}</span></div><div class="port-grid">${ports.map(port=>{
     const isMulti=selectedPorts.has(port.id);
     const isSelected=multiActive?isMulti:selected===port.id;
-    return `<button aria-label="Port ${port.bridge_port}, ${port.operational_up?'up':'down'}" data-action="select-port" data-id="${port.id}" class="port ${port.operational_up?'up':''} ${port.forced_down?'fault':''} ${isSelected?'selected':''} ${isMulti&&multiActive?'multi-selected':''}"><span class="port-number">${String(port.bridge_port).padStart(2,'0')}</span><div class="jack"><i></i><b></b></div><small>${port.link?(port.link.stp_blocked?'LINK·BLK':'LINK'):port.mode==='shared'?'SHARED':'DIRECT'}</small></button>`;
+    const attachedEps=port.attachments.map(id=>state.endpoints[id]).filter(Boolean);
+    const portTag=port.link
+      ? `<span class="port-tag occupied">${iconSvg('switch','port-ep-icon')}<small>${port.link.stp_blocked?'LINK·BLK':'LINK'}</small></span>`
+      : attachedEps.length===1
+        ? `<span class="port-tag occupied">${iconSvg(inferEndpointIcon(attachedEps[0]),'port-ep-icon')}<small>${port.mode==='shared'?'SHARED':'DIRECT'}</small></span>`
+        : attachedEps.length>1
+          ? `<span class="port-tag occupied">${iconSvg(inferEndpointIcon(attachedEps[0]),'port-ep-icon')}<small>×${attachedEps.length}</small></span>`
+          : `<span class="port-tag"><small>${port.mode==='shared'?'SHARED':'DIRECT'}</small></span>`;
+    const tip=port.link
+      ? `Port ${String(port.bridge_port).padStart(2,'0')} · Link to ${port.link.peer_switch_name}:${port.link.peer_port_name}`
+      : attachedEps.length
+        ? `Port ${String(port.bridge_port).padStart(2,'0')} · ${attachedEps.map(e=>e.name).join(', ')}`
+        : '';
+    return `<button aria-label="Port ${port.bridge_port}, ${port.operational_up?'up':'down'}" ${tip?`title="${esc(tip)}"`:''} data-action="select-port" data-id="${port.id}" class="port ${port.operational_up?'up':''} ${port.forced_down?'fault':''} ${isSelected?'selected':''} ${isMulti&&multiActive?'multi-selected':''}"><span class="port-number">${String(port.bridge_port).padStart(2,'0')}</span><div class="jack"><i></i><b></b></div>${portTag}</button>`;
   }).join('')}</div>${ports.length?'':'<p class="muted">No ports configured. Add a port to connect endpoints.</p>'}<div class="chassis-foot"><span>● SYSTEM · ${state.paused?'Ⅱ PAUSED':'● RUNNING'}</span>${button('+ Add port','new-port','','quiet-btn')}</div></div>${writable&&ports.length?'<p class="port-map-hint">Click to inspect · Double-click to configure · Ctrl/Shift+click to select multiple</p>':''}`;
   const countersBody=ports.length?`${countersTableBody(ports)}<div class="counters-foot">${button('+ Add port','new-port','','quiet-btn')}</div>`:`<div class="detail-body"><p class="muted">No ports configured. Add a port to connect endpoints.</p>${button('+ Add port','new-port','','quiet-btn')}</div>`;
   const sidePanel=multiActive?multiPortDetails(ports):(p?portDetails(p):'');
-  return `<div class="stats stats-compact">${[['PORTS UP',`${up}`,`of ${ports.length} configured ports`],['ATTACHED ENDPOINTS',`${Object.keys(state.attachments).length}`,`${eps.length} saved in library`],['LEARNED MAC ADDRESSES',`${state.fdb.length}`,`capacity ${state.switch.fdb_limit.toLocaleString()}`],['CONFIGURED VLANS',`${Object.keys(state.vlans).length}`,`BRIDGE-MIB: VLAN ${state.switch.legacy_vlan}`]].map(([label,v,detail])=>`<div class="stat"><label>${label}</label><strong>${v}</strong><small>${detail}</small></div>`).join('')}</div><div class="overview-columns"><div class="overview-split ${portView==='counters'||!sidePanel?'split-stacked':''}"><section class="card port-card"><div class="card-head"><div><h2>Port map</h2><p>${ports.length} × configured Ethernet ports</p></div><div class="actions"><span class="legend"><i></i> Up <i class="down"></i> Down</span>${viewToggle}</div></div>${portView==='faceplate'?faceplateBody:countersBody}</section>${sidePanel}</div><section class="card"><div class="card-head compact"><h2>Recent activity</h2>${button('View history →','nav','events','text-button')}</div>${events.length?eventTable(events.slice(-4).reverse()):blank('No recent activity','Add an endpoint and attach it to a port.')}</section></div>`;
+  const endpointsCard=switchEndpointsCard(ports,eps,multiActive);
+  return `<div class="stats stats-compact">${[['PORTS UP',`${up}`,`of ${ports.length} configured ports`],['ATTACHED ENDPOINTS',`${Object.keys(state.attachments).length}`,`${eps.length} saved in library`],['LEARNED MAC ADDRESSES',`${state.fdb.length}`,`capacity ${state.switch.fdb_limit.toLocaleString()}`],['CONFIGURED VLANS',`${Object.keys(state.vlans).length}`,`BRIDGE-MIB: VLAN ${state.switch.legacy_vlan}`]].map(([label,v,detail])=>`<div class="stat"><label>${label}</label><strong>${v}</strong><small>${detail}</small></div>`).join('')}</div><div class="overview-columns"><div class="overview-split ${portView==='counters'||!sidePanel?'split-stacked':''}"><section class="card port-card"><div class="card-head"><div><h2>Port map</h2><p>${ports.length} × configured Ethernet ports</p></div><div class="actions"><span class="legend"><i></i> Up <i class="down"></i> Down</span>${viewToggle}</div></div>${portView==='faceplate'?faceplateBody:countersBody}</section>${sidePanel}${endpointsCard}</div><section class="card"><div class="card-head compact"><h2>Recent activity</h2>${button('View history →','nav','events','text-button')}</div>${events.length?eventTable(events.slice(-4).reverse()):blank('No recent activity','Add an endpoint and attach it to a port.')}</section></div>`;
 }
 function portDetails(p:Port){
   const fact=(label:string,value:unknown)=>`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
@@ -243,8 +338,8 @@ function portDetails(p:Port){
         : pill('Available · no endpoint attached');
   const quickBar=`<div class="port-quick-bar"><div class="port-quick-status">${statusPill}${p.forced_down?pill('Forced link fault','amber'):''}${!p.admin_up?pill('Admin down'):''}</div><div class="actions">${button(p.admin_up?'Admin down':'Admin up','port-toggle-admin',p.id)}${button(p.forced_down?'Clear link fault':'Force link fault','port-toggle-fault',p.id,p.forced_down?'primary':'')}</div></div>`;
   const linkSection=p.link
-    ? `<section class="port-attachments"><div class="subsection-head"><h3>Inter-switch link</h3><div class="actions">${button('Edit link','edit-link',p.link.link_id)}${button('Disconnect link','delete-link',p.link.link_id,'danger')}</div></div><div class="attached"><div><b>${esc(p.link.peer_switch_name)} · ${esc(p.link.peer_port_name)}</b><small>${p.link.speed_mbps} Mbps · STP ${esc(p.link.stp_state)}${p.link.lldp_neighbor?` · LLDP: ${esc(p.link.lldp_neighbor.sys_name)} (${esc(p.link.lldp_neighbor.chassis_mac)})`:' · No LLDP neighbor'}</small></div><div>${pill(p.link.stp_state==='forwarding'?'Forwarding':p.link.stp_state==='blocking'?'STP blocked':'Down',p.link.stp_state==='forwarding'?'green':p.link.stp_state==='blocking'?'amber':'')}</div></div></section>`
-    : `<section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3><div class="actions">${button('+ Attach endpoint','attach-port',p.id)}</div></div>${p.attachments.map(id=>`<div class="attached"><div><b>${esc(state.endpoints[id].name)}</b><small>${state.endpoints[id].sources.length} traffic source${state.endpoints[id].sources.length===1?'':'s'} · ${state.endpoints[id].active?'Traffic enabled':'Traffic disabled'}</small></div><div>${button('Edit','edit-endpoint',id)}${button('Supplicant profiles','supplicants',id)}<button data-action="detach" data-id="${esc(id)}" aria-label="Disconnect ${esc(state.endpoints[id].name)}" ${disconnecting.has(id)?'disabled':''}>Disconnect</button></div></div>`).join('')||'<p class="muted">No endpoint attached.</p>'}</section>`;
+    ? `<section class="port-attachments"><div class="subsection-head"><h3>Inter-switch link</h3><div class="actions">${button('Edit link','edit-link',p.link.link_id)}${button('Disconnect link','delete-link',p.link.link_id,'danger')}</div></div><div class="attached"><div class="ep-identity">${kindIcon('switch')}<div class="ep-identity-text"><b>${esc(p.link.peer_switch_name)} · ${esc(p.link.peer_port_name)}</b><small>${p.link.speed_mbps} Mbps · STP ${esc(p.link.stp_state)}${p.link.lldp_neighbor?` · LLDP: ${esc(p.link.lldp_neighbor.sys_name)} (${esc(p.link.lldp_neighbor.chassis_mac)})`:' · No LLDP neighbor'}</small></div></div><div>${pill(p.link.stp_state==='forwarding'?'Forwarding':p.link.stp_state==='blocking'?'STP blocked':'Down',p.link.stp_state==='forwarding'?'green':p.link.stp_state==='blocking'?'amber':'')}</div></div></section>`
+    : `<section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3><div class="actions">${button('+ Attach endpoint','attach-port',p.id)}</div></div>${p.attachments.map(id=>{const ep=state.endpoints[id];return `<div class="attached"><div class="ep-identity">${endpointIcon(ep)}<div class="ep-identity-text"><b>${esc(ep.name)}</b><small>${ep.sources.length} traffic source${ep.sources.length===1?'':'s'} · ${ep.active?'Traffic enabled':'Traffic disabled'}</small></div></div><div>${button('Edit','edit-endpoint',id)}${button('Supplicant profiles','supplicants',id)}<button data-action="detach" data-id="${esc(id)}" aria-label="Disconnect ${esc(ep.name)}" ${disconnecting.has(id)?'disabled':''}>Disconnect</button></div></div>`;}).join('')||'<p class="muted">No endpoint attached.</p>'}</section>`;
   return `<section class="card port-detail" aria-label="Selected port details"><div class="card-head port-heading"><div><div class="eyebrow">PORT ${String(p.bridge_port).padStart(2,'0')}</div><h2>${esc(p.name)}</h2><div class="port-meta">ifIndex ${p.if_index} · ${formatSpeed(p.speed)} · ${p.learned_count} learned MAC address${p.learned_count===1?'':'es'}</div></div><div class="actions">${pill(p.operational_up?'Link up':'Link down',p.operational_up?'green':'')}${button('Configure port','edit-port',p.id)}${button('Delete port','delete-port',p.id,'danger')}</div></div><div class="detail-body">${quickBar}<div class="port-properties"><section class="port-fact-group"><h3>Link</h3><dl>${fact('Admin / carrier',`${p.admin_up?'Enabled':'Disabled'} / ${p.carrier?'Present':'Absent'}`)}${fact('Mode',p.link?'Inter-switch link':p.mode)}${p.mode==='shared'&&!p.link?fact('Shared link partner',p.shared_partner?'Present':'Absent'):''}${fact('Forced link fault',p.forced_down?'Active':'Off')}${fact('LLDP mode',state.switch.lldp_enabled?p.lldp_mode:'disabled (switch LLDP off)')}</dl></section><section class="port-fact-group"><h3>Configured VLANs</h3><dl>${fact('Port VLAN ID (PVID)',p.pvid)}${fact('Allowed VLANs (configured)',p.admitted.join(', '))}${fact('Untagged VLANs',p.untagged.join(', ')||'—')}${fact('Forbidden VLANs',p.forbidden.join(', ')||'—')}</dl></section></div>${linkSection}<section class="port-authentication">${authenticationDetail(p)}</section></div></section>`;
 }
 function topologyDiagram(){
@@ -318,14 +413,17 @@ function authenticationDetail(p:Port){
   const addresses=[...new Set([...p.attachments.flatMap(id=>state.endpoints[id].sources.map(s=>s.mac)),...clients.map(c=>c.mac),...sessions.map(s=>s.mac)])];
   const policy=p.authentication;
 
-  return `<div class="subsection-head"><div><h3>Port access</h3></div><div class="access-policy">${pill(accessControlLabel(policy.control))}${pill(hostModeLabel(policy.host_mode))}${pill(authenticationMethodLabel(policy.method))}</div></div>${addresses.length?`<div class="table-wrap"><table class="authentication-clients"><thead><tr><th>Client MAC</th><th>Access</th><th>Method / reason</th><th>Effective VLAN</th><th>Session</th><th>Admitted packets</th></tr></thead><tbody>${addresses.map(mac=>{
+  return `<div class="subsection-head"><div><h3>Port access</h3></div><div class="access-policy">${pill(accessControlLabel(policy.control))}${pill(hostModeLabel(policy.host_mode))}${pill(authenticationMethodLabel(policy.method))}</div></div>${addresses.length?`<div class="table-wrap"><table class="authentication-clients"><thead><tr><th>Client MAC</th><th>Access</th><th>Method / reason</th><th>Effective VLAN</th><th>Session</th><th>Admitted packets</th><th>Details</th></tr></thead><tbody>${addresses.map(mac=>{
     const client=clientsByMac.get(mac),session=sessionsByMac.get(mac)??(policy.host_mode==='multi-host'?sessions[0]:undefined);
     const status=policy.control==='force-authorized'?'Force authorized':policy.control==='force-unauthorized'?'Force unauthorized':session?'Authorized':client?.status??'Waiting';
-    return `<tr data-client-mac="${esc(mac)}"><td data-label="Client MAC"><code>${esc(mac)}</code></td><td data-label="Access">${pill(status,policy.control==='force-authorized'||session?'green':'')}</td><td data-label="Method / reason">${esc(authenticationMethodLabel(session?.method??client?.method??'—'))}<small>${esc(client?.reason??'')}</small>${client?.response?`<details id="current-response-${esc(p.id)}-${esc(mac)}"><summary id="current-response-toggle-${esc(p.id)}-${esc(mac)}">Returned RADIUS attributes</summary>${responseAttributes(client.response)}</details>`:''}${authenticationHistory(p,mac,portAccessEvents)}</td><td data-label="Effective VLAN">${session?`${session.vid}<small>${esc(session.source==='radius'?'RADIUS-assigned':session.source==='port-default'?'Port default (PVID)':session.source)}</small>`:policy.control==='force-authorized'?`${p.pvid}<small>Port default (PVID)</small>`:'—'}</td><td data-label="Session">${session?`<code>${esc(session.id)}</code><small>Started ${duration(session.started_ms)}${session.mac!==mac?' · Shared service':''}</small><small>${session.lease_deadline_ms===null?'':`Session timeout at ${duration(session.lease_deadline_ms)} (simulation time) · `}${session.idle_deadline_ms===null?'':`Idle timeout at ${duration(session.idle_deadline_ms)} (simulation time)`}</small>${session.mac===mac?`<div class="session-actions">${button('Reauthenticate','radius-reauthenticate',session.id)}${button('Restart authentication','radius-restart',session.id)}</div>`:''}`:'—'}</td><td data-label="Admitted packets">${session?`${session.in_packets}<small>Accounting: ${!state.radius.accounting.enabled?'disabled':`${accountingBySession.get(session.id)??0} queued`}</small>`:'—'}</td></tr>`;
+    const statusStyle=policy.control==='force-authorized'||session?'green':(client?.status==='failed'||client?.status==='blocked'||policy.control==='force-unauthorized')?'amber':'';
+    const timeoutText=session?`${session.lease_deadline_ms===null?'':`Session timeout at ${duration(session.lease_deadline_ms)} (simulation time)${session.idle_deadline_ms!==null?' · ':''}`}${session.idle_deadline_ms===null?'':`Idle timeout at ${duration(session.idle_deadline_ms)} (simulation time)`}`:'';
+    const actionsHtml=session&&session.mac===mac?`<div class="session-actions">${button('Reauthenticate','radius-reauthenticate',session.id)}${button('Restart authentication','radius-restart',session.id)}</div>`:'';
+    return `<tr data-client-mac="${esc(mac)}"><td class="auth-cell" data-label="Client MAC"><code>${esc(mac)}</code></td><td class="auth-cell auth-cell-access" data-label="Access">${pill(status,statusStyle)}</td><td class="auth-cell" data-label="Method / reason">${esc(authenticationMethodLabel(session?.method??client?.method??'—'))}${client?.reason?`<small>${esc(client.reason)}</small>`:''}</td><td class="auth-cell" data-label="Effective VLAN">${session?`${session.vid}<small>${esc(session.source==='radius'?'RADIUS-assigned':session.source==='port-default'?'Port default (PVID)':session.source)}</small>`:policy.control==='force-authorized'?`${p.pvid}<small>Port default (PVID)</small>`:'—'}</td><td class="auth-cell" data-label="Session">${session?`<code class="session-id">${esc(session.id)}</code><small>Started ${duration(session.started_ms)}${session.mac!==mac?' · Shared service':''}</small>${timeoutText?`<small>${timeoutText}</small>`:''}`:'—'}</td><td class="auth-cell" data-label="Admitted packets">${session?`${session.in_packets}<small>Accounting: ${!state.radius.accounting.enabled?'disabled':`${accountingBySession.get(session.id)??0} queued`}</small>`:'—'}</td><td class="auth-cell-footer"><div class="auth-disclosures">${client?.response?`<details id="current-response-${esc(p.id)}-${esc(mac)}"><summary id="current-response-toggle-${esc(p.id)}-${esc(mac)}">Returned RADIUS attributes</summary>${responseAttributes(client.response)}</details>`:''}${authenticationHistory(p,mac,portAccessEvents)}</div>${actionsHtml}</td></tr>`;
   }).join('')}</tbody></table></div>`:'<p class="muted">No client sources on this port.</p>'}`;
 }
 function sourceConditions(e:Endpoint,sessionByPortMac:Map<string,AuthSession>,firstSessionByPort:Map<string,AuthSession>,portSets:Map<string,{admitted:Set<number>;forbidden:Set<number>}>){const pid=state.attachments[e.id];if(!pid)return '';const p=state.ports[pid];const sets=portSets.get(pid)!;const invalid=e.sources.filter(s=>{const session=p.authentication.control==='auto'?(sessionByPortMac.get(`${pid}\0${s.mac}`)??(p.authentication.host_mode==='multi-host'?firstSessionByPort.get(pid):undefined)):undefined;const vid=session?.vid??(s.tag==='untagged'?p.pvid:s.tag);return !state.vlans[String(vid)]||sets.forbidden.has(vid)||(session?s.tag!=='untagged'&&s.tag!==vid:!sets.admitted.has(vid));});return invalid.length?pill(`${invalid.length} rejected VLAN source${invalid.length>1?'s':''}`,'amber'):'';}
-function endpoints(){const all=values(state.endpoints),needle=search.toLowerCase(),eps=needle?all.filter(e=>`${e.name} ${e.sources.map(s=>s.mac).join(' ')}`.toLowerCase().includes(needle)):all;const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>();for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}const portSets=new Map(values(state.ports).map(p=>[p.id,{admitted:new Set(p.admitted),forbidden:new Set(p.forbidden)}]));return `<section class="card"><div class="card-head"><div><h2>Endpoint library <span class="count">${all.length}</span></h2></div><div class="actions"><input id="search" placeholder="Search name or MAC…" aria-label="Search endpoints" value="${esc(search)}">${button('+ New endpoint','new-endpoint','','primary')}</div></div>${eps.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Source MAC addresses</th><th>Activity</th><th>Attachment</th><th></th></tr></thead><tbody>${eps.map(e=>`<tr><td><b>${esc(e.name)}</b></td><td>${e.sources.slice(0,3).map(s=>`<div class="source-line"><code>${esc(s.mac)}</code>${pill(s.tag==='untagged'?'untagged':`VLAN ${s.tag}`)}</div>`).join('')||'<span class="muted">No sources</span>'}${e.sources.length>3?`<small>+${e.sources.length-3} more sources</small>`:''}${sourceConditions(e,sessionByPortMac,firstSessionByPort,portSets)}</td><td>${pill(e.active?'Traffic enabled':'Traffic disabled',e.active?'green':'')}</td><td>${can('configuration:write')?(state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'attachment',e.id,'text-button'):button('Attach →','attachment',e.id,'text-button')):state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'event-port',state.attachments[e.id],'text-button'):'Disconnected'}</td><td class="row-actions">${button('Edit','edit-endpoint',e.id)}${button('Supplicant profiles','supplicants',e.id)}${button('Clone','clone',e.id)}${button('×','delete-endpoint',e.id,'danger')}</td></tr>`).join('')}</tbody></table></div>`:blank('No endpoints configured','Create an endpoint with one or more MAC sources, then connect it to a port.',button('+ Create endpoint','new-endpoint','','primary'))}</section>`;}
+function endpoints(){const all=values(state.endpoints),needle=search.toLowerCase(),eps=needle?all.filter(e=>`${e.name} ${e.sources.map(s=>s.mac).join(' ')}`.toLowerCase().includes(needle)):all;const sessionByPortMac=new Map<string,AuthSession>(),firstSessionByPort=new Map<string,AuthSession>();for(const s of state.authentication_sessions){sessionByPortMac.set(`${s.port_id}\0${s.mac}`,s);if(!firstSessionByPort.has(s.port_id))firstSessionByPort.set(s.port_id,s);}const portSets=new Map(values(state.ports).map(p=>[p.id,{admitted:new Set(p.admitted),forbidden:new Set(p.forbidden)}]));return `<section class="card"><div class="card-head"><div><h2>Endpoint library <span class="count">${all.length}</span></h2></div><div class="actions"><input id="search" placeholder="Search name or MAC…" aria-label="Search endpoints" value="${esc(search)}">${button('+ New endpoint','new-endpoint','','primary')}</div></div>${eps.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint</th><th>Source MAC addresses</th><th>Activity</th><th>Attachment</th><th></th></tr></thead><tbody>${eps.map(e=>`<tr><td><div class="ep-identity">${endpointIcon(e,'sm')}<b>${esc(e.name)}</b></div></td><td>${e.sources.slice(0,3).map(s=>`<div class="source-line"><code>${esc(s.mac)}</code>${pill(s.tag==='untagged'?'untagged':`VLAN ${s.tag}`)}</div>`).join('')||'<span class="muted">No sources</span>'}${e.sources.length>3?`<small>+${e.sources.length-3} more sources</small>`:''}${sourceConditions(e,sessionByPortMac,firstSessionByPort,portSets)}</td><td>${pill(e.active?'Traffic enabled':'Traffic disabled',e.active?'green':'')}</td><td>${can('configuration:write')?(state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'attachment',e.id,'text-button'):button('Attach →','attachment',e.id,'text-button')):state.attachments[e.id]?button(esc(state.ports[state.attachments[e.id]].name),'event-port',state.attachments[e.id],'text-button'):'Disconnected'}</td><td class="row-actions">${button('Edit','edit-endpoint',e.id)}${button('Supplicant profiles','supplicants',e.id)}${button('Clone','clone',e.id)}${button('×','delete-endpoint',e.id,'danger')}</td></tr>`).join('')}</tbody></table></div>`:blank('No endpoints configured','Create an endpoint with one or more MAC sources, then connect it to a port.',button('+ Create endpoint','new-endpoint','','primary'))}</section>`;}
 function vlans(){const admitted=new Map<number,number[]>(),untagged=new Map<number,number[]>(),forbidden=new Map<number,number[]>(),learned=new Map<number,number>();for(const p of values(state.ports)){for(const vid of p.admitted){const a=admitted.get(vid);if(a)a.push(p.bridge_port);else admitted.set(vid,[p.bridge_port]);}for(const vid of p.untagged){const a=untagged.get(vid);if(a)a.push(p.bridge_port);else untagged.set(vid,[p.bridge_port]);}for(const vid of p.forbidden){const a=forbidden.get(vid);if(a)a.push(p.bridge_port);else forbidden.set(vid,[p.bridge_port]);}}for(const r of state.fdb)learned.set(r.vid,(learned.get(r.vid)??0)+1);return `<section class="card"><div class="card-head"><div><h2>VLAN inventory</h2></div>${button('+ Add VLAN','new-vlan','','primary')}</div><div class="table-wrap"><table><thead><tr><th>VLAN</th><th>Name</th><th>FDB ID</th><th>Member ports (configured)</th><th>Untagged ports</th><th>Forbidden ports</th><th>Learned</th><th></th></tr></thead><tbody>${values(state.vlans).sort((a,b)=>a.vid-b.vid).map(v=>`<tr><td>${pill(String(v.vid),v.vid===1?'green':'')}</td><td><b>${esc(v.name)}</b>${v.vid===1?'<small>Permanent default</small>':''}</td><td><code>${v.fdb_id}</code></td><td>${admitted.get(v.vid)?.join(', ')||'—'}</td><td>${untagged.get(v.vid)?.join(', ')||'—'}</td><td>${forbidden.get(v.vid)?.join(', ')||'—'}</td><td>${learned.get(v.vid)??0}</td><td class="row-actions">${button('Rename','edit-vlan',String(v.vid))}${v.vid!==1?button('Delete','delete-vlan',String(v.vid),'danger'):''}</td></tr>`).join('')}</tbody></table></div></section>`;}
 function fdb(){return `<section class="card"><div class="card-head"><div><h2>MAC address table <span class="count">${state.fdb.length}</span></h2><p>MAC aging time: ${state.switch.aging_seconds}s · BRIDGE-MIB scope: VLAN ${state.switch.legacy_vlan}</p></div>${button('Clear dynamic MAC entries…','clear')}</div>${state.fdb.length?`<div class="table-wrap"><table><thead><tr><th>MAC address</th><th>VID</th><th>FDB ID</th><th>Bridge port</th><th>ifIndex</th><th>Last observed</th><th>Expires in</th></tr></thead><tbody>${[...state.fdb].sort((a,b)=>a.vid-b.vid||a.mac.localeCompare(b.mac)).map(r=>`<tr><td><code>${esc(r.mac)}</code></td><td>${pill(String(r.vid))}</td><td>${r.fdb_id}</td><td>${r.bridge_port}</td><td>${r.if_index}</td><td><code>${duration(r.last_seen_ms)}</code></td><td><code>${(r.remaining_ms/1000).toFixed(1)}s</code></td></tr>`).join('')}</tbody></table></div>`:blank('Waiting for source activity','Enable simulated traffic and attach the endpoint to an up port with an allowed VLAN. Learning starts after its initial delay.',button('Open endpoint library →','nav','endpoints','primary'))}</section>`;}
 type HistoryEvent = {id:number;kind:string;simulation_ms:number;revision?:number;uptime?:number;[key:string]:any};
@@ -776,9 +874,13 @@ function editEndpoint(id?:string,attachPortId?:string){
   const e=id?state.endpoints[id]:undefined;
   const attachPort=attachPortId?state.ports[attachPortId]:undefined;
   const hasMeta=!!(e&&Object.keys(e.metadata??{}).length);
+  const initialExplicit=e?.metadata?.icon?.trim().toLowerCase();
+  const initialIcon=(initialExplicit&&initialExplicit in ENDPOINT_ICONS)?initialExplicit:'';
+  let iconChanged=false;
   const title=e?'Edit endpoint':attachPort?`Create & attach endpoint · ${esc(attachPort.name)}`:'Create endpoint';
   const submitLabel=e?'Save endpoint':attachPort?'Create & attach endpoint':'Create endpoint';
-  form(title,`${attachPort?`<p class="hint">This endpoint will be attached directly to <b>${esc(attachPort.name)}</b> upon creation.</p>`:''}${input('Display name','name',e?.name??'','text','required maxlength="255"')}${check('Generate simulated traffic','active',e?.active??true)}<div class="section-label">TRAFFIC SOURCES</div><div id="source-rows">${e?e.sources.map(s=>sourceRow(s)).join(''):sourceRow()}</div><button type="button" id="add-source">+ Add source</button><details class="metadata-drawer" ${hasMeta?'open':''}><summary>Optional JSON metadata${hasMeta?` (${Object.keys(e!.metadata).length})`:''}</summary><label class="metadata">Metadata (JSON object, optional)<textarea name="metadata" rows="3">${esc(JSON.stringify(e?.metadata??{},null,2))}</textarea></label></details>`,async (f,commit)=>{
+  const iconOptions=opt('','Auto (from name / metadata)',!initialIcon)+ENDPOINT_ICON_OPTIONS.map(([k,lbl])=>opt(k,lbl,initialIcon===k)).join('');
+  form(title,`${attachPort?`<p class="hint">This endpoint will be attached directly to <b>${esc(attachPort.name)}</b> upon creation.</p>`:''}<div class="form-grid">${input('Display name','name',e?.name??'','text','required maxlength="255"')}<div class="field-wrap"><label for="ep-icon-select">Device icon</label><div class="icon-select-row"><span id="ep-icon-preview"></span><select id="ep-icon-select" name="icon_type">${iconOptions}</select></div></div></div>${check('Generate simulated traffic','active',e?.active??true)}<div class="section-label">TRAFFIC SOURCES</div><div id="source-rows">${e?e.sources.map(s=>sourceRow(s)).join(''):sourceRow()}</div><button type="button" id="add-source">+ Add source</button><details class="metadata-drawer" ${hasMeta?'open':''}><summary>Optional JSON metadata${hasMeta?` (${Object.keys(e!.metadata).length})`:''}</summary><label class="metadata">Metadata (JSON object, optional)<textarea name="metadata" rows="3">${esc(JSON.stringify(e?.metadata??{},null,2))}</textarea></label></details>`,async (f,commit)=>{
     const d=data(f);
     const sources=[...f.querySelectorAll<HTMLElement>('.source-row')].map(row=>{
       const v=(name:string)=>row.querySelector<HTMLInputElement>(`[name=${name}]`)!.value;
@@ -788,12 +890,32 @@ function editEndpoint(id?:string,attachPortId?:string){
       if(row.dataset.sourceId)source.id=row.dataset.sourceId;
       return source;
     });
-    const created=await commit(id?`/endpoints/${id}`:'/endpoints',id?'PATCH':'POST',{name:d.name,active:!!d.active,metadata:JSON.parse(String(d.metadata)),sources});
+    const metadata=JSON.parse(String(d.metadata));
+    if(iconChanged){
+      const chosen=String(d.icon_type||'').trim();
+      if(chosen)metadata.icon=chosen;
+      else delete metadata.icon;
+    }
+    const created=await commit(id?`/endpoints/${id}`:'/endpoints',id?'PATCH':'POST',{name:d.name,active:!!d.active,metadata,sources});
     if(attachPort&&created?.id){
       await commit(`/endpoints/${encodeURIComponent(created.id)}/attachment`,'PUT',{port_id:attachPort.id},created.configuration_revision);
       return `Created and attached to ${attachPort.name}`;
     }
   },submitLabel);
+  const nameInp=dialog.querySelector<HTMLInputElement>('[name=name]')!;
+  const iconSel=dialog.querySelector<HTMLSelectElement>('[name=icon_type]')!;
+  const metaArea=dialog.querySelector<HTMLTextAreaElement>('[name=metadata]')!;
+  const previewSlot=dialog.querySelector<HTMLElement>('#ep-icon-preview')!;
+  const syncIconPreview=()=>{
+    let parsed:Record<string,string>={};
+    try{const obj=JSON.parse(metaArea.value||'{}');if(obj&&typeof obj==='object'&&!Array.isArray(obj))parsed=obj;}catch{/* ignore invalid draft JSON */}
+    const draftMeta=iconSel.value?{...parsed,icon:iconSel.value}:iconChanged?Object.fromEntries(Object.entries(parsed).filter(([k])=>k!=='icon')):parsed;
+    previewSlot.innerHTML=endpointIcon({name:nameInp.value,metadata:draftMeta,active:true});
+  };
+  iconSel.addEventListener('change',()=>{iconChanged=true;syncIconPreview();});
+  nameInp.addEventListener('input',syncIconPreview);
+  metaArea.addEventListener('input',syncIconPreview);
+  syncIconPreview();
   dialog.querySelector('#add-source')!.addEventListener('click',()=>dialog.querySelector('#source-rows')!.insertAdjacentHTML('beforeend',sourceRow()));
 }
 function attachment(id?:string,port?:string){
@@ -811,7 +933,17 @@ function attachment(id?:string,port?:string){
     const occ=p.attachments.length?p.mode==='direct'?`Occupied (${state.endpoints[p.attachments[0]]?.name??'1 attached'})`:`${p.attachments.length} attached`:'Available';
     return opt(p.id,`${p.name} · ${p.mode} · ${occ}`,p.id===targetPort);
   }).join('');
-  form('Attach or move endpoint',`${select('Endpoint','endpoint',endpointOptions)}${select('Destination port','port',portOptions)}<p class="hint">Direct ports accept one endpoint; inter-switch links cannot accept endpoints.</p><div class="inline-callout"><span>Need a new endpoint for this port?</span><button type="button" id="create-and-attach-btn">+ Create &amp; attach new endpoint</button></div>${id&&state.attachments[id]?'<button type="submit" formnovalidate id="detach" class="danger">Disconnect endpoint</button>':''}`,async (f,commit,submitter)=>{if(submitter?.id==='detach'){await commit(`/endpoints/${id}/attachment`,'DELETE');return 'Endpoint disconnected';}const d=data(f);await commit(`/endpoints/${d.endpoint}/attachment`,'PUT',{port_id:d.port});},'Connect endpoint');
+  form('Attach or move endpoint',`${select('Endpoint','endpoint',endpointOptions)}<div id="attach-ep-preview" class="ep-preview-bar"></div>${select('Destination port','port',portOptions)}<p class="hint">Direct ports accept one endpoint; inter-switch links cannot accept endpoints.</p><div class="inline-callout"><span>Need a new endpoint for this port?</span><button type="button" id="create-and-attach-btn">+ Create &amp; attach new endpoint</button></div>${id&&state.attachments[id]?'<button type="submit" formnovalidate id="detach" class="danger">Disconnect endpoint</button>':''}`,async (f,commit,submitter)=>{if(submitter?.id==='detach'){await commit(`/endpoints/${id}/attachment`,'DELETE');return 'Endpoint disconnected';}const d=data(f);await commit(`/endpoints/${d.endpoint}/attachment`,'PUT',{port_id:d.port});},'Connect endpoint');
+  const epSel=dialog.querySelector<HTMLSelectElement>('[name=endpoint]')!;
+  const epPreview=dialog.querySelector<HTMLElement>('#attach-ep-preview')!;
+  const syncAttachPreview=()=>{
+    const ep=state.endpoints[epSel.value];
+    if(!ep){epPreview.innerHTML='';return;}
+    const mac0=ep.sources[0]?.mac;
+    epPreview.innerHTML=`${endpointIcon(ep)}<div class="ep-identity-text"><b>${esc(ep.name)}</b><small>${ep.sources.length} source${ep.sources.length===1?'':'s'}${mac0?` · ${esc(mac0)}`:''} · ${ep.active?'Traffic enabled':'Traffic disabled'}</small></div>`;
+  };
+  epSel.addEventListener('change',syncAttachPreview);
+  syncAttachPreview();
   dialog.querySelector('#create-and-attach-btn')!.addEventListener('click',()=>{
     const chosenPort=dialog.querySelector<HTMLSelectElement>('[name=port]')?.value||port;
     dismissForm();
@@ -1220,6 +1352,15 @@ app.addEventListener('click',async e=>{
   if(clearSel){selectedPorts.clear();render();return;}
   const rmSel=(e.target as HTMLElement).closest<HTMLElement>('[data-remove-selected-port]');
   if(rmSel){selectedPorts.delete(rmSel.dataset.removeSelectedPort!);if(selectedPorts.size===1)selected=[...selectedPorts][0];render();return;}
+  const jumpPort=(e.target as HTMLElement).closest<HTMLElement>('[data-jump-port]');
+  if(jumpPort){
+    const pid=jumpPort.dataset.jumpPort!;
+    if(state.ports[pid]){
+      selectedPorts.clear();selected=pid;lastClickedPort=pid;render();
+      if(window.innerWidth<=1100)document.querySelector('.port-detail')?.scrollIntoView({block:'start'});
+    }
+    return;
+  }
   const target=(e.target as HTMLElement).closest<HTMLElement>('[data-action]');if(!target)return;const a=target.dataset.action!,id=target.dataset.id!;if(!actionAllowed(a)){e.preventDefault();return;}if(a!=='select-port'){lastPortClickId='';lastPortClickAt=0;}try{
   if(a==='nav'){closeSimulation();page=id;search='';render();}
   else if(a==='event-port'){selectedPorts.clear();selected=id;lastClickedPort=id;page='overview';render();document.querySelector('.port-detail')?.scrollIntoView({block:'start'});}

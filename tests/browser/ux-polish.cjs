@@ -184,20 +184,21 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator(`button[data-action=select-port][data-id="${targetPort.id}"]`).click();
 
   // Inline quick Admin down / Admin up and Force link fault / Clear link fault toggles.
-  const patchPort = async selector => {
+  const patchPort = async (selector, nextLabel) => {
     const resp = page.waitForResponse(r => r.url().endsWith(`/api/v1/ports/${targetPort.id}`) && r.request().method() === 'PATCH');
     await page.locator(selector).click();
     assert.equal((await resp).status(), 200);
+    await page.locator(selector).filter({hasText: nextLabel}).waitFor();
   };
-  await patchPort('.port-quick-bar button[data-action=port-toggle-admin]');
+  await patchPort('.port-quick-bar button[data-action=port-toggle-admin]', 'Admin up');
   assert.equal((await state()).ports[targetPort.id].admin_up, false);
   await page.locator('#configuration-status.config-pill.unsaved').waitFor();
   await page.locator('#save-configuration.primary.save-highlight').waitFor();
-  await patchPort('.port-quick-bar button[data-action=port-toggle-admin]');
+  await patchPort('.port-quick-bar button[data-action=port-toggle-admin]', 'Admin down');
   assert.equal((await state()).ports[targetPort.id].admin_up, true);
-  await patchPort('.port-quick-bar button[data-action=port-toggle-fault]');
+  await patchPort('.port-quick-bar button[data-action=port-toggle-fault]', 'Clear link fault');
   assert.equal((await state()).ports[targetPort.id].forced_down, true);
-  await patchPort('.port-quick-bar button[data-action=port-toggle-fault]');
+  await patchPort('.port-quick-bar button[data-action=port-toggle-fault]', 'Force link fault');
   assert.equal((await state()).ports[targetPort.id].forced_down, false);
 
   // Configure port: grouped sections, speed presets, visual 802.1Q matrix, conditional fields.
@@ -278,8 +279,10 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator('.port-detail').getByRole('button', {name: '+ Attach endpoint', exact: true}).click();
   const epOptionTexts = await dialog.locator('select[name=endpoint] option').allTextContents();
   assert.ok(epOptionTexts.some(t => t.includes('Unattached') || t.includes('will move')));
+  await dialog.locator('#attach-ep-preview .ep-icon svg').waitFor();
   await dialog.locator('#create-and-attach-btn').click();
   await dialog.getByLabel('Display name', {exact: true}).fill('One-Step Workstation');
+  assert.equal(await dialog.locator('#ep-icon-preview .ep-icon').getAttribute('data-icon-kind'), 'workstation');
   await dialog.locator('.gen-mac').click();
   const generatedMac = await dialog.getByLabel('MAC address', {exact: true}).inputValue();
   assert.match(generatedMac, /^02:[0-9a-f]{2}(:[0-9a-f]{2}){4}$/);
@@ -293,6 +296,142 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.equal(createdEp.sources[0].mac, generatedMac);
   assert.equal(createdEp.sources[0].tag, 100);
   assert.equal(afterAttach.attachments[createdEp.id], freePort.id);
+
+  // Verify endpoint icons across faceplate, Port Inspector, Connected endpoints card, and Endpoint library,
+  // plus explicit Device icon selection and click-to-jump from Connected endpoints.
+  const secondFreePort = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
+  assert.ok(secondFreePort, 'Expected a second free port for laptop icon check');
+  await page.locator(`button[data-action=select-port][data-id="${secondFreePort.id}"]`).click();
+  await page.locator('.port-detail').getByRole('button', {name: '+ Attach endpoint', exact: true}).click();
+  await dialog.locator('#create-and-attach-btn').click();
+  await dialog.getByLabel('Display name', {exact: true}).fill('Lab Laptop');
+  assert.equal(await dialog.locator('#ep-icon-preview .ep-icon').getAttribute('data-icon-kind'), 'laptop');
+  await dialog.locator('.gen-mac').click();
+  await dialog.getByRole('button', {name: 'Create & attach endpoint', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+
+  const iconChecks = await page.evaluate(({workstationPortId, laptopPortId}) => {
+    const svgReady = el => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const wsPortIcon = document.querySelector(`button.port[data-id="${workstationPortId}"] .port-ep-icon`);
+    const lapPortIcon = document.querySelector(`button.port[data-id="${laptopPortId}"] .port-ep-icon`);
+    const detailIcon = document.querySelector('.port-attachments .ep-icon[data-icon-kind="laptop"] svg');
+    const cardWsIcon = document.querySelector(`.switch-endpoints-card [data-jump-port="${workstationPortId}"] .ep-icon[data-icon-kind="workstation"] svg`);
+    const cardLapIcon = document.querySelector(`.switch-endpoints-card [data-jump-port="${laptopPortId}"] .ep-icon[data-icon-kind="laptop"] svg`);
+    const emptyPortWithIcon = [...document.querySelectorAll('button.port')].some(btn => !btn.title && btn.querySelector('.port-ep-icon'));
+    return {
+      wsPortIcon: svgReady(wsPortIcon),
+      lapPortIcon: svgReady(lapPortIcon),
+      detailIcon: svgReady(detailIcon),
+      cardWsIcon: svgReady(cardWsIcon),
+      cardLapIcon: svgReady(cardLapIcon),
+      emptyPortWithIcon,
+    };
+  }, {workstationPortId: freePort.id, laptopPortId: secondFreePort.id});
+  assert.deepEqual(iconChecks, {wsPortIcon: true, lapPortIcon: true, detailIcon: true, cardWsIcon: true, cardLapIcon: true, emptyPortWithIcon: false});
+
+  // Clicking an endpoint in Connected endpoints jumps directly to its port.
+  await page.locator(`.switch-endpoints-card [data-jump-port="${freePort.id}"]`).click();
+  assert.equal(await page.locator('button.port.selected').getAttribute('data-id'), freePort.id);
+  await page.locator(`.switch-endpoints-card [data-jump-port="${secondFreePort.id}"]`).click();
+  assert.equal(await page.locator('button.port.selected').getAttribute('data-id'), secondFreePort.id);
+
+  // Verify balanced Switch overview geometry & balanced 2-column Port access grid across desktop sizes.
+  const laptopEp = Object.values((await state()).endpoints).find(e => e.name === 'Lab Laptop');
+  const authMockRoute = async route => {
+    const actual = await route.fetch();
+    const body = await actual.json();
+    const target = body.ports[secondFreePort.id];
+    if (target && laptopEp) {
+      target.authentication = {control: 'auto', method: 'dot1x-mab', host_mode: 'multi-auth', fallback_no_supplicant: true, fallback_reject: false};
+      body.authentication_sessions = [{
+        id: 'synthetic-auth-session-01',
+        port_id: secondFreePort.id,
+        mac: laptopEp.sources[0].mac,
+        method: 'tls',
+        vid: 100,
+        source: 'radius',
+        started_ms: 125000,
+        last_activity_ms: 125000,
+        in_packets: 12,
+        in_octets: 768,
+        lease_deadline_ms: null,
+        idle_deadline_ms: null,
+        reauthentication_deadline_ms: null,
+      }];
+      body.authentication_clients = [{
+        port_id: secondFreePort.id,
+        mac: laptopEp.sources[0].mac,
+        status: 'authorized',
+        method: 'tls',
+        session_id: 'synthetic-auth-session-01',
+        response: {nas_code: 2, attributes: [{name: 'Tunnel-Private-Group-ID', status: 'present', value: 100}], omitted: []},
+      }];
+    }
+    return route.fulfill({response: actual, json: body});
+  };
+  await page.route(url('/state'), authMockRoute);
+  try {
+    await page.locator('nav button[data-id=endpoints]').click();
+    await page.locator('table .ep-icon[data-icon-kind="laptop"] svg').waitFor();
+    await page.locator('table .ep-icon[data-icon-kind="workstation"] svg').waitFor();
+    await page.locator('nav button[data-id=overview]').click();
+    await page.locator(`.switch-endpoints-card [data-jump-port="${secondFreePort.id}"]`).click();
+    await page.locator('.port-detail .authentication-clients tbody tr').first().waitFor();
+
+    for (const [width, height] of [[1920, 1080], [1440, 900], [1280, 800]]) {
+      await page.setViewportSize({width, height});
+      await page.evaluate(() => window.scrollTo(0, 0));
+      const metrics = await page.evaluate(() => {
+        const card = document.querySelector('.port-card')?.getBoundingClientRect();
+        const epsCard = document.querySelector('.switch-endpoints-card')?.getBoundingClientRect();
+        const detail = document.querySelector('.port-detail')?.getBoundingClientRect();
+        const row = document.querySelector('.port-detail .authentication-clients tbody tr');
+        const cell = label => row?.querySelector(`[data-label="${label}"]`)?.getBoundingClientRect();
+        const footer = row?.querySelector('.auth-cell-footer')?.getBoundingClientRect();
+        const mac = cell('Client MAC'), access = cell('Access'), method = cell('Method / reason'),
+              vlan = cell('Effective VLAN'), session = cell('Session'), packets = cell('Admitted packets');
+        return {
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+          card: card && {x: card.x, y: card.y, width: card.width, bottom: card.bottom},
+          epsCard: epsCard && {x: epsCard.x, y: epsCard.y, width: epsCard.width, bottom: epsCard.bottom},
+          detail: detail && {x: detail.x, y: detail.y, width: detail.width, height: detail.height, bottom: detail.bottom},
+          pairs: {
+            row1: mac && access && {sameRow: Math.abs(mac.y - access.y) < 6, sideBySide: access.x > mac.x + 40},
+            row2: method && vlan && {sameRow: Math.abs(method.y - vlan.y) < 6, sideBySide: vlan.x > method.x + 40},
+            row3: session && packets && {sameRow: Math.abs(session.y - packets.y) < 6, sideBySide: packets.x > session.x + 40},
+            footerBelow: footer && session && packets && footer.y >= Math.max(session.bottom, packets.bottom) - 1,
+          },
+        };
+      });
+      assert.equal(metrics.overflow, false, `Horizontal overflow at ${width}x${height}`);
+      assert.ok(metrics.card && metrics.epsCard && metrics.detail, `Missing overview cards at ${width}x${height}`);
+      assert.ok(metrics.detail.x > metrics.card.x && Math.abs(metrics.detail.y - metrics.card.y) < 5, `Overview split misaligned at ${width}x${height}: ${JSON.stringify(metrics)}`);
+      assert.ok(Math.abs(metrics.epsCard.x - metrics.card.x) < 2 && Math.abs(metrics.epsCard.width - metrics.card.width) < 2 && metrics.epsCard.y >= metrics.card.bottom, `Connected endpoints card must sit cleanly below Port map at ${width}x${height}: ${JSON.stringify(metrics)}`);
+      assert.ok(metrics.pairs.row1.sameRow && metrics.pairs.row1.sideBySide, `Port access row 1 unbalanced at ${width}x${height}: ${JSON.stringify(metrics.pairs)}`);
+      assert.ok(metrics.pairs.row2.sameRow && metrics.pairs.row2.sideBySide, `Port access row 2 unbalanced at ${width}x${height}: ${JSON.stringify(metrics.pairs)}`);
+      assert.ok(metrics.pairs.row3.sameRow && metrics.pairs.row3.sideBySide, `Port access row 3 unbalanced at ${width}x${height}: ${JSON.stringify(metrics.pairs)}`);
+      assert.ok(metrics.pairs.footerBelow, `Port access footer must sit below metadata grid at ${width}x${height}`);
+      if (width === 1920) {
+        assert.ok(metrics.detail.bottom <= height, `Port inspector should fit within 1920x1080 without bottom clipping: bottom=${metrics.detail.bottom}`);
+      }
+    }
+    await page.setViewportSize({width: 1440, height: 1100});
+  } finally {
+    await page.unroute(url('/state'), authMockRoute);
+  }
+
+  // Test explicit Device icon override persists via metadata.icon.
+  await page.locator(`.port-attachments button[data-action=edit-endpoint][data-id="${laptopEp.id}"]`).click();
+  await dialog.locator('select[name=icon_type]').selectOption('printer');
+  assert.equal(await dialog.locator('#ep-icon-preview .ep-icon').getAttribute('data-icon-kind'), 'printer');
+  await dialog.getByRole('button', {name: 'Save endpoint', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  assert.equal((await state()).endpoints[laptopEp.id].metadata.icon, 'printer');
+  await page.locator('.port-attachments .ep-icon[data-icon-kind="printer"]').waitFor();
 
   // Capture polished Overview (side-by-side + unsaved amber badge), RADIUS (split CA/Client cards), and Topology screenshots.
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
@@ -322,11 +461,26 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
   await screenshot('ux-topology-desktop.png');
 
-  // Verify mobile viewport fits cleanly without horizontal overflow on Overview, SNMP, RADIUS, Topology.
+  // Verify mobile viewport stacks Overview cards cleanly without overlap or horizontal overflow.
   await page.setViewportSize({width: 390, height: 844});
   for (const dest of ['overview', 'snmp', 'radius', 'topology']) {
     await page.locator(`nav button[data-id=${dest}]`).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
+    if (dest === 'overview') {
+      const mobileStack = await page.evaluate(() => {
+        const card = document.querySelector('.port-card')?.getBoundingClientRect();
+        const detail = document.querySelector('.port-detail')?.getBoundingClientRect();
+        const epsCard = document.querySelector('.switch-endpoints-card')?.getBoundingClientRect();
+        return {
+          card: card && {x: card.x, width: card.width, bottom: card.bottom},
+          detail: detail && {x: detail.x, y: detail.y, width: detail.width, bottom: detail.bottom},
+          epsCard: epsCard && {x: epsCard.x, y: epsCard.y, width: epsCard.width},
+        };
+      });
+      assert.ok(mobileStack.card && mobileStack.detail && mobileStack.epsCard);
+      assert.ok(mobileStack.card.width > 300 && mobileStack.detail.width > 300 && mobileStack.epsCard.width > 300, `Mobile cards must span full width: ${JSON.stringify(mobileStack)}`);
+      assert.ok(mobileStack.detail.y >= mobileStack.card.bottom && mobileStack.epsCard.y >= mobileStack.detail.bottom, `Mobile overview cards must stack vertically without overlap: ${JSON.stringify(mobileStack)}`);
+    }
   }
   await page.setViewportSize({width: 1440, height: 1100});
 
@@ -335,5 +489,5 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator('button[data-action=delete-switch][data-id=ux-sw-2]').click();
   await dialog.getByRole('button', {name: 'Delete switch', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
-  console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, mobile fit.');
+  console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, balanced overview & Port access grid, endpoint icons, mobile fit.');
 };
