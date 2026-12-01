@@ -8,8 +8,8 @@
 # 192.0.2.12:161, 192.0.2.13:161) simultaneously from this single container.
 #
 # Note on UDP port 161 in host-network mode:
-# Container sysctls cannot be set with network_mode: host. To bind UDP 161 as non-root
-# UID 10001, either set on the host VM:
+# Container sysctls cannot be set with network_mode: host. To bind UDP 161 as a non-root
+# container user, either set on the host VM:
 #   sudo sysctl -w net.ipv4.ip_unprivileged_port_start=161
 # (persisted in /etc/sysctl.d/99-switchlab.conf), or assign unprivileged SNMP ports (>=1024).
 services:
@@ -18,8 +18,10 @@ services:
       context: .
       target: runtime
     image: switchlab:0.1.0
+    user: "${SWITCHLAB_UID:-10001}:${SWITCHLAB_GID:-10001}"
     network_mode: host
     environment:
+      HOME: /tmp
       SWITCHLAB_SECURE_COOKIES: "${SWITCHLAB_SECURE_COOKIES:-0}"
       # Leave container listen ports unpinned so each virtual switch chooses its own IP:port.
       SWITCHLAB_SNMP_LISTEN_PORT: ""
@@ -36,8 +38,8 @@ services:
       - --workers
       - "1"
     volumes:
-      - switchlab-data:/data
-      - switchlab-key:/key
+      - "${SWITCHLAB_DATA_DIR:-./data}:/data"
+      - "${SWITCHLAB_KEY_DIR:-./secrets}:/key"
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
@@ -45,6 +47,3 @@ services:
     tmpfs:
       - /tmp:size=32m,mode=1777
     restart: "${SWITCHLAB_RESTART:-no}"
-volumes:
-  switchlab-data:
-  switchlab-key:

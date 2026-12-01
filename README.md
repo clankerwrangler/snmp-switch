@@ -25,13 +25,13 @@ Or run the short commands directly:
 2. Open **SNMP** and select **Set up SNMP** to configure a system object ID and community or SNMPv3 user.
 3. For multi-switch labs, choose a multi-switch profile in `./switchlab.sh setup`, then add and connect switches under **Topology**.
 
-By default, Switch Lab binds HTTP `8000`, SNMP UDP `161`, and CoA/Disconnect UDP `3799` on `127.0.0.1`, storing state in the `switchlab-data` and `switchlab-key` Docker volumes. Physical lab edits persist automatically; switch settings apply to running-config until you select **Save configuration**.
+By default, Switch Lab binds HTTP `8000`, SNMP UDP `161`, and CoA/Disconnect UDP `3799` on `127.0.0.1`, storing state in `./data` and `./secrets` on the host so configurations, certificates, and templates survive Docker wipes. Physical lab edits persist automatically; switch settings apply to running-config until you select **Save configuration**.
 
 ## Documentation
 
 - [Deployment, multi-switch, native install, and testing](specification/docs/DEPLOYMENT.md)
 - [SNMP identity and listener setup](specification/docs/IDENTITY_SETUP.md)
-- [RADIUS access, accounting, and CoA/Disconnect](specification/docs/RADIUS.md)
+- [RADIUS access, client CSRs, accounting, and CoA/Disconnect](specification/docs/RADIUS.md)
 - [Local management accounts and permissions](specification/docs/MANAGEMENT.md)
 - [API schema](docs/openapi.json) (interactive docs at `/docs` on a running instance)
 - [Technical specification](specification/TECHNICAL_SPECIFICATION.md) and [supported MIB objects](specification/docs/mib-coverage.csv)

@@ -38,7 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends snmp snmptrapd 
 COPY tests ./tests
 COPY specification ./specification
 COPY scripts/load_case.py scripts/switchlab_cli.py ./scripts/
-COPY switchlab.sh switchlab.ps1 ./
+COPY compose.yaml compose.host.yaml switchlab.sh switchlab.ps1 ./
 RUN pip install --no-cache-dir '.[test]'
 USER 10001:10001
 CMD ["python", "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"]

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import ipaddress
 import os
 import platform
@@ -12,7 +13,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILENAME = ".env"
@@ -20,9 +21,13 @@ OVERRIDE_FILENAME = "compose.multi.override.yaml"
 DEFAULT_COMPOSE_FILE = "compose.yaml"
 HOST_COMPOSE_FILE = "compose.host.yaml"
 BRIDGE_COMPOSE_FILE = f"{DEFAULT_COMPOSE_FILE}:{OVERRIDE_FILENAME}"
+DEFAULT_DATA_DIR = "./data"
+DEFAULT_KEY_DIR = "./secrets"
+DEFAULT_CONTAINER_UID = 10001
+DEFAULT_CONTAINER_GID = 10001
 
 VALID_RESTART_POLICIES = ("no", "unless-stopped")
-Runner = Callable[[Sequence[str], Path], int]
+Runner = Callable[..., int]
 
 
 @dataclass(frozen=True)
@@ -37,9 +42,10 @@ class SwitchMapping:
     uses_base_compose: bool = False
 
 
-def default_runner(cmd: Sequence[str], cwd: Path) -> int:
+def default_runner(cmd: Sequence[str], cwd: Path, env: dict[str, str] | None = None) -> int:
     try:
-        completed = subprocess.run(list(cmd), cwd=str(cwd), check=False)
+        run_env = {**os.environ, **env} if env else None
+        completed = subprocess.run(list(cmd), cwd=str(cwd), env=run_env, check=False)
         return int(completed.returncode)
     except FileNotFoundError:
         exe = cmd[0] if cmd else "command"
@@ -360,7 +366,7 @@ def format_host_network_guide(
 ) -> str:
     lines = [
         f"UI: http://{bind}:{http_port}",
-        "Host UDP 161 sysctl (allows non-root container UID 10001 to bind UDP 161):",
+        "Host UDP 161 sysctl (allows non-root container user to bind UDP 161):",
         "  echo 'net.ipv4.ip_unprivileged_port_start=161' | sudo tee /etc/sysctl.d/99-switchlab.conf",
         "  sudo sysctl --system",
     ]
@@ -402,8 +408,98 @@ def apply_host_network(
     return 0
 
 
+def _non_root_id(raw: str, default: int) -> int:
+    try:
+        value = int(raw.strip())
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+def _resolve_host_dir(repo_root: Path, raw_path: str) -> Path:
+    path = Path(raw_path)
+    return path if path.is_absolute() else repo_root / path
+
+
+def ensure_host_storage(
+    repo_root: Path,
+    env_values: dict[str, str],
+    *,
+    dry_run: bool = False,
+) -> dict[str, str]:
+    """Create host bind-mount data/secrets directories and return non-root UID/GID overrides."""
+    data_raw = env_values.get("SWITCHLAB_DATA_DIR") or os.environ.get("SWITCHLAB_DATA_DIR") or DEFAULT_DATA_DIR
+    key_raw = env_values.get("SWITCHLAB_KEY_DIR") or os.environ.get("SWITCHLAB_KEY_DIR") or DEFAULT_KEY_DIR
+    data_dir = _resolve_host_dir(repo_root, data_raw)
+    key_dir = _resolve_host_dir(repo_root, key_raw)
+
+    if not dry_run:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        key_dir.mkdir(parents=True, exist_ok=True)
+
+    if not (hasattr(os, "getuid") and hasattr(os, "getgid")):
+        return {}
+
+    if not dry_run:
+        os.chmod(key_dir, 0o700)
+
+    host_uid = os.getuid()
+    host_gid = os.getgid()
+    existing_uid = (env_values.get("SWITCHLAB_UID") or os.environ.get("SWITCHLAB_UID") or "").strip()
+    existing_gid = (env_values.get("SWITCHLAB_GID") or os.environ.get("SWITCHLAB_GID") or "").strip()
+    extra_env: dict[str, str] = {}
+
+    if host_uid != 0:
+        if not existing_uid:
+            extra_env["SWITCHLAB_UID"] = str(host_uid)
+        if not existing_gid:
+            extra_env["SWITCHLAB_GID"] = str(host_gid)
+        return extra_env
+
+    # Never run the container as root; keep a non-root UID:GID (default 10001:10001).
+    target_uid = _non_root_id(existing_uid, DEFAULT_CONTAINER_UID)
+    target_gid = _non_root_id(existing_gid, DEFAULT_CONTAINER_GID)
+    if not dry_run:
+        os.chown(data_dir, target_uid, target_gid)
+        os.chown(key_dir, target_uid, target_gid)
+        os.chmod(key_dir, 0o700)
+    if existing_uid != str(target_uid):
+        extra_env["SWITCHLAB_UID"] = str(target_uid)
+    if existing_gid != str(target_gid):
+        extra_env["SWITCHLAB_GID"] = str(target_gid)
+    return extra_env
+
+
+def _setup_uid_env_changes(existing: dict[str, str]) -> tuple[dict[str, str], tuple[str, ...]]:
+    if not (hasattr(os, "getuid") and hasattr(os, "getgid")):
+        return {}, ()
+    host_uid = os.getuid()
+    host_gid = os.getgid()
+    if host_uid != 0:
+        return {"SWITCHLAB_UID": str(host_uid), "SWITCHLAB_GID": str(host_gid)}, ()
+    # Running setup as root keeps the default non-root container UID/GID (10001:10001).
+    remove: list[str] = []
+    if existing.get("SWITCHLAB_UID", "").strip() == "0":
+        remove.append("SWITCHLAB_UID")
+    if existing.get("SWITCHLAB_GID", "").strip() == "0":
+        remove.append("SWITCHLAB_GID")
+    return {}, tuple(remove)
+
+
+def _invoke_runner(runner: Runner, cmd: Sequence[str], cwd: Path, env: dict[str, str] | None = None) -> int:
+    if env:
+        params = inspect.signature(runner).parameters
+        if "env" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return runner(cmd, cwd, env=env)
+    return runner(cmd, cwd)
+
+
 def run_compose(repo_root: Path, compose_args: Sequence[str], runner: Runner) -> int:
-    return runner(["docker", "compose", *compose_args], repo_root)
+    extra_env: dict[str, str] | None = None
+    if compose_args and compose_args[0] == "up":
+        env_values = parse_env_file(repo_root / ENV_FILENAME)
+        extra_env = ensure_host_storage(repo_root, env_values) or None
+    return _invoke_runner(runner, ["docker", "compose", *compose_args], repo_root, env=extra_env)
 
 
 def prompt_line(prompt: str, default: str = "") -> str:
@@ -436,19 +532,23 @@ def do_setup_single(
 
     env_path = repo_root / ENV_FILENAME
     override_path = repo_root / OVERRIDE_FILENAME
+    existing_env = parse_env_file(env_path)
+    uid_updates, uid_removals = _setup_uid_env_changes(existing_env)
     updates = {
         "COMPOSE_PATH_SEPARATOR": ":",
         "COMPOSE_FILE": DEFAULT_COMPOSE_FILE,
         "SWITCHLAB_BIND_ADDRESS": bind,
         "SWITCHLAB_HTTP_PORT": str(http_port),
         "SWITCHLAB_RESTART": restart,
+        **uid_updates,
     }
     rendered_env = update_env_file(
         env_path,
         updates,
-        remove_keys=("SWITCHLAB_SNMP_PORT", "SWITCHLAB_COA_PORT"),
+        remove_keys=("SWITCHLAB_SNMP_PORT", "SWITCHLAB_COA_PORT", *uid_removals),
         dry_run=dry_run,
     )
+    ensure_host_storage(repo_root, {**existing_env, **updates}, dry_run=dry_run)
     if not dry_run and override_path.exists():
         override_path.unlink()
 
@@ -486,19 +586,23 @@ def do_setup_host(
 
     env_path = repo_root / ENV_FILENAME
     override_path = repo_root / OVERRIDE_FILENAME
+    existing_env = parse_env_file(env_path)
+    uid_updates, uid_removals = _setup_uid_env_changes(existing_env)
     updates = {
         "COMPOSE_PATH_SEPARATOR": ":",
         "COMPOSE_FILE": HOST_COMPOSE_FILE,
         "SWITCHLAB_BIND_ADDRESS": bind,
         "SWITCHLAB_HTTP_PORT": str(http_port),
         "SWITCHLAB_RESTART": restart,
+        **uid_updates,
     }
     rendered_env = update_env_file(
         env_path,
         updates,
-        remove_keys=("SWITCHLAB_SNMP_PORT", "SWITCHLAB_COA_PORT"),
+        remove_keys=("SWITCHLAB_SNMP_PORT", "SWITCHLAB_COA_PORT", *uid_removals),
         dry_run=dry_run,
     )
+    ensure_host_storage(repo_root, {**existing_env, **updates}, dry_run=dry_run)
     if not dry_run and override_path.exists():
         override_path.unlink()
 
@@ -563,6 +667,8 @@ def do_setup_bridge(
 
     env_path = repo_root / ENV_FILENAME
     override_path = repo_root / OVERRIDE_FILENAME
+    existing_env = parse_env_file(env_path)
+    uid_updates, uid_removals = _setup_uid_env_changes(existing_env)
     updates = {
         "COMPOSE_PATH_SEPARATOR": ":",
         "COMPOSE_FILE": BRIDGE_COMPOSE_FILE,
@@ -571,8 +677,10 @@ def do_setup_bridge(
         "SWITCHLAB_SNMP_PORT": "161" if ips else str(base_snmp_port),
         "SWITCHLAB_COA_PORT": "3799" if ips else str(base_coa_port),
         "SWITCHLAB_RESTART": restart,
+        **uid_updates,
     }
-    rendered_env = update_env_file(env_path, updates, dry_run=dry_run)
+    rendered_env = update_env_file(env_path, updates, remove_keys=uid_removals, dry_run=dry_run)
+    ensure_host_storage(repo_root, {**existing_env, **updates}, dry_run=dry_run)
     if not dry_run:
         override_path.write_text(override_yaml, encoding="utf-8")
 

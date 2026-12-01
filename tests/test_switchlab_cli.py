@@ -518,3 +518,123 @@ def test_shell_and_powershell_wrappers() -> None:
     check = subprocess.run(["sh", "-n", str(sh_path)], capture_output=True, text=True, check=False)
     assert check.returncode == 0, check.stderr
     assert "scripts/switchlab_cli.py" in ps_path.read_text(encoding="utf-8")
+
+
+class EnvRecorder:
+    def __init__(self, rc: int = 0) -> None:
+        self.calls: list[tuple[list[str], Path, dict[str, str] | None]] = []
+        self.rc = rc
+
+    def __call__(self, cmd: Sequence[str], cwd: Path, env: dict[str, str] | None = None) -> int:
+        self.calls.append((list(cmd), cwd, env))
+        return self.rc
+
+
+def test_host_storage_dirs_and_uid_gid_injection_non_root_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    monkeypatch.delenv("SWITCHLAB_UID", raising=False)
+    monkeypatch.delenv("SWITCHLAB_GID", raising=False)
+    monkeypatch.delenv("SWITCHLAB_DATA_DIR", raising=False)
+    monkeypatch.delenv("SWITCHLAB_KEY_DIR", raising=False)
+    monkeypatch.setattr(cli.os, "getuid", lambda: 1042, raising=False)
+    monkeypatch.setattr(cli.os, "getgid", lambda: 1043, raising=False)
+
+    # Zero-setup `up` creates ./data & ./secrets (0700) and injects host UID:GID into compose env.
+    rec = EnvRecorder()
+    assert cli.main(["up"], repo_root=tmp_path, runner=rec, is_tty=False) == 0
+    assert (tmp_path / "data").is_dir()
+    assert (tmp_path / "secrets").is_dir()
+    assert stat.S_IMODE((tmp_path / "secrets").stat().st_mode) == 0o700
+    assert rec.calls == [(["docker", "compose", "up", "-d"], tmp_path, {"SWITCHLAB_UID": "1042", "SWITCHLAB_GID": "1043"})]
+
+    # `rebuild` also prepares custom bind-mount directories and preserves explicit UID/GID in .env.
+    custom_data = tmp_path / "state-dir"
+    custom_key = tmp_path / "key-dir"
+    (tmp_path / ".env").write_text(
+        f"SWITCHLAB_DATA_DIR={custom_data}\n"
+        f"SWITCHLAB_KEY_DIR={custom_key}\n"
+        "SWITCHLAB_UID=2001\n"
+        "SWITCHLAB_GID=2002\n",
+        encoding="utf-8",
+    )
+    rec2 = EnvRecorder()
+    assert cli.main(["rebuild"], repo_root=tmp_path, runner=rec2, is_tty=False) == 0
+    assert custom_data.is_dir()
+    assert custom_key.is_dir()
+    assert stat.S_IMODE(custom_key.stat().st_mode) == 0o700
+    assert rec2.calls == [(["docker", "compose", "up", "--build", "-d"], tmp_path, None)]
+
+    # `setup-host` records SWITCHLAB_UID/GID in .env and prepares host dirs (not on --dry-run).
+    dry_root = tmp_path / "dry"
+    dry_root.mkdir()
+    assert cli.main(["setup-host", "--bind", "192.0.2.10", "--dry-run"], repo_root=dry_root, runner=EnvRecorder(), is_tty=False) == 0
+    assert not (dry_root / "data").exists()
+    assert not (dry_root / "secrets").exists()
+
+    setup_root = tmp_path / "setup"
+    setup_root.mkdir()
+    assert cli.main(["setup-host", "--bind", "192.0.2.10"], repo_root=setup_root, runner=EnvRecorder(), is_tty=False) == 0
+    assert (setup_root / "data").is_dir()
+    assert (setup_root / "secrets").is_dir()
+    assert stat.S_IMODE((setup_root / "secrets").stat().st_mode) == 0o700
+    parsed = cli.parse_env_file(setup_root / ".env")
+    assert parsed["SWITCHLAB_UID"] == "1042"
+    assert parsed["SWITCHLAB_GID"] == "1043"
+
+
+def test_host_storage_root_keeps_non_root_10001_and_chowns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    monkeypatch.delenv("SWITCHLAB_UID", raising=False)
+    monkeypatch.delenv("SWITCHLAB_GID", raising=False)
+    monkeypatch.delenv("SWITCHLAB_DATA_DIR", raising=False)
+    monkeypatch.delenv("SWITCHLAB_KEY_DIR", raising=False)
+    monkeypatch.setattr(cli.os, "getuid", lambda: 0, raising=False)
+    monkeypatch.setattr(cli.os, "getgid", lambda: 0, raising=False)
+    chown_calls: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(cli.os, "chown", lambda p, u, g: chown_calls.append((Path(p), u, g)), raising=False)
+
+    # Stale 0 values in .env must be stripped on setup and never passed to the container.
+    (tmp_path / ".env").write_text("SWITCHLAB_UID=0\nSWITCHLAB_GID=0\n", encoding="utf-8")
+    rec = EnvRecorder()
+    assert cli.main(["setup-bridge", "--count", "2", "--up"], repo_root=tmp_path, runner=rec, is_tty=False) == 0
+    parsed = cli.parse_env_file(tmp_path / ".env")
+    assert "SWITCHLAB_UID" not in parsed
+    assert "SWITCHLAB_GID" not in parsed
+    assert (tmp_path / "data").is_dir()
+    assert (tmp_path / "secrets").is_dir()
+    assert stat.S_IMODE((tmp_path / "secrets").stat().st_mode) == 0o700
+    assert (tmp_path / "data", 10001, 10001) in chown_calls
+    assert (tmp_path / "secrets", 10001, 10001) in chown_calls
+    assert rec.calls == [(["docker", "compose", "up", "--build", "-d"], tmp_path, {"SWITCHLAB_UID": "10001", "SWITCHLAB_GID": "10001"})]
+
+
+def test_compose_files_use_host_bind_mounts_and_non_root_defaults() -> None:
+    for filename in ("compose.yaml", "compose.host.yaml"):
+        path = REPO_ROOT / filename
+        assert path.exists(), f"Missing {filename}"
+        text = path.read_text(encoding="utf-8")
+        assert 'user: "${SWITCHLAB_UID:-10001}:${SWITCHLAB_GID:-10001}"' in text, filename
+        assert "HOME: /tmp" in text, filename
+        assert '"${SWITCHLAB_DATA_DIR:-./data}:/data"' in text, filename
+        assert '"${SWITCHLAB_KEY_DIR:-./secrets}:/key"' in text, filename
+        assert "switchlab-data" not in text, filename
+        assert "switchlab-key" not in text, filename
+        assert not re.search(r"^volumes:\s*$", text, flags=re.MULTILINE), f"Unexpected top-level volumes in {filename}"
+        assert "cap_drop: [ALL]" in text, filename
+        assert "no-new-privileges:true" in text, filename
+        assert "read_only: true" in text, filename
+
+    gitignore = REPO_ROOT / ".gitignore"
+    if gitignore.exists():
+        lines = {ln.strip() for ln in gitignore.read_text(encoding="utf-8").splitlines()}
+        assert "data/" in lines and "secrets/" in lines
+    dockerignore = REPO_ROOT / ".dockerignore"
+    if dockerignore.exists():
+        lines = {ln.strip() for ln in dockerignore.read_text(encoding="utf-8").splitlines()}
+        assert "data" in lines and "secrets" in lines

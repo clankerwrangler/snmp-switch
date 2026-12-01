@@ -54,10 +54,10 @@ still apply.
 
 All paths below are relative to `/api/v1`.
 
-- `GET /auth/status` retains `setup_required`, `authenticated`, and `csrf_token`;
-  it adds available `providers`, current `provider`, `role`, and `permissions`.
+- `GET /auth/status` returns `setup_required`, `authenticated`, `csrf_token`,
+  available `providers`, current `provider`, `role`, and `permissions`.
   Anonymous identity fields are null with an empty permission list.
-- `POST /auth/setup {password}` creates the sole administrator as before.
+- `POST /auth/setup {password}` creates the sole administrator.
 - `POST /auth/login {password, provider?}` selects `local-admin` (default) or
   `local-viewer` explicitly. Bad or disabled credentials return generic 401;
   unknown providers return 422, never a fallback. Setup/login return the CSRF

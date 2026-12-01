@@ -1,6 +1,6 @@
 # SNMP identity setup
 
-**Documentation revision 2.2.** This guide defines identity requirements and illustrative configuration fragments. For runnable setup instructions, see the [application README](../../README.md).
+This guide defines SNMP identity requirements and example configuration fragments. For runnable setup instructions, see the [application README](../../README.md).
 
 ## Development and public defaults
 
@@ -43,13 +43,13 @@ In **SNMP**, **Set up SNMP** performs steps 1, 2 (a read-only v2c community with
 
 Managers connect to the host address, not the container wildcard address. Publishing a host port alone does not enable SNMP.
 
-Fresh OID views include **iso** (`1`), **internet** (`1.3.6.1`), and **Identity and interfaces**. The iso view includes the IEEE subtree; internet does not. Existing saved views and assignments remain unchanged. To broaden an existing restricted view, explicitly edit its prefixes. View prefixes accept single ASN.1 roots `0`, `1`, or `2`; the advertised system object ID still requires a complete OID.
+Default OID views include **iso** (`1`), **internet** (`1.3.6.1`), and **Identity and interfaces**. The **iso** view includes the IEEE subtree; **internet** does not. View prefixes accept single ASN.1 roots `0`, `1`, or `2`; the advertised system object ID requires a complete OID.
 
 Input is parsed as an SNMP-compatible numeric OBJECT IDENTIFIER. Any syntactically valid numeric OID is allowed for testing, including values outside the enterprises prefix. A blank form field applies configuration null; malformed nonempty input is rejected without replacing an existing valid value. The API uses `identity.sys_object_id: null` to clear it explicitly.
 
 `sysObjectID.0`, at `1.3.6.1.2.1.1.2.0`, returns the configured OID as an OBJECT IDENTIFIER when SNMP is active. The scalar instance's `.0` is not appended to the configured value. There is no empty string, ASN.1 NULL, omitted-identity mode, or automatic `0.0` fallback. [1]
 
-Clearing the identity stops the listener and sender safely before the clear is acknowledged; it does not stop the simulation. Unsent notification work is discarded with a reason. Events produced while disabled remain local history and are not replayed as traps on activation. A malformed identity in legacy configuration is disabled with a repairable setup warning. A corrupt or incomplete stored startup/lab configuration fails initialization rather than enabling permissive defaults.
+Clearing the identity stops the listener and sender safely before the clear is acknowledged; it does not stop the simulation. Unsent notification work is discarded with a reason. Events produced while disabled remain local history and are not replayed as traps on activation. A corrupt or incomplete stored startup/lab configuration fails initialization rather than enabling permissive defaults.
 
 Changing the advertised OID does not enable vendor-specific MIBs, change notifications or port behavior, flush the FDB, reboot the simulation, or regenerate the SNMPv3 engine identity. Lab scenario imports do not replace deployment identity.
 
@@ -83,7 +83,7 @@ PEN 32473 is reserved for documentation, not assigned to this project. RFC 5612 
 
 Public packaging starts with unset identity and no active development override, embedded lab database, or saved test identity. Development fixtures are separate from the normal public entrypoint and quick start.
 
-Test the built image with a fresh volume and no overrides. Confirm null effective identity, a functioning UI/simulation, a closed SNMP gate, no notification sends, and a healthy application setup path. Then explicitly configure an operator OID and verify the response type/value with an independent SNMP client. Verify clearing, malformed input, in-flight shutdown, explicit-save restart/upgrade persistence, and the absence of vendor behavior changes. These acceptance tests are specified in section 12.2 of the [technical specification](../TECHNICAL_SPECIFICATION.md). They are requirements, not test results; the [application validation report](../../docs/VALIDATION.md) records executed checks and their limits.
+Test the built image with fresh `./data` and `./secrets` directories and no overrides. Confirm null effective identity, a functioning UI and simulation, a closed SNMP gate, no notification sends, and a healthy application setup path. Then explicitly configure an operator OID and verify the response type and value with an independent SNMP client. Verify clearing, malformed input, in-flight shutdown, explicit-save restart persistence, and the absence of vendor behavior changes. These acceptance tests are specified in section 12.2 of the [technical specification](../TECHNICAL_SPECIFICATION.md).
 
 ## References
 

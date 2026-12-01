@@ -71,8 +71,8 @@ for details. Client history shows the latest 20 matching retained events without
 combining separate authentication attempts. The full Event history includes
 accounting and supports category, subject, outcome, and text filters. Refresh preserves
 open disclosures, focus, scroll, and selected port. **Port ID** shows the numeric
-ifIndex; subjects use recorded public names/labels when available. Legacy lookups
-are marked current, and removed subjects do not display internal keys. Accounting queue status is
+ifIndex; subjects use recorded public names and labels when available, and removed
+subjects do not display internal keys. Accounting queue status is
 separate from whether access is authorized.
 
 Attribute detail reports the **RADIUS response** and only safely decoded
@@ -212,10 +212,8 @@ published ingress port. IPv6 deployment/NAT fidelity is not a tested claim.
 
 The generated [object manifest](mib-coverage.csv) contains 34 selected definitions
 from IEEE8021-PAE-MIB revision `200406220000Z`, under `1.0.8802.1.1.1.1`.
-Port instances use **ifIndex**, not bridge-port/NAS-Port. Fresh **iso** (`1`)
-includes IEEE; **internet** (`1.3.6.1`) does not. The iso view retains internal
-ID `all`. Existing saved views, including the historical MIB-II `all`, are not
-broadened; explicitly edit their prefixes when IEEE access is wanted. Existing
+Port instances use **ifIndex**, not bridge-port/NAS-Port. The default **iso** (`1`)
+view (internal ID `all`) includes IEEE; **internet** (`1.3.6.1`) does not. Existing
 access and response-size checks apply.
 
 Only port control, Initialize, and Reauthenticate are writable. True action
@@ -252,11 +250,9 @@ substituting another method. The Debian-based build procedure is
 exact source/patch hashes, linkage checks, and installed runtime packages are
 specified by the Dockerfile and `runtime/eap/source.json`.
 
-Configuration schema 5 preserves older SNMP settings and migrates pre-RADIUS ports to
-force-authorized without servers, sender trust, or secrets. Configuration and
-private material use the existing encrypted Store. API/form reads expose
-presence flags, never saved key, certificate, password, shared-secret, Class,
-or State bytes. Blank secret fields preserve values in supported sparse edits.
+Configuration and private material use the encrypted Store. API and form reads expose
+presence flags, never saved private key, certificate, password, shared-secret, Class,
+or State bytes (public CSR PEM remains readable while pending). Blank secret fields preserve values in supported sparse edits.
 Scenario schema 1 excludes RADIUS settings, port authentication, and supplicants;
 import preserves destination deployment/security settings and does not save
 logical switch changes to startup. Reboot restores saved switch policy over the

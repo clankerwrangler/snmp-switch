@@ -1,6 +1,6 @@
 # Deployment and operations
 
-This guide covers Docker configuration, multi-switch topologies, volume backup and migration, native Python execution, and running the test images.
+This guide covers Docker configuration, host storage, multi-switch topologies, native Python execution, and running the test images.
 
 ## Docker configuration
 
@@ -12,14 +12,16 @@ To configure environment variables manually, copy [`.env.example`](../../.env.ex
 - `SWITCHLAB_HTTP_PORT`, `SWITCHLAB_SNMP_PORT`, `SWITCHLAB_COA_PORT`: Published host ports (defaults `8000`, `161`, and `3799`). In default single-switch mode, the container listens on `8000`, `161`, and `3799` internally.
 - `SWITCHLAB_RESTART`: Docker restart policy (default `no`; set `unless-stopped` to start after reboot).
 
-### Persistent volumes
+### Persistent host storage
 
-Docker stores state in two named volumes:
+Docker bind-mounts two host directories beside `compose.yaml` so configurations, SNMP settings, certificates, and templates survive `docker system prune` and volume wipes:
 
-- `switchlab-data`: Lab state and saved switch configuration.
-- `switchlab-key`: Encryption key created on first start.
+- `./data` (`SWITCHLAB_DATA_DIR`, mounted at `/data`): Lab database (`switch.db`) and saved switch configuration.
+- `./secrets` (`SWITCHLAB_KEY_DIR`, mounted at `/key`): Fernet encryption key (`config.key`, mode `0600`) created on first start.
 
-Back up both volumes together. Saved settings can only be read with their matching key.
+Both directories are listed in `.gitignore` and `.dockerignore`. Back up `./data` and `./secrets` together — saved settings can only be read with their matching `config.key`.
+
+On Linux, `./switchlab.sh` automatically creates `./data` and `./secrets` (`0700`) before starting Docker and sets `SWITCHLAB_UID` / `SWITCHLAB_GID` to your host user's non-root UID:GID (or keeps the container at `10001:10001` and sets directory ownership to `10001:10001` when run as root). If you invoke `docker compose up -d` directly without `./switchlab.sh`, create both directories first and set `SWITCHLAB_UID`/`SWITCHLAB_GID` in `.env` as needed.
 
 ## Multi-switch topologies
 
@@ -59,14 +61,6 @@ Uses [`compose.host.yaml`](../../compose.host.yaml) so each virtual switch binds
 When `network_mode: host` is unavailable, run `./switchlab.sh setup` and select **Multi-switch bridge**. The script generates a gitignored `compose.multi.override.yaml` file that unpins container SNMP/CoA ports, maps either distinct host IPs on UDP `161` or multiple host UDP ports, and prints the **Listen IP** (`0.0.0.0`), **Listen Port**, **CoA Port**, and **Management IP** values to enter under **Topology**. Leaving **SNMP listen IP** blank in Docker bridge mode defaults to `0.0.0.0`.
 
 Run `./switchlab.sh reset` to return to the default single-switch profile.
-
-## Upgrading from `secrets/config.key`
-
-Earlier versions stored the encryption key in `secrets/config.key` beside `compose.yaml`. Copy it into the `switchlab-key` volume once before starting:
-
-```sh
-docker compose run --rm --no-deps -v "$PWD/secrets/config.key:/old.key:ro" --entrypoint cp switchlab /old.key /key/config.key
-```
 
 ## Native Python execution
 

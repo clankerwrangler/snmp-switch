@@ -18,12 +18,14 @@ services:
         published: "${SWITCHLAB_COA_PORT:-3799}"
         host_ip: "${SWITCHLAB_BIND_ADDRESS:-127.0.0.1}"
         protocol: udp
+    user: "${SWITCHLAB_UID:-10001}:${SWITCHLAB_GID:-10001}"
     environment:
+      HOME: /tmp
       SWITCHLAB_SECURE_COOKIES: "${SWITCHLAB_SECURE_COOKIES:-0}"
     volumes:
-      - switchlab-data:/data
+      - "${SWITCHLAB_DATA_DIR:-./data}:/data"
       # The encryption key is created here on first start, apart from the data.
-      - switchlab-key:/key
+      - "${SWITCHLAB_KEY_DIR:-./secrets}:/key"
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "161"
     cap_drop: [ALL]
@@ -33,6 +35,3 @@ services:
     tmpfs:
       - /tmp:size=32m,mode=1777
     restart: "${SWITCHLAB_RESTART:-no}"
-volumes:
-  switchlab-data:
-  switchlab-key:

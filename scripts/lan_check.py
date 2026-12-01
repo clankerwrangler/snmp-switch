@@ -184,6 +184,20 @@ def check_compose():
         assert address in ipaddress.IPv4Network(subnet)
         with tempfile.TemporaryDirectory(prefix=project + "-") as temporary:
             fixture = Path(temporary)
+            data_dir = fixture / "data"
+            key_dir = fixture / "secrets"
+            data_dir.mkdir()
+            key_dir.mkdir()
+            if os.geteuid() == 0:
+                os.chown(data_dir, 10001, 10001)
+                os.chown(key_dir, 10001, 10001)
+                os.chmod(data_dir, 0o700)
+                os.chmod(key_dir, 0o700)
+            else:
+                # Parent temporary directory is 0700; allow container UID 10001 to write
+                # inside the bind-mounted leaf dirs while host user retains unlink rights.
+                os.chmod(data_dir, 0o777)
+                os.chmod(key_dir, 0o777)
             (fixture / "empty.env").write_text("")  # No key: the container makes one on first start.
             override = fixture / "fixture.json"
             override.write_text(json.dumps({
@@ -193,11 +207,11 @@ def check_compose():
                 "-f", str(source / "compose.yaml"), "-f", str(override)]
 
             def compose(*args, bind=None, snmp_port=None, http_port=None, coa_port=None, secure="0", check=True):
-                env = {**os.environ, "SWITCHLAB_SECURE_COOKIES": secure}
-                env.pop("SWITCHLAB_BIND_ADDRESS", None)
-                env.pop("SWITCHLAB_SNMP_PORT", None)
-                env.pop("SWITCHLAB_HTTP_PORT", None)
-                env.pop("SWITCHLAB_COA_PORT", None)
+                env = {**os.environ, "SWITCHLAB_SECURE_COOKIES": secure,
+                       "SWITCHLAB_DATA_DIR": str(data_dir), "SWITCHLAB_KEY_DIR": str(key_dir)}
+                for cleared in ("SWITCHLAB_BIND_ADDRESS", "SWITCHLAB_SNMP_PORT", "SWITCHLAB_HTTP_PORT",
+                                "SWITCHLAB_COA_PORT", "SWITCHLAB_UID", "SWITCHLAB_GID"):
+                    env.pop(cleared, None)
                 if http_port is not None:
                     env["SWITCHLAB_HTTP_PORT"] = str(http_port)
                 if snmp_port is not None:
