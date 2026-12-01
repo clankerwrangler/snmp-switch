@@ -92,9 +92,11 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await dialog.waitFor({state: 'hidden'});
   assert.equal(await userRow.locator('.pill.amber').count(), 0);
 
-  // Verify blocked delete modal lists exact referencing records.
+  // Verify blocked delete modal lists exact referencing records (reached calmly inside Edit group).
   const groupRow = page.locator('.setting-row').filter({has: page.locator('b', {hasText: v3Group.label})});
-  await groupRow.getByRole('button', {name: 'Delete', exact: true}).click();
+  assert.deepEqual(await groupRow.locator('.row-buttons button').allTextContents(), ['Edit']);
+  await groupRow.getByRole('button', {name: 'Edit', exact: true}).click();
+  await dialog.getByRole('button', {name: 'Delete', exact: true}).click();
   await dialog.locator('.ref-warning').filter({hasText: 'NetOps v3'}).waitFor();
   await dialog.getByRole('button', {name: 'Cancel', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
@@ -143,9 +145,10 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.evaluate(() => window.scrollTo(0, 0));
   await screenshot('ux-snmp-desktop.png');
 
-  // 2. Top-bar persistent Reboot switch works from Overview.
+  // 2. Top-bar persistent Reboot switch works from Overview (calm neutral styling, Save hidden when saved).
   await page.locator('nav button[data-id=overview]').click();
   await page.locator('#reboot-switch').waitFor();
+  assert.equal(await page.locator('#reboot-switch').evaluate(el => el.classList.contains('danger')), false, 'Top-bar Reboot switch must use calm neutral styling');
   const beforeReboot = await state();
   await page.locator('#reboot-switch').click();
   await dialog.getByText(/Discard unsaved switch settings/).waitFor();
@@ -157,6 +160,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.notEqual(afterReboot.epoch, beforeReboot.epoch, 'Reboot must rotate switch boot epoch');
   assert.ok(afterReboot.configuration_revision > beforeReboot.configuration_revision);
   assert.equal(afterReboot.configuration_status.unsaved, false);
+  assert.equal(await page.locator('#save-configuration').count(), 0, 'Save configuration button must stay hidden when configuration is saved');
+  await page.locator('#configuration-status').getByText('Saved', {exact: true}).waitFor();
 
   // 3. Port Config visual 802.1Q VLAN editor, speed presets, conditional sections,
   //    inline Admin/Fault quick toggles, Bulk configure ports, and Create & attach endpoint.
@@ -648,13 +653,41 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await holdClickDisconnect(freePort.id, createdEp.id, {mutateDuringHold: false});
   await holdClickDisconnect(secondFreePort.id, laptopEp.id, {mutateDuringHold: true});
 
+  await page.locator('nav button[data-id=endpoints]').click();
+  // Verify calm progressive disclosure: + New endpoint houses Start from clone, Edit endpoint has no Clone, row has only Edit.
+  await page.getByRole('button', {name: '+ New endpoint', exact: true}).click();
+  await dialog.locator('select[name=start_from]').selectOption(laptopEp.id);
+  assert.equal(await dialog.getByLabel('Display name', {exact: true}).inputValue(), `${laptopEp.name} copy`);
+  await dialog.getByLabel('Display name', {exact: true}).fill('UX Clone Target');
+  await dialog.getByRole('button', {name: 'Clone endpoint', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  const clonedEp = Object.values((await state()).endpoints).find(e => e.name === 'UX Clone Target');
+  assert.ok(clonedEp && clonedEp.id !== laptopEp.id, 'Clone via + New endpoint -> Start from must create new endpoint');
+  assert.notEqual(clonedEp.sources[0].mac, laptopEp.sources[0].mac, 'Unchecked Preserve MAC addresses must generate distinct MAC');
+  const clonedRow = page.locator('tbody tr').filter({hasText: 'UX Clone Target'});
+  assert.deepEqual(await clonedRow.locator('.row-actions button').allTextContents(), ['Edit']);
+  await clonedRow.getByRole('button', {name: 'Edit', exact: true}).click();
+  assert.equal(await dialog.getByRole('button', {name: /Clone/i}).count(), 0);
+  await dialog.getByRole('button', {name: 'Delete endpoint', exact: true}).click();
+  await dialog.getByRole('button', {name: 'Delete record', exact: true}).click();
+  await dialog.waitFor({state: 'hidden'});
+  await screenshot('ux-endpoints-desktop.png');
+
+  await page.locator('nav button[data-id=vlans]').click();
+  const vlanRowCounts = await page.locator('tbody tr .row-actions').evaluateAll(cells => cells.map(c => c.querySelectorAll('button').length));
+  assert.ok(vlanRowCounts.length >= 1 && vlanRowCounts.every(n => n === 1), `VLAN rows must have 1 Edit button: ${JSON.stringify(vlanRowCounts)}`);
+  await screenshot('ux-vlans-desktop.png');
+
   await page.locator('nav button[data-id=radius]').click();
   await page.locator('#radius-ca-materials').waitFor();
   await page.locator('#radius-client-materials').waitFor();
+  const radiusRowMax = await page.locator('#radius-config .setting-row .row-buttons').evaluateAll(cells => Math.max(0, ...cells.map(c => c.querySelectorAll('button').length)));
+  assert.ok(radiusRowMax <= 1, `RADIUS rows must stay calm (<=1 button), got ${radiusRowMax}`);
   await screenshot('ux-radius-desktop.png');
 
   await page.locator('nav button[data-id=topology]').click();
-  await page.getByRole('button', {name: '+ Add switch', exact: true}).first().click();
+  assert.equal(await page.locator('#topology-map button').count(), 0, 'Topology map header must not duplicate Add/Connect buttons');
+  await page.locator('#topology-switches').getByRole('button', {name: '+ Add switch', exact: true}).click();
   await dialog.getByLabel('Switch name', {exact: true}).fill('Edge-SW-2');
   await dialog.getByLabel('Switch ID', {exact: true}).fill('ux-sw-2');
   await dialog.getByLabel('Management IP', {exact: true}).fill('10.10.0.12');
@@ -695,9 +728,10 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   }
   await page.setViewportSize({width: 1440, height: 1100});
 
-  // Clean up temporary secondary switch.
+  // Clean up temporary secondary switch via calm Manage dialog.
   await page.locator('nav button[data-id=topology]').click();
-  await page.locator('button[data-action=delete-switch][data-id=ux-sw-2]').click();
+  await page.locator('button[data-action=manage-switch][data-id=ux-sw-2]').click();
+  await dialog.getByRole('button', {name: 'Delete switch…', exact: true}).click();
   await dialog.getByRole('button', {name: 'Delete switch', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
   console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, balanced overview & Port access grid, idle-poll DOM/disclosure stability, hold-across-poll Disconnect reliability, endpoint icons, mobile fit.');

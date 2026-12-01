@@ -200,3 +200,16 @@ dialog .facts{display:grid;gap:10px;margin:0}dialog .facts dt{font-size:11px;col
 .auth-form .field-wrap{margin-bottom:20px;gap:9px}
 .auth-form .field-wrap>label{margin-bottom:0;font-size:11px;color:#768b60}
 .auth-form .secret-toggle{width:auto;padding:0 13px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;background:#f6f8f2;color:#4a5d3d}
+
+/* Calm progressive disclosure: dialog footer danger action, related action strip, start-from clone bar */
+footer .footer-danger{margin-right:auto}
+.dialog-related{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:16px;padding:10px 12px;border:1px solid #e5ecde;border-radius:7px;background:#fafcf7}
+.dialog-related-label{font-size:11px;font-weight:600;color:#4f6343}
+.dialog-related .actions{flex-wrap:wrap;gap:8px}
+.dialog-related .actions button{padding:6px 10px;font-size:11px}
+.start-from-bar{padding-bottom:6px;margin-bottom:14px;border-bottom:1px solid #e7eddf}
+.start-from-bar label{margin-bottom:8px}
+.section-label{align-items:center}
+.section-add-btn{padding:2px 8px;font-size:13px;line-height:1.25;letter-spacing:0;border-radius:5px}
+.manage-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+@media(max-width:680px){footer{flex-wrap:wrap}footer .footer-danger{margin-right:0;order:3;width:100%}.page-heading{display:flex;flex-wrap:wrap;gap:10px}}

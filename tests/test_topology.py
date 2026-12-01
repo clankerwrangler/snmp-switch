@@ -647,3 +647,408 @@ def test_secondary_switch_default_snmp_host_respects_bridge_vs_host_mode(store, 
         reimported = c.get("/api/v1/state?switch_id=sw-bridge").json()
         assert reimported["snmp"]["host"] == "0.0.0.0"
         assert reimported["switch"]["management_ip"] == "192.0.2.11"
+
+
+def _make_test_ca_and_sign_csr(csr_pem: str | None = None):
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Lab Test CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(hours=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM).decode()
+    if csr_pem is None:
+        return ca_pem, ca_cert, ca_key
+    csr = x509.load_pem_x509_csr(csr_pem.encode())
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(csr.subject)
+        .issuer_name(ca_cert.subject)
+        .public_key(csr.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(hours=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .sign(ca_key, hashes.SHA256())
+    )
+    return ca_pem, cert.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def test_shared_lab_library_cross_switch_sync_move_delete_and_legacy_migration(tmp_path):
+    db_path = str(tmp_path / "shared.db")
+    key = Fernet.generate_key()
+    store = Store(db_path, key)
+    cfg = initial_configuration(4)
+    cfg.paused = True
+    cfg.switch.name = "SW1"
+    with TestClient(create_app(store, cfg)) as c:
+        sign_in(c, store)
+        assert change(c, "/switches", {"id": "sw-2", "name": "SW2", "port_count": 4}).status_code == 200
+        p1 = list(c.get("/api/v1/switches/default").json()["ports"])
+        p2 = list(c.get("/api/v1/switches/sw-2").json()["ports"])
+
+        # Create endpoint on SW1 -> visible on SW2 immediately.
+        ep1 = change(c, "/endpoints", {"name": "Workstation-A", "sources": [{"mac": "02:aa:00:00:00:01"}]}).json()["id"]
+        assert ep1 in c.get("/api/v1/switches/sw-2").json()["endpoints"]
+
+        # Create CA cert & supplicant template on SW2 -> visible on SW1 immediately.
+        ca_pem, _, _ = _make_test_ca_and_sign_csr()
+        ca_id = switch_change(c, "/radius/materials", {"kind": "ca", "label": "Shared CA", "certificate": ca_pem}, switch_id="sw-2").json()["id"]
+        assert ca_id in c.get("/api/v1/switches/default").json()["radius"]["materials"]
+        tpl_id = switch_change(c, "/radius/templates", {
+            "label": "Shared TLS Template",
+            "profile": {"method": "tls", "identity": "host/ws.corp.example", "trust_id": ca_id},
+        }, switch_id="sw-2").json()["id"]
+        assert tpl_id in c.get("/api/v1/switches/default").json()["radius"]["templates"]
+
+        # Generate CSR on SW1 -> visible pending on SW2; import signed cert on SW2 -> promoted to ready on SW1!
+        csr_res = change(c, "/radius/materials/csr", {
+            "label": "ws-a-cert", "common_name": "ws-a.corp.example", "key_type": "ec256", "endpoint_id": ep1,
+        }).json()
+        csr_id = csr_res["id"]
+        assert c.get("/api/v1/switches/sw-2").json()["radius"]["materials"][csr_id]["status"] == "pending_csr"
+        _, signed_pem = _make_test_ca_and_sign_csr(csr_res["csr"])
+        imp = switch_change(c, f"/radius/materials/{csr_id}/certificate", {"certificate": signed_pem}, switch_id="sw-2")
+        assert imp.status_code == 200, imp.text
+        assert c.get("/api/v1/switches/default").json()["radius"]["materials"][csr_id]["status"] == "ready"
+
+        # Assign supplicant on SW2 -> visible on SW1; delete protection for cert works from SW1!
+        src_id = c.get("/api/v1/switches/default").json()["endpoints"][ep1]["sources"][0]["id"]
+        sup = switch_change(c, f"/endpoints/{ep1}/supplicant", {
+            "source_id": src_id,
+            "profile": {"method": "tls", "identity": "ws-a.corp.example", "trust_id": ca_id, "client_identity_id": csr_id},
+        }, switch_id="sw-2")
+        assert sup.status_code == 200, sup.text
+        assert c.get("/api/v1/switches/default").json()["endpoints"][ep1]["sources"][0]["supplicant"]["client_identity_id"] == csr_id
+        assert change(c, f"/radius/materials/{csr_id}", method="DELETE").status_code == 422
+
+        # Attach ep1 on SW1 -> topology.endpoint_attachments shows SW1; move to SW2 -> detaches SW1 cleanly!
+        assert change(c, f"/endpoints/{ep1}/attachment", {"port_id": p1[1]}, "PUT").status_code == 200
+        assert c.get("/api/v1/topology").json()["endpoint_attachments"][ep1]["switch_id"] == "default"
+        assert switch_change(c, f"/endpoints/{ep1}/attachment", {"port_id": p2[1]}, "PUT", switch_id="sw-2").status_code == 200
+        assert ep1 not in c.get("/api/v1/switches/default").json()["attachments"]
+        assert c.get("/api/v1/switches/sw-2").json()["attachments"][ep1] == p2[1]
+        assert c.get("/api/v1/topology").json()["endpoint_attachments"][ep1]["switch_id"] == "sw-2"
+
+        # Deleting ep1 from SW1 is rejected while attached on SW2!
+        del_blocked = change(c, f"/endpoints/{ep1}", method="DELETE")
+        assert del_blocked.status_code == 409 and "SW2" in del_blocked.text
+
+        # v2 scenario import rejects duplicate attachment of the same endpoint across two switches.
+        exported = c.get("/api/v1/topology/export").json()
+        dup = copy.deepcopy(exported)
+        dup["switches"]["default"]["attachments"][ep1] = p1[1]
+        assert change(c, "/scenarios/import", {"scenario": dup}).status_code == 422
+
+        # Deleting SW2 preserves ep1 in the shared library (now detached).
+        assert change(c, "/switches/sw-2", method="DELETE").status_code == 200
+        s1 = c.get("/api/v1/switches/default").json()
+        assert ep1 in s1["endpoints"]
+        assert ep1 not in s1["attachments"]
+        assert ca_id in s1["radius"]["materials"]
+        assert tpl_id in s1["radius"]["templates"]
+
+        # Re-create SW2, attach ep1 on SW2, and test cross-switch detach from SW1 + legacy DB merge on restart.
+        assert change(c, "/switches", {"id": "sw-2", "name": "SW2", "port_count": 4}).status_code == 200
+        p2_new = list(c.get("/api/v1/switches/sw-2").json()["ports"])
+        assert switch_change(c, f"/endpoints/{ep1}/attachment", {"port_id": p2_new[1]}, "PUT", switch_id="sw-2").status_code == 200
+        # Detach from SW1 API detaches from SW2 cleanly!
+        assert change(c, f"/endpoints/{ep1}/attachment", method="DELETE").status_code == 200
+        assert ep1 not in c.get("/api/v1/switches/sw-2").json()["attachments"]
+        # Reboot SW2 preserves shared library.
+        rb = c.post("/api/v1/switches/sw-2/reboot", json={"expected_configuration_revision": c.get("/api/v1/switches/sw-2").json()["configuration_revision"]})
+        assert rb.status_code == 200
+        assert ep1 in c.get("/api/v1/switches/sw-2").json()["endpoints"]
+    store.close()
+
+    # Simulate legacy multi-switch DB with diverged secondary-only endpoint on sw-2.
+    store2 = Store(db_path, key)
+    sw2_scoped = store2.scoped("sw-2")
+    lab = sw2_scoped.get("lab_configuration")
+    assert lab is not None
+    from switchlab.models import Endpoint, Source
+    legacy_ep = Endpoint(id="legacy-ep-2", name="LegacySecondary", sources=[Source(mac="02:bb:00:00:00:02")])
+    lab["endpoints"][legacy_ep.id] = legacy_ep.model_dump(mode="json")
+    with store2.transaction():
+        sw2_scoped.put("lab_configuration", lab)
+    store2.close()
+
+    store3 = Store(db_path, key)
+    try:
+        with TestClient(create_app(store3)) as c2:
+            login = c2.post("/api/v1/auth/login", json={"password": "fixture-password-123"})
+            assert login.status_code == 200, login.text
+            c2.headers["x-csrf-token"] = login.json()["csrf_token"]
+            assert "legacy-ep-2" in c2.get("/api/v1/switches/default").json()["endpoints"]
+            assert "legacy-ep-2" in c2.get("/api/v1/switches/sw-2").json()["endpoints"]
+    finally:
+        store3.close()
+
+
+def test_copy_radius_and_snmp_settings_on_create_and_existing_switches(store):
+    cfg = initial_configuration(4)
+    cfg.paused = True
+    cfg.switch.name = "Core-1"
+    cfg.switch.management_ip = "192.0.2.10"
+    cfg.switch.identity.sys_object_id = "2.999.1"
+    with TestClient(create_app(store, cfg)) as c:
+        sign_in(c, store)
+        # Configure SNMPv2c + RADIUS auth/accounting/dynamic CoA on SW1.
+        assert change(c, "/snmp/credentials", {
+            "label": "LabRO", "version": "2c", "community": "lab-secret", "enabled": True,
+            "polling": {"enabled": True, "view_id": "all", "networks": []},
+            "writing": {"enabled": False, "view_id": None, "networks": []},
+        }).status_code == 200
+        assert change(c, "/radius/settings", {
+            "nas_identifier": "core-nas-1", "nas_ip_address": "192.0.2.10", "attempts": 4,
+        }, "PATCH").status_code == 200
+        assert change(c, "/radius/servers", {
+            "label": "NPS-1", "address": "198.51.100.10", "port": 1812,
+            "source_address": "192.0.2.10", "secret": "rad-auth-secret", "enabled": True,
+        }).status_code == 200
+        assert change(c, "/radius/accounting", {"enabled": True, "attempts": 5}, "PATCH").status_code == 200
+        assert change(c, "/radius/accounting/targets", {
+            "label": "Acct-1", "address": "198.51.100.11", "port": 1813,
+            "source_address": "192.0.2.10", "secret": "rad-acct-secret", "enabled": True,
+        }).status_code == 200
+        assert change(c, "/radius/dynamic", {"enabled": True, "host": "127.0.0.1", "port": 3799}, "PATCH").status_code == 200
+        assert change(c, "/radius/dynamic/senders", {
+            "label": "CoA-1", "address": "198.51.100.10", "secret": "coa-secret", "enabled": True,
+        }).status_code == 200
+        assert change(c, "/switch/save").status_code == 200
+
+        # 1. Create SW2 copying BOTH SNMP access and RADIUS settings.
+        r2 = change(c, "/switches", {
+            "id": "sw-2", "name": "Edge-2", "port_count": 4,
+            "management_ip": "192.0.2.20", "snmp_port": 1162,
+            "copy_snmp_access_from": "default", "copy_radius_settings_from": "default",
+        })
+        assert r2.status_code == 200, r2.text
+        s2 = c.get("/api/v1/switches/sw-2").json()
+        assert len(s2["credentials"]) == 1
+        assert s2["switch"]["identity"]["sys_object_id"] == "2.999.1"
+        assert s2["radius"]["attempts"] == 4
+        assert s2["radius"]["nas_identifier"] is None  # uses SW2's own name
+        assert s2["radius"]["nas_ip_address"] is None  # does not copy SW1's specific NAS-IP
+        assert len(s2["radius"]["servers"]) == 1 and s2["radius"]["servers"][0]["label"] == "NPS-1"
+        assert s2["radius"]["servers"][0]["source_address"] is None  # cleared SW1's specific source IP
+        assert s2["radius"]["accounting"]["enabled"] is True and len(s2["radius"]["accounting"]["targets"]) == 1
+        assert s2["radius"]["dynamic_authorization"]["enabled"] is True
+        assert s2["radius"]["dynamic_authorization"]["host"] == "192.0.2.20"  # preserved SW2's own CoA host!
+        assert len(s2["radius"]["dynamic_authorization"]["senders"]) == 1
+
+        # 2. Create blank SW3, then copy settings onto existing SW3 via /switches/sw-3/copy-settings.
+        r3 = change(c, "/switches", {
+            "id": "sw-3", "name": "Edge-3", "port_count": 4,
+            "management_ip": "192.0.2.30", "snmp_port": 1163,
+        })
+        assert r3.status_code == 200
+        assert switch_change(c, "/radius/dynamic", {"host": "127.0.0.1", "port": 13799}, "PATCH", switch_id="sw-3").status_code == 200
+        assert switch_change(c, "/switch/save", {}, "POST", switch_id="sw-3").status_code == 200
+        s3_before = c.get("/api/v1/switches/sw-3").json()
+        assert s3_before["configuration_status"]["unsaved"] is False
+        assert s3_before["radius"]["servers"] == [] and s3_before["credentials"] == {}
+
+        # Invalid requests: neither snmp nor radius, or copying onto self.
+        rev3 = s3_before["configuration_revision"]
+        assert c.post("/api/v1/switches/sw-3/copy-settings", json={
+            "source_switch_id": "default", "snmp": False, "radius": False, "expected_configuration_revision": rev3,
+        }).status_code == 422
+        assert c.post("/api/v1/switches/sw-3/copy-settings", json={
+            "source_switch_id": "sw-3", "snmp": True, "radius": False, "expected_configuration_revision": rev3,
+        }).status_code == 422
+
+        cp = c.post("/api/v1/switches/sw-3/copy-settings", json={
+            "source_switch_id": "default", "snmp": True, "radius": True, "expected_configuration_revision": rev3,
+        })
+        assert cp.status_code == 200, cp.text
+        s3 = c.get("/api/v1/switches/sw-3").json()
+        assert s3["configuration_status"]["unsaved"] is True
+        assert len(s3["credentials"]) == 1
+        assert s3["switch"]["identity"]["sys_object_id"] == "2.999.1"
+        assert len(s3["radius"]["servers"]) == 1 and s3["radius"]["servers"][0]["label"] == "NPS-1"
+        assert s3["radius"]["dynamic_authorization"]["port"] == 13799  # preserved SW3's own CoA port!
+        assert s3["radius"]["dynamic_authorization"]["enabled"] is True
+
+
+def test_randomized_non_overlapping_switch_macs_and_port_macs(store):
+    from switchlab.models import port_mac
+
+    with TestClient(create_app(store)) as c:
+        sign_in(c, store)
+        for i in range(2, 7):
+            assert change(c, "/switches", {"id": f"sw-{i}", "name": f"SW{i}", "port_count": 24}).status_code == 200
+        topo = c.get("/api/v1/topology").json()
+        seen = set()
+        for sw in topo["switches"]:
+            base = sw["base_mac"]
+            # Locally administered unicast, aligned to a 65,536-MAC block.
+            first_octet = int(base.split(":")[0], 16)
+            assert (first_octet & 0x03) == 0x02
+            assert base.endswith(":00:00")
+            assert base not in seen
+            seen.add(base)
+            st = c.get(f"/api/v1/switches/{sw['id']}").json()
+            for p in st["ports"].values():
+                pm = port_mac(base, p["bridge_port"])
+                assert pm not in seen, f"MAC collision {pm} on {sw['id']}"
+                seen.add(pm)
+
+
+def test_dot1d_stp_mib_link_speed_and_outbound_counters_across_switches(store):
+    cfg = initial_configuration(4)
+    cfg.paused = True
+    cfg.switch.name = "Root-SW1"
+    cfg.switch.base_mac = "02:10:00:00:00:00"
+    app = create_app(store, cfg)
+    with TestClient(app) as c:
+        sign_in(c, store)
+        assert change(c, "/switches", {"id": "sw-2", "name": "Mid-SW2", "port_count": 4, "base_mac": "02:20:00:00:00:00"}).status_code == 200
+        assert change(c, "/switches", {"id": "sw-3", "name": "Leaf-SW3", "port_count": 4, "base_mac": "02:30:00:00:00:00"}).status_code == 200
+        p1 = list(c.get("/api/v1/switches/default").json()["ports"])
+        p2 = list(c.get("/api/v1/switches/sw-2").json()["ports"])
+        p3 = list(c.get("/api/v1/switches/sw-3").json()["ports"])
+
+        # Build 3-switch ring: SW1-SW2 is 10 Gbps (cost 2000), others 1 Gbps (cost 20000).
+        l12 = change(c, "/links", {"a_switch_id": "default", "a_port_id": p1[0], "b_switch_id": "sw-2", "b_port_id": p2[0], "speed_mbps": 10000}).json()["id"]
+        change(c, "/links", {"a_switch_id": "default", "a_port_id": p1[1], "b_switch_id": "sw-3", "b_port_id": p3[0], "speed_mbps": 1000})
+        change(c, "/links", {"a_switch_id": "sw-2", "a_port_id": p2[1], "b_switch_id": "sw-3", "b_port_id": p3[1], "speed_mbps": 1000})
+
+        topo = app.state.topology
+        m1 = Projection(topo.engines["default"].state, ["1.3.6.1.2.1"])
+        m2 = Projection(topo.engines["sw-2"].state, ["1.3.6.1.2.1"])
+        root_bridge_id = (32768).to_bytes(2, "big") + bytes.fromhex("021000000000")
+
+        # SW1 is STP root; SW2 has root cost 2000 via bridge port 1, and port 2 is STP blocking(2)!
+        assert m1.get("1.3.6.1.2.1.17.2.5.0")[1].asOctets() == root_bridge_id
+        assert int(m1.get("1.3.6.1.2.1.17.2.6.0")[1]) == 0
+        assert int(m1.get("1.3.6.1.2.1.17.2.7.0")[1]) == 0
+        assert m2.get("1.3.6.1.2.1.17.2.5.0")[1].asOctets() == root_bridge_id
+        assert int(m2.get("1.3.6.1.2.1.17.2.6.0")[1]) == 2000
+        assert int(m2.get("1.3.6.1.2.1.17.2.7.0")[1]) == 1
+        assert int(m2.get("1.3.6.1.2.1.17.2.15.1.3.1")[1]) == 5  # forwarding
+        assert int(m2.get("1.3.6.1.2.1.17.2.15.1.3.2")[1]) == 2  # blocking
+        # 10 Gbps link reflects in ifSpeed (RFC 2863 max 2**32 - 1) and ifHighSpeed (10000 Mbps).
+        assert int(m1.get("1.3.6.1.2.1.2.2.1.5.101")[1]) == 2**32 - 1
+        assert int(m1.get("1.3.6.1.2.1.31.1.1.1.15.101")[1]) == 10000
+
+        # Attach endpoint on SW1 -> advance -> egress link port on SW1 increments out counters and SW2 learns endpoint MAC (and NOT peer port MACs!).
+        ep = change(c, "/endpoints", {"name": "Host1", "sources": [{"mac": "02:cc:00:00:00:99", "octets": 128}]}).json()["id"]
+        assert change(c, f"/endpoints/{ep}/attachment", {"port_id": p1[2]}, "PUT").status_code == 200
+        assert change(c, "/clock/advance", {"duration_ms": 1000}).status_code == 200
+
+        m1_after = Projection(topo.engines["default"].state, ["1.3.6.1.2.1"])
+        assert int(m1_after.get("1.3.6.1.2.1.2.2.1.16.101")[1]) == 128  # ifOutOctets
+        assert int(m1_after.get("1.3.6.1.2.1.2.2.1.17.101")[1]) == 1    # ifOutUcastPkts
+        assert int(m1_after.get("1.3.6.1.2.1.31.1.1.1.10.101")[1]) == 128
+        assert int(m1_after.get("1.3.6.1.2.1.31.1.1.1.11.101")[1]) == 1
+        sw2_fdb = [r["mac"] for r in c.get("/api/v1/switches/sw-2").json()["fdb"]]
+        assert sw2_fdb == ["02:cc:00:00:00:99"]
+
+        # Fail SW1-SW2 link -> SW2's port 2 unblocks to forwarding(5) and dot1dStpTopChanges increments.
+        top_before = int(m2.get("1.3.6.1.2.1.17.2.4.0")[1])
+        assert change(c, f"/links/{l12}", {"admin_up": False}, "PATCH").status_code == 200
+        m2_fail = Projection(topo.engines["sw-2"].state, ["1.3.6.1.2.1"])
+        assert int(m2_fail.get("1.3.6.1.2.1.17.2.15.1.3.2")[1]) == 5  # forwarding
+        assert int(m2_fail.get("1.3.6.1.2.1.17.2.4.0")[1]) > top_before
+
+
+async def test_fdb_propagation_bugs_a_b_c_d():
+    store = Store(":memory:", Fernet.generate_key())
+    cfg1 = initial_configuration(4)
+    cfg1.paused = True
+    cfg1.switch.name = "SW1"
+    cfg1.switch.base_mac = "02:41:00:00:00:00"
+    eng1 = Engine(cfg1, store)
+    ad1 = SnmpAdapter(eng1, store)
+    topo = Topology(eng1, ad1, store)
+    try:
+        await topo.create_switch({"id": "sw-2", "name": "SW2", "port_count": 4, "base_mac": "02:42:00:00:00:00"})
+        eng2 = topo.engines["sw-2"]
+        p1 = list(eng1.state.cfg.ports)
+        p2 = list(eng2.state.cfg.ports)
+
+        # Bug C + D: Create VLAN 20 on both switches, learn tagged & untagged MACs on SW1 BEFORE linking,
+        # then link with admit_common_vlans=True while PAUSED -> SW2 learns BOTH MACs immediately without advancing clock!
+        await eng1.execute("vlan-create", {"vid": 20, "name": "Voice"})
+        await eng2.execute("vlan-create", {"vid": 20, "name": "Voice"})
+        await eng1.execute("port-edit", {"id": p1[1], "patch": {"admitted": [1, 20], "untagged": [1]}})
+        ep_id = (await topo.execute_mutation("default", "endpoint-create", {
+            "name": "DualHost",
+            "sources": [
+                {"mac": "02:dd:00:00:00:01", "tag": "untagged"},
+                {"mac": "02:dd:00:00:00:02", "tag": 20},
+            ],
+        }))["id"]
+        await topo.execute_mutation("default", "attach", {"id": ep_id, "port_id": p1[1]})
+        await topo.execute_clock("default", "advance", {"duration_ms": 1000})
+        assert {(r["vid"], r["mac"]) for r in eng1.state.fdb.values()} == {
+            (1, "02:dd:00:00:00:01"), (20, "02:dd:00:00:00:02"),
+        }
+        assert eng2.state.fdb == {}
+
+        await topo.create_link({
+            "a_switch_id": "default", "a_port_id": p1[0],
+            "b_switch_id": "sw-2", "b_port_id": p2[0],
+            "admit_common_vlans": True,
+        })
+        assert 20 in eng1.state.cfg.ports[p1[0]].admitted
+        assert 20 in eng2.state.cfg.ports[p2[0]].admitted
+        assert {(r["vid"], r["mac"]) for r in eng2.state.fdb.values()} == {
+            (1, "02:dd:00:00:00:01"), (20, "02:dd:00:00:00:02"),
+        }
+        # Bug C immediate propagation must not double-count link traffic counters.
+        assert eng1.state.counters[p1[0]]["out_ucast"] == 0
+        assert eng2.state.counters[p2[0]]["in_ucast"] == 0
+
+        # Bug B: If SW2 has a waiting advance operation, automatic advance on SW1 or SW2 must NOT raise 409
+        # and must still propagate emitted frames from SW1 to SW2!
+        await eng2.execute("clear", {})
+        eng2.state.advance_operation = {
+            "id": "adv-wait", "epoch": eng2.state.epoch, "status": "waiting",
+            "start_ms": eng2.state.sim_ms, "target_ms": eng2.state.sim_ms + 5000,
+            "reached_ms": eng2.state.sim_ms, "waiting_reason": "authentication",
+        }
+        res_auto = await topo.execute_clock("default", "advance", {"duration_ms": 30000, "automatic": True})
+        assert res_auto is not None
+        assert {(r["vid"], r["mac"]) for r in eng2.state.fdb.values()} == {
+            (1, "02:dd:00:00:00:01"), (20, "02:dd:00:00:00:02"),
+        }
+        # Also verify calling automatic advance with target=sw-2 (the waiting switch) succeeds cleanly!
+        await eng2.execute("clear", {})
+        res_wait_target = await topo.execute_clock("sw-2", "advance", {"duration_ms": 30000, "automatic": True})
+        assert res_wait_target["advance"]["status"] == "waiting"
+        assert {(r["vid"], r["mac"]) for r in eng2.state.fdb.values()} == {
+            (1, "02:dd:00:00:00:01"), (20, "02:dd:00:00:00:02"),
+        }
+        eng2.state.advance_operation = None
+
+        # Bug A: Frames emitted during Engine.continue_advance() (advance-continue) must propagate to peer switches!
+        await eng2.execute("clear", {})
+        eng1.state.advance_operation = {
+            "id": "adv-cont", "epoch": eng1.state.epoch, "status": "waiting",
+            "start_ms": eng1.state.sim_ms, "target_ms": eng1.state.sim_ms + 30000,
+            "reached_ms": eng1.state.sim_ms, "waiting_reason": "authentication",
+        }
+        await topo.background_tick(100, 10.0, 10.0)
+        assert eng1.state.advance_operation["status"] == "completed"
+        assert {(r["vid"], r["mac"]) for r in eng2.state.fdb.values()} == {
+            (1, "02:dd:00:00:00:01"), (20, "02:dd:00:00:00:02"),
+        }
+    finally:
+        for ad in topo.adapters.values():
+            ad.close()
+        store.close()

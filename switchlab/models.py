@@ -3,8 +3,9 @@ from __future__ import annotations
 import copy
 import ipaddress
 import re
+import secrets
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated, Iterable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pysnmp.proto.rfc1902 import ObjectIdentifier
@@ -838,6 +839,84 @@ class Link(Record):
         if self.a_switch_id == self.b_switch_id:
             raise ValueError("Link endpoints must belong to different switches")
         return self
+
+
+def port_mac_bytes(base_mac: str, bridge_port: int) -> bytes:
+    """Derive a locally-administered unicast port MAC from switch base_mac + bridge_port."""
+    base_int = int(base_mac.replace(":", ""), 16)
+    raw = ((base_int + bridge_port) % (1 << 48)).to_bytes(6, "big")
+    return bytes([(raw[0] | 0x02) & 0xFE]) + raw[1:]
+
+
+def port_mac(base_mac: str, bridge_port: int) -> str:
+    """Return the colon-separated lowercase MAC derived for a switch bridge port."""
+    return ":".join(f"{octet:02x}" for octet in port_mac_bytes(base_mac, bridge_port))
+
+
+def random_switch_base_mac(occupied: Iterable[str] = (), *, block_size: int = 256) -> str:
+    """Allocate a random locally-administered unicast switch base MAC aligned to a 65,536-MAC block
+    (02:XX:XX:XX:00:00) whose base MAC and first block_size derived port MACs do not collide."""
+    occupied_set = {m.lower() for m in occupied}
+    span = max(1, block_size)
+    for _ in range(1024):
+        rnd = secrets.token_bytes(3)
+        candidate = f"02:{rnd[0]:02x}:{rnd[1]:02x}:{rnd[2]:02x}:00:00"
+        if candidate in occupied_set:
+            continue
+        if any(port_mac(candidate, bp) in occupied_set for bp in range(1, span + 1)):
+            continue
+        return candidate
+    raise RuntimeError("Could not allocate a non-colliding switch base MAC")
+
+
+def copy_radius_settings(src_cfg: Configuration, dst_cfg: Configuration) -> RadiusSettings:
+    """Copy RADIUS auth/accounting/CoA settings from src_cfg onto dst_cfg while keeping
+    dst_cfg's own NAS identity/IP overrides, CoA listen host/port, and shared library records."""
+    src_r = src_cfg.radius
+    dst_r = dst_cfg.radius
+    src_ips = {
+        ip for ip in (src_cfg.switch.management_ip, src_cfg.snmp.host, src_r.nas_ip_address)
+        if ip and ip not in ("0.0.0.0", "::")
+    }
+    dst_ips = {
+        ip for ip in (dst_cfg.switch.management_ip, dst_cfg.snmp.host, dst_r.nas_ip_address)
+        if ip and ip not in ("0.0.0.0", "::")
+    }
+
+    def adapt_servers(items: list[RadiusServer]) -> list[RadiusServer]:
+        copied = []
+        for srv in items:
+            dump = srv.model_dump()
+            if dump.get("source_address") in src_ips and dump["source_address"] not in dst_ips:
+                dump["source_address"] = None
+            copied.append(RadiusServer.model_validate(dump))
+        return copied
+
+    options = {
+        name: getattr(src_r, name)
+        for name in RadiusOptions.model_fields
+        if name not in ("nas_identifier", "nas_ip_address")
+    }
+    accounting = AccountingSettings.model_validate({
+        **src_r.accounting.model_dump(),
+        "targets": [s.model_dump() for s in adapt_servers(src_r.accounting.targets)],
+    })
+    dynamic = DynamicSettings.model_validate({
+        "enabled": src_r.dynamic_authorization.enabled,
+        "host": dst_r.dynamic_authorization.host,
+        "port": dst_r.dynamic_authorization.port,
+        "senders": [sender.model_dump() for sender in src_r.dynamic_authorization.senders],
+    })
+    return RadiusSettings(
+        **options,
+        nas_identifier=dst_r.nas_identifier,
+        nas_ip_address=dst_r.nas_ip_address,
+        servers=adapt_servers(src_r.servers),
+        accounting=accounting,
+        dynamic_authorization=dynamic,
+        materials=copy.deepcopy(dst_r.materials),
+        templates=copy.deepcopy(dst_r.templates),
+    )
 
 
 def effective_management_ip(cfg: Configuration) -> str | None:

@@ -137,9 +137,16 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.ok(attachedPortId, 'workstation-01 should be attached to a port');
   await page.locator(`button.port[data-id="${attachedPortId}"]`).click();
 
-  // 2. Open Supplicant profiles on workstation-01 -> pick EAP-TLS -> EAP identity auto-fills from Display name!
+  // 2. Port Inspector attached row stays calm (Edit + Disconnect only) -> open Edit -> Supplicant profiles… -> EAP-TLS!
   const attachedRow = page.locator('.port-attachments .attached').filter({hasText: 'workstation-01'});
-  await attachedRow.getByRole('button', {name: 'Supplicant profiles', exact: true}).click();
+  assert.deepEqual(
+    await attachedRow.locator('button').allTextContents(),
+    ['Edit', 'Disconnect'],
+    'Port Inspector attached row must only show Edit and Disconnect'
+  );
+  await attachedRow.getByRole('button', {name: 'Edit', exact: true}).click();
+  assert.equal(await dialog.getByRole('button', {name: /Clone/i}).count(), 0, 'Edit endpoint must not contain Clone');
+  await dialog.getByRole('button', {name: 'Supplicant profiles…', exact: true}).click();
   await dialog.locator('[name=method]').selectOption('tls');
   assert.equal(await dialog.getByLabel('EAP identity', {exact: true}).inputValue(), 'workstation-01');
   assert.equal(await dialog.getByLabel('Expected server DNS name', {exact: true}).getAttribute('required'), null);
@@ -197,13 +204,15 @@ module.exports = async function csrChecks({page, screenshot}) {
   for await (const chunk of dl1Stream) dl1Chunks.push(chunk);
   assert.equal(Buffer.concat(dl1Chunks).toString('utf8'), csrPem1);
 
-  // Return to Supplicant profiles BEFORE signing: pending CSR must be auto-selected in Client certificate!
-  await dialog.getByRole('button', {name: 'Back to supplicant', exact: true}).click();
+  // Verify canceling Import signed cert from CSR ready returns to Supplicant with the pending CSR still selected!
+  await dialog.getByRole('button', {name: 'Import signed cert', exact: true}).click();
+  await dialog.getByRole('heading', {name: 'Import signed certificate · workstation-01', exact: true}).waitFor();
+  await dialog.getByRole('button', {name: 'Cancel', exact: true}).click();
   await dialog.locator('[name=client_identity_id]').waitFor();
   const stateWithPending = await state();
   const pendingMat1 = Object.values(stateWithPending.radius.materials).find(m => m.label === 'workstation-01');
   assert.ok(pendingMat1 && pendingMat1.status === 'pending_csr');
-  assert.equal(await dialog.locator('[name=client_identity_id]').inputValue(), pendingMat1.id, 'Newly generated pending CSR must auto-select on return');
+  assert.equal(await dialog.locator('[name=client_identity_id]').inputValue(), pendingMat1.id, 'Newly generated pending CSR must stay selected when canceling import');
   const optionLabels = await dialog.locator('[name=client_identity_id] option').allTextContents();
   assert.ok(optionLabels.includes('None (attach later)'));
   assert.ok(optionLabels.includes('workstation-01 (CSR pending)'));
@@ -219,25 +228,36 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.equal(savedSup1.client_identity_id, pendingMat1.id);
   assert.equal(savedSup1.server_name, null);
 
-  // Port Inspector and Endpoint library show CSR pending pill + Import cert shortcut.
+  // Port Inspector shows CSR pending pill (still only Edit + Disconnect), and Edit endpoint reveals Import signed cert…!
   await attachedRow.getByText('CSR pending', {exact: true}).waitFor();
-  await attachedRow.getByRole('button', {name: 'Import cert', exact: true}).waitFor();
+  assert.deepEqual(await attachedRow.locator('button').allTextContents(), ['Edit', 'Disconnect']);
+  await attachedRow.getByRole('button', {name: 'Edit', exact: true}).click();
+  await dialog.getByRole('button', {name: 'Import signed cert…', exact: true}).waitFor();
+  await dialog.locator('.dialog-head .close').click();
+  await dialog.waitFor({state: 'hidden'});
   await page.locator('nav button[data-id=endpoints]').click();
   const epRow = page.locator('tbody tr').filter({hasText: 'workstation-01'});
   await epRow.getByText('CSR pending', {exact: true}).waitFor();
+  assert.deepEqual(await epRow.locator('.row-actions button').allTextContents(), ['Edit']);
 
-  // 3. RADIUS -> Client certificates: verify usage on referenced pending CSR, mismatch 422, and binary DER import.
+  // 3. RADIUS -> Client certificates: pending CSR row shows single calm Manage button opening full CSR management modal.
   await page.locator('nav button[data-id=radius]').click();
   const clientCard = page.locator('#radius-client-materials');
   const pendingRow = clientCard.locator('.setting-row').filter({has: page.locator('b', {hasText: 'workstation-01'})});
   await pendingRow.getByText('CSR pending', {exact: true}).waitFor();
+  assert.deepEqual(await pendingRow.locator('.row-buttons button').allTextContents(), ['Manage']);
   assert.ok((await pendingRow.textContent()).includes('CN=workstation-01.lab.example,O=Lab,C=DE'));
   assert.ok((await pendingRow.textContent()).includes('ECDSA P-256'));
   assert.ok((await pendingRow.textContent()).includes('1 copied source profiles'));
   await screenshot('csr-radius-pending.png');
 
-  // Verify mismatched cert is rejected cleanly (422).
-  await pendingRow.getByRole('button', {name: 'Import signed cert', exact: true}).click();
+  // Open Manage -> verify Copy CSR, Download .csr, Import signed cert, Delete -> test mismatched cert 422.
+  await pendingRow.getByRole('button', {name: 'Manage', exact: true}).click();
+  await dialog.getByRole('heading', {name: 'Pending CSR · workstation-01', exact: true}).waitFor();
+  await dialog.getByRole('button', {name: 'Copy CSR', exact: true}).waitFor();
+  await dialog.getByRole('button', {name: 'Download .csr', exact: true}).waitFor();
+  await dialog.getByRole('button', {name: 'Delete', exact: true}).waitFor();
+  await dialog.getByRole('button', {name: 'Import signed cert', exact: true}).click();
   await dialog.getByRole('heading', {name: 'Import signed certificate · workstation-01', exact: true}).waitFor();
   await dialog.locator('[name=signed_cert_input]').selectOption('paste');
   await dialog.locator('textarea[name=signed_cert]').fill(makeUnrelatedCertPem());
@@ -327,9 +347,10 @@ module.exports = async function csrChecks({page, screenshot}) {
   await dialog.waitFor({state: 'hidden'});
   await tplRow.getByText('CSR pending', {exact: true}).waitFor();
 
-  // Import signed PEM chain onto alice@corp.example -> template amber pill disappears!
+  // Import signed PEM chain onto alice@corp.example via Manage -> Import signed cert -> template amber pill disappears!
   const aliceRow = clientCard.locator('.setting-row').filter({has: page.locator('b', {hasText: 'alice@corp.example'})});
-  await aliceRow.getByRole('button', {name: 'Import signed cert', exact: true}).click();
+  await aliceRow.getByRole('button', {name: 'Manage', exact: true}).click();
+  await dialog.getByRole('button', {name: 'Import signed cert', exact: true}).click();
   await dialog.locator('[name=signed_cert_input]').selectOption('paste');
   const signedPemChain = signCsr(csrPem2, caCertPath, caKeyPath, {der: false}).toString('utf8') + '\n' + caCertPem;
   await dialog.locator('textarea[name=signed_cert]').fill(signedPemChain);
@@ -347,19 +368,20 @@ module.exports = async function csrChecks({page, screenshot}) {
   await dialog.waitFor({state: 'hidden'});
 
   const ws2Row = page.locator('tbody tr').filter({hasText: 'workstation-02'});
-  await ws2Row.getByRole('button', {name: 'Supplicant profiles', exact: true}).click();
+  assert.deepEqual(await ws2Row.locator('.row-actions button').allTextContents(), ['Edit']);
+  await ws2Row.getByRole('button', {name: 'Edit', exact: true}).click();
+  await dialog.getByRole('button', {name: 'Supplicant profiles…', exact: true}).click();
   await dialog.locator('[name=method]').selectOption('tls');
   assert.equal(await dialog.getByLabel('EAP identity', {exact: true}).inputValue(), 'host/workstation-02.corp.example');
-  await dialog.locator('.dialog-head .close').click();
-  await dialog.waitFor({state: 'hidden'});
-
-  await ws2Row.getByRole('button', {name: 'CSR', exact: true}).click();
+  await dialog.locator('.csr-inline-generate').click();
   await dialog.getByRole('heading', {name: 'Generate CSR · workstation-02', exact: true}).waitFor();
   assert.equal(await dialog.locator('[name=csr_profile]').inputValue(), 'machine');
   assert.equal(await dialog.locator('[name=csr_domain]').inputValue(), 'corp.example');
   assert.equal(await dialog.getByLabel('Label', {exact: true}).inputValue(), 'workstation-02');
   assert.equal(await dialog.getByLabel('Common Name (CN)', {exact: true}).inputValue(), 'workstation-02.corp.example');
   assert.equal(await dialog.getByLabel('DNS SANs', {exact: true}).inputValue(), 'workstation-02.corp.example');
+  await dialog.locator('.dialog-head .close').click();
+  await dialog.getByRole('heading', {name: /Supplicant profiles/}).waitFor();
   await dialog.locator('.dialog-head .close').click();
   await dialog.waitFor({state: 'hidden'});
 

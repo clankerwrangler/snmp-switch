@@ -617,3 +617,44 @@ def test_full_diagnostic_enumeration_keeps_all_ordinary_keys(engine):
     assert set(m._table_keys) == set(m._tables)
     assert not m.filtered and not m.materialized
     assert all(m.get(name)[1].tagSet for name in keys)
+
+
+def test_dot1d_stp_standalone_link_speed_and_out_counters(engine):
+    from switchlab.models import port_mac_bytes
+
+    s = engine.state
+    p1 = next(iter(s.cfg.ports.values()))
+    # Standalone switch is its own STP root with cost 0 and root port 0.
+    m = Projection(s, ["1.3.6.1.2.1"])
+    expected_root = (32768).to_bytes(2, "big") + bytes.fromhex(s.cfg.switch.base_mac.replace(":", ""))
+    assert int(m.get("1.3.6.1.2.1.17.2.1.0")[1]) == 3
+    assert int(m.get("1.3.6.1.2.1.17.2.2.0")[1]) == 32768
+    assert int(m.get("1.3.6.1.2.1.17.2.3.0")[1]) == 0
+    assert int(m.get("1.3.6.1.2.1.17.2.4.0")[1]) == 0
+    assert m.get("1.3.6.1.2.1.17.2.5.0")[1].asOctets() == expected_root
+    assert int(m.get("1.3.6.1.2.1.17.2.6.0")[1]) == 0
+    assert int(m.get("1.3.6.1.2.1.17.2.7.0")[1]) == 0
+    assert int(m.get(f"1.3.6.1.2.1.17.2.15.1.1.{p1.bridge_port}")[1]) == p1.bridge_port
+    assert int(m.get(f"1.3.6.1.2.1.17.2.15.1.2.{p1.bridge_port}")[1]) == 128
+    assert int(m.get(f"1.3.6.1.2.1.17.2.15.1.3.{p1.bridge_port}")[1]) == 1  # disabled when carrier down
+    assert int(m.get(f"1.3.6.1.2.1.17.2.15.1.4.{p1.bridge_port}")[1]) == 1
+    assert m.get(f"1.3.6.1.2.1.2.2.1.6.{p1.if_index}")[1].asOctets() == port_mac_bytes(s.cfg.switch.base_mac, p1.bridge_port)
+
+    # Operational link speed overrides ifSpeed (RFC 2863 clamped) and ifHighSpeed, and out counters wrap 32-bit cleanly.
+    s.link_peers[p1.id] = {
+        "link_id": "l1", "peer_switch_id": "sw-2", "peer_switch_name": "SW2",
+        "peer_port_id": "p2", "peer_port_name": "Ethernet1",
+        "link_admin_up": True, "peer_admin_up": True, "peer_forced_down": False, "peer_switch_up": True,
+        "speed_mbps": 10000, "stp_state": "forwarding", "stp_blocked": False, "stp_path_cost": 2000,
+    }
+    s.counters[p1.id]["out_octets"] = 2**32 + 55
+    s.counters[p1.id]["out_ucast"] = 2**32 + 7
+    m2 = Projection(s, ["1.3.6.1.2.1"])
+    assert int(m2.get(f"1.3.6.1.2.1.2.2.1.5.{p1.if_index}")[1]) == 2**32 - 1
+    assert int(m2.get(f"1.3.6.1.2.1.31.1.1.1.15.{p1.if_index}")[1]) == 10000
+    assert int(m2.get(f"1.3.6.1.2.1.2.2.1.16.{p1.if_index}")[1]) == 55
+    assert int(m2.get(f"1.3.6.1.2.1.2.2.1.17.{p1.if_index}")[1]) == 7
+    assert int(m2.get(f"1.3.6.1.2.1.31.1.1.1.10.{p1.if_index}")[1]) == 2**32 + 55
+    assert int(m2.get(f"1.3.6.1.2.1.31.1.1.1.11.{p1.if_index}")[1]) == 2**32 + 7
+    assert int(m2.get(f"1.3.6.1.2.1.17.2.15.1.3.{p1.bridge_port}")[1]) == 5  # forwarding
+    assert int(m2.get(f"1.3.6.1.2.1.17.2.15.1.5.{p1.bridge_port}")[1]) == 2000

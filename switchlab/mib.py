@@ -8,7 +8,7 @@ import uuid
 
 from pysnmp.proto import rfc1902 as a, rfc1905 as exceptions
 
-from .models import Configuration, Vlan, effective_management_ip
+from .models import Configuration, Vlan, effective_management_ip, port_mac_bytes
 
 
 def oid(value):
@@ -17,6 +17,17 @@ def oid(value):
 
 CURRENT = oid("1.3.6.1.2.1.17.7.1.4.2.1")
 SYS_UPTIME = oid("1.3.6.1.2.1.1.3.0")
+STP_TIME_SINCE_CHANGE = oid("1.3.6.1.2.1.17.2.3.0")
+STP_DEFAULT_PRIORITY = 32768
+STP_PORT_PRIORITY = 128
+
+
+def _bridge_id(base_mac: str, priority: int = STP_DEFAULT_PRIORITY) -> bytes:
+    return (priority & 0xFFFF).to_bytes(2, "big") + bytes.fromhex(base_mac.replace(":", ""))
+
+
+def _stp_port_id(bridge_port: int, priority: int = STP_PORT_PRIORITY) -> bytes:
+    return (((priority & 0xF0) << 8) | (bridge_port & 0x0FFF)).to_bytes(2, "big")
 
 
 ENTITY = oid("1.3.6.1.2.1.47")
@@ -94,6 +105,7 @@ class Projection:
         self.filtered = {}
         self._filtered_keys = {}
         self._uptime_materialized = None
+        self._stp_change_materialized = None
         elapsed = int((time.monotonic() - state.boot_start) * 100)
         self.ticks = elapsed % 2**32
         self.wrapped = elapsed // 2**32 != state.uptime_epoch
@@ -123,13 +135,24 @@ class Projection:
             self._scalar_keys = _shared.scalar_keys
             self._families = _shared.families
 
+    def _stp_time_since_change(self):
+        stp = getattr(self.state, "stp_state", None) or {}
+        if not stp.get("top_changes"):
+            return 0
+        return (self.ticks - int(stp.get("last_topology_change", 0))) % 2**32
+
     @property
     def values(self):
         # Full ordinary enumeration is an inspection path, not a read-PDU cost.
         for prefix in self._tables:
             self.load_table(prefix)
+        overrides = {}
         if SYS_UPTIME in self._values:
-            return {**self._values, SYS_UPTIME: (a.TimeTicks, self.ticks)}
+            overrides[SYS_UPTIME] = (a.TimeTicks, self.ticks)
+        if STP_TIME_SINCE_CHANGE in self._values:
+            overrides[STP_TIME_SINCE_CHANGE] = (a.TimeTicks, self._stp_time_since_change())
+        if overrides:
+            return {**self._values, **overrides}
         return self._values
 
     @property
@@ -179,6 +202,10 @@ class Projection:
             if self._uptime_materialized is None:
                 self._uptime_materialized = a.TimeTicks(self.ticks)
             return self._uptime_materialized
+        if name == STP_TIME_SINCE_CHANGE:
+            if self._stp_change_materialized is None:
+                self._stp_change_materialized = a.TimeTicks(self._stp_time_since_change())
+            return self._stp_change_materialized
         if name not in self.materialized:
             syntax, value = self._values[name]
             self.materialized[name] = syntax(value)
@@ -204,27 +231,92 @@ class Projection:
 
         def interfaces():
             rows = []
-            base_mac_int = int(sw.base_mac.replace(":", ""), 16)
+            peers = getattr(s, "link_peers", None) or {}
             for pid, p in s.cfg.ports.items():
                 c, up = s.counters[pid], s.up(pid)
-                physical = ((base_mac_int + p.bridge_port) % 2**48).to_bytes(6, "big")
-                physical = bytes([(physical[0] | 2) & 254]) + physical[1:]
+                peer = peers.get(pid)
+                eff_speed = peer["speed_mbps"] * 1_000_000 if peer is not None else p.speed
+                physical = port_mac_bytes(sw.base_mac, p.bridge_port)
                 rows.append(((p.if_index,), {1: I(p.if_index), 2: O(p.name), 3: I(6), 4: I(p.mtu),
-                    5: G(min(p.speed, 2**32-1) if up else 0), 6: O(physical), 7: I(1 if p.admin_up else 2), 8: I(1 if up else 2),
+                    5: G(min(eff_speed, 2**32-1) if up else 0), 6: O(physical), 7: I(1 if p.admin_up else 2), 8: I(1 if up else 2),
                     9: T(c["last_change"]), 10: C(c["in_octets"] % 2**32), 11: C(c["in_ucast"] % 2**32),
-                    13: C(c["in_discards"] % 2**32), **{i: C(0) for i in (14, 16, 17, 19, 20)}}))
+                    13: C(c["in_discards"] % 2**32), 14: C(0),
+                    16: C(c.get("out_octets", 0) % 2**32), 17: C(c.get("out_ucast", 0) % 2**32),
+                    19: C(0), 20: C(0)}))
             return rows
         self.table("1.3.6.1.2.1.2.2.1", [1,2,3,4,5,6,7,8,9,10,11,13,14,16,17,19,20], interfaces)
 
         def extended():
-            return [((p.if_index,), {1: O(p.name), 6: H(s.counters[pid]["in_octets"] % 2**64),
-                7: H(s.counters[pid]["in_ucast"] % 2**64), 10: H(0), 11: H(0),
-                14: I(1 if p.link_notifications else 2), 15: G(p.speed//1000000 if s.up(pid) else 0),
-                17: I(1), 18: O(p.alias), 19: T(s.counters[pid]["discontinuity"])}) for pid,p in s.cfg.ports.items()]
+            peers = getattr(s, "link_peers", None) or {}
+            rows = []
+            for pid, p in s.cfg.ports.items():
+                c, up = s.counters[pid], s.up(pid)
+                peer = peers.get(pid)
+                eff_high = peer["speed_mbps"] if peer is not None else p.speed // 1_000_000
+                rows.append(((p.if_index,), {1: O(p.name), 6: H(c["in_octets"] % 2**64),
+                    7: H(c["in_ucast"] % 2**64), 10: H(c.get("out_octets", 0) % 2**64),
+                    11: H(c.get("out_ucast", 0) % 2**64),
+                    14: I(1 if p.link_notifications else 2), 15: G(eff_high if up else 0),
+                    17: I(1), 18: O(p.alias), 19: T(c["discontinuity"])}))
+            return rows
         self.table("1.3.6.1.2.1.31.1.1.1", [1,6,7,10,11,14,15,17,18,19], extended)
 
         self.table("1.3.6.1.2.1.17.1.4.1", [1,2], lambda: [
             ((p.bridge_port,), {1:I(p.bridge_port), 2:I(p.if_index)}) for p in s.cfg.ports.values()])
+        stp = getattr(s, "stp_state", None) or {}
+        stp_root_mac = stp.get("designated_root_mac") or sw.base_mac
+        stp_root_id = _bridge_id(stp_root_mac)
+        stp_local_id = _bridge_id(sw.base_mac)
+        stp_root_cost = int(stp.get("root_cost", 0))
+        stp_root_port = int(stp.get("root_port", 0))
+        stp_top_changes = int(stp.get("top_changes", 0))
+        for base, val in {
+            "17.2.1": I(3),  # ieee8021d(3)
+            "17.2.2": I(STP_DEFAULT_PRIORITY),
+            "17.2.3": T(None),
+            "17.2.4": C(stp_top_changes % 2**32),
+            "17.2.5": O(stp_root_id),
+            "17.2.6": I(stp_root_cost),
+            "17.2.7": I(stp_root_port),
+        }.items():
+            self.put("1.3.6.1.2.1." + base, (0,), val)
+
+        def stp_ports():
+            peers = getattr(s, "link_peers", None) or {}
+            rows = []
+            for pid, p in s.cfg.ports.items():
+                up = s.up(pid)
+                peer = peers.get(pid)
+                if not up:
+                    port_state = 1  # disabled(1)
+                elif peer is not None and peer.get("stp_state") == "blocking":
+                    port_state = 2  # blocking(2)
+                else:
+                    port_state = 5  # forwarding(5)
+                if peer is not None and "stp_path_cost" in peer:
+                    path_cost = int(peer["stp_path_cost"])
+                    desig_cost = int(peer.get("stp_designated_cost", stp_root_cost))
+                    desig_bridge = _bridge_id(peer.get("stp_designated_bridge_mac") or sw.base_mac)
+                    desig_port = _stp_port_id(int(peer.get("stp_designated_port", p.bridge_port)))
+                else:
+                    speed_mbps = peer["speed_mbps"] if peer is not None else max(1, p.speed // 1_000_000)
+                    path_cost = max(1, 20_000_000 // max(1, speed_mbps))
+                    desig_cost = stp_root_cost
+                    desig_bridge = stp_local_id
+                    desig_port = _stp_port_id(p.bridge_port)
+                rows.append(((p.bridge_port,), {
+                    1: I(p.bridge_port),
+                    2: I(STP_PORT_PRIORITY),
+                    3: I(port_state),
+                    4: I(1 if p.admin_up else 2),
+                    5: I(path_cost),
+                    6: O(stp_root_id),
+                    7: I(desig_cost),
+                    8: O(desig_bridge),
+                    9: O(desig_port),
+                }))
+            return rows
+        self.table("1.3.6.1.2.1.17.2.15.1", [1,2,3,4,5,6,7,8,9], stp_ports)
         self.table("1.3.6.1.2.1.17.7.1.4.5.1", [1,2,3,4], lambda: [
             ((p.bridge_port,), {1:G(p.pvid), 2:I(1), 3:I(1), 4:I(2)}) for p in s.cfg.ports.values()])
         for base, val in {

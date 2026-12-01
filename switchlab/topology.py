@@ -16,8 +16,11 @@ from .models import (
     Port,
     SnmpSettings,
     Switch,
+    copy_radius_settings,
     effective_management_ip,
     initial_configuration,
+    port_mac,
+    random_switch_base_mac,
 )
 from .snmp import SnmpAdapter
 from .storage import Store
@@ -58,12 +61,16 @@ def _transit_vlans(peer_cfg, peer_port, local_cfg, local_port):
     return admitted
 
 
-def compute_stp(engines, links, *, down_switches=frozenset()):
-    """Compute operational status and deterministic loop-free spanning tree states.
+def _stp_summary_equal(desired: dict, installed: dict) -> bool:
+    for key in ("designated_root_mac", "root_cost", "root_port"):
+        if desired.get(key) != installed.get(key):
+            return False
+    return True
 
-    Returns (op_up_by_link, stp_state_by_link, root_by_switch).
-    stp_state is 'forwarding', 'blocking', or 'down'.
-    """
+
+def compute_stp_details(engines, links, *, down_switches=frozenset()):
+    """Compute operational status, deterministic loop-free spanning tree states,
+    per-switch root/cost/port details, and per-link designated bridge metadata."""
     op_up = {}
     stp_state = {}
     adj = defaultdict(list)
@@ -98,11 +105,11 @@ def compute_stp(engines, links, *, down_switches=frozenset()):
             adj[link.a_switch_id].append((link.b_switch_id, lid, cost, pa.bridge_port, pb.bridge_port))
             adj[link.b_switch_id].append((link.a_switch_id, lid, cost, pb.bridge_port, pa.bridge_port))
 
-    # Find connected components over active non-manually-blocked links and run
-    # deterministic Dijkstra from each component's lowest-MAC Root Bridge.
     visited_comp = set()
     tree_links = set()
     root_by_switch = {}
+    root_cost_by_switch = {}
+    root_port_by_switch = {}
 
     for sid in sorted(engines):
         if sid in visited_comp:
@@ -120,19 +127,23 @@ def compute_stp(engines, links, *, down_switches=frozenset()):
         root = min(comp, key=lambda x: (engines[x].state.cfg.switch.base_mac, x))
         for member in comp:
             root_by_switch[member] = root
+        settled = {root: 0}
+        root_cost_by_switch[root] = 0
+        root_port_by_switch[root] = 0
         if len(comp) < 2:
             continue
         # Priority key: (path_cost, parent_mac, parent_id, parent_bp, child_bp, link_id, child_id)
-        settled = {root: 0}
         heap = []
         root_mac = engines[root].state.cfg.switch.base_mac
         for nxt, lid, cost, r_bp, n_bp in adj[root]:
             heapq.heappush(heap, (cost, root_mac, root, r_bp, n_bp, lid, nxt))
         while heap:
-            dist, _, _, _, _, lid, node = heapq.heappop(heap)
+            dist, _, _, _, child_bp, lid, node = heapq.heappop(heap)
             if node in settled:
                 continue
             settled[node] = dist
+            root_cost_by_switch[node] = dist
+            root_port_by_switch[node] = child_bp
             tree_links.add(lid)
             node_mac = engines[node].state.cfg.switch.base_mac
             for nxt, nxt_lid, cost, cur_bp, nxt_bp in adj[node]:
@@ -143,6 +154,53 @@ def compute_stp(engines, links, *, down_switches=frozenset()):
         if lid not in stp_state:
             stp_state[lid] = "forwarding" if lid in tree_links else "blocking"
 
+    switch_stp = {}
+    for sid, eng in engines.items():
+        root_sid = root_by_switch.get(sid, sid)
+        switch_stp[sid] = {
+            "designated_root_mac": engines[root_sid].state.cfg.switch.base_mac,
+            "root_cost": root_cost_by_switch.get(sid, 0),
+            "root_port": root_port_by_switch.get(sid, 0),
+        }
+
+    link_stp = {}
+    for lid, link in links.items():
+        path_cost = max(1, 20_000_000 // max(1, link.speed_mbps))
+        eng_a = engines.get(link.a_switch_id)
+        eng_b = engines.get(link.b_switch_id)
+        if not op_up.get(lid) or eng_a is None or eng_b is None:
+            link_stp[lid] = {"path_cost": path_cost}
+            continue
+        pa = eng_a.state.cfg.ports.get(link.a_port_id)
+        pb = eng_b.state.cfg.ports.get(link.b_port_id)
+        if pa is None or pb is None:
+            link_stp[lid] = {"path_cost": path_cost}
+            continue
+        mac_a = eng_a.state.cfg.switch.base_mac
+        mac_b = eng_b.state.cfg.switch.base_mac
+        cost_a = root_cost_by_switch.get(link.a_switch_id, 0)
+        cost_b = root_cost_by_switch.get(link.b_switch_id, 0)
+        if (cost_a, mac_a, pa.bridge_port) <= (cost_b, mac_b, pb.bridge_port):
+            desig_cost, desig_mac, desig_port = cost_a, mac_a, pa.bridge_port
+        else:
+            desig_cost, desig_mac, desig_port = cost_b, mac_b, pb.bridge_port
+        link_stp[lid] = {
+            "path_cost": path_cost,
+            "designated_cost": desig_cost,
+            "designated_bridge_mac": desig_mac,
+            "designated_port": desig_port,
+        }
+
+    return op_up, stp_state, root_by_switch, switch_stp, link_stp
+
+
+def compute_stp(engines, links, *, down_switches=frozenset()):
+    """Compute operational status and deterministic loop-free spanning tree states.
+
+    Returns (op_up_by_link, stp_state_by_link, root_by_switch).
+    stp_state is 'forwarding', 'blocking', or 'down'.
+    """
+    op_up, stp_state, root_by_switch, _, _ = compute_stp_details(engines, links, down_switches=down_switches)
     return op_up, stp_state, root_by_switch
 
 
@@ -159,10 +217,24 @@ def _default_snmp_listen_host(management_ip: str | None, fallback_host: str) -> 
     return management_ip or default_host
 
 
+def _default_coa_listen_host(management_ip: str | None, fallback_host: str) -> str:
+    """Resolve default CoA/Disconnect listen host for a new virtual switch."""
+    default_host = (os.environ.get("SWITCHLAB_COA_DEFAULT_HOST") or "").strip() or fallback_host
+    if default_host == "0.0.0.0":
+        return default_host
+    return management_ip or default_host
+
+
 class Topology:
     """Owns N virtual switches (Engine + SnmpAdapter) and inter-switch links in one process."""
 
     PRIMARY = "default"
+    SHARED_LIBRARY_ACTIONS = frozenset({
+        "endpoint-create", "endpoint-edit", "endpoint-delete", "endpoint-clone",
+        "source-supplicant-save",
+        "radius-material-save", "radius-material-csr", "radius-material-complete-csr", "radius-material-delete",
+        "radius-template-save", "radius-template-delete",
+    })
 
     def __init__(self, primary_engine: Engine, primary_adapter: SnmpAdapter, store: Store):
         self.store = store
@@ -214,6 +286,52 @@ class Topology:
                     and link.a_port_id in self.engines[link.a_switch_id].state.cfg.ports
                     and link.b_port_id in self.engines[link.b_switch_id].state.cfg.ports):
                 self.links[lid] = link
+        self._reconcile_shared_library_on_boot()
+
+    def _reconcile_shared_library_on_boot(self):
+        """Merge legacy per-switch endpoints/materials/templates into one shared topology library."""
+        if len(self.switch_order) < 2:
+            return
+        merged_endpoints = {}
+        merged_materials = {}
+        merged_templates = {}
+        claimed_attachments = set()
+        deduped_attachments = {}
+        for sid in self.switch_order:
+            cfg = self.engines[sid].state.cfg
+            for mid, mat in cfg.radius.materials.items():
+                merged_materials.setdefault(mid, copy.deepcopy(mat))
+            for tid, tpl in cfg.radius.templates.items():
+                merged_templates.setdefault(tid, copy.deepcopy(tpl))
+            for eid, ep in cfg.endpoints.items():
+                merged_endpoints.setdefault(eid, copy.deepcopy(ep))
+            local_att = {}
+            for eid, pid in cfg.attachments.items():
+                if eid not in claimed_attachments and pid in cfg.ports:
+                    claimed_attachments.add(eid)
+                    local_att[eid] = pid
+            deduped_attachments[sid] = local_att
+
+        for sid in self.switch_order:
+            eng = self.engines[sid]
+            cfg = eng.state.cfg
+            changed = (
+                cfg.endpoints != merged_endpoints
+                or cfg.radius.materials != merged_materials
+                or cfg.radius.templates != merged_templates
+                or cfg.attachments != deduped_attachments[sid]
+            )
+            if not changed:
+                continue
+            cfg.radius.materials = copy.deepcopy(merged_materials)
+            cfg.radius.templates = copy.deepcopy(merged_templates)
+            cfg.endpoints = copy.deepcopy(merged_endpoints)
+            cfg.attachments = dict(deduped_attachments[sid])
+            eng.state.egens = {eid: eng.state.egens.get(eid, copy.copy(eng.state.epoch)) for eid in cfg.endpoints}
+            for eid in cfg.endpoints:
+                eng.state.schedule(eid)
+            if eng.store:
+                eng.store.commit(eng.state, eng.idempotency, durable=True, save_startup=False)
 
     def _persist_topology(self):
         payload = {
@@ -242,14 +360,17 @@ class Topology:
             n += 1
         return f"sw-{n}"
 
-    def _next_base_mac(self) -> str:
-        used = {eng.state.cfg.switch.base_mac.lower() for eng in self.engines.values()}
-        n = 2
-        while True:
-            candidate = f"02:00:00:00:{(n >> 8) & 0xff:02x}:{n & 0xff:02x}"
-            if candidate not in used:
-                return candidate
-            n += 1
+    def _next_base_mac(self, port_count: int = 8) -> str:
+        occupied = set()
+        for eng in self.engines.values():
+            base = eng.state.cfg.switch.base_mac
+            occupied.add(base.lower())
+            max_bp = max(256, eng.state.cfg.switch.next_bridge_port)
+            for p in eng.state.cfg.ports.values():
+                occupied.add(port_mac(base, p.bridge_port))
+            for bp in range(1, max_bp + 1):
+                occupied.add(port_mac(base, bp))
+        return random_switch_base_mac(occupied, block_size=max(256, port_count))
 
     def _next_switch_name(self) -> str:
         used = {eng.state.cfg.switch.name for eng in self.engines.values()}
@@ -271,10 +392,10 @@ class Topology:
             await self.adapters[sid].reconcile()
             await self.engines[sid].dynamic.reconcile()
 
-    async def reconcile_topology(self, *, boot=False, down_switches=frozenset()):
+    async def reconcile_topology(self, *, boot=False, down_switches=frozenset(), propagate_existing=True):
         """Synchronize coupled link carrier, deterministic STP, LLDP neighbors, and FDB."""
         if len(self.switch_order) == 1 and not self.links and not self._last_stp and not self._last_transit:
-            if not self.engines[self.PRIMARY].state.link_peers:
+            if not self.engines[self.PRIMARY].state.link_peers and not self.engines[self.PRIMARY].state.stp_state:
                 return
 
         # Prune any links whose port disappeared (e.g., via port-delete).
@@ -289,16 +410,21 @@ class Topology:
                 del self.links[lid]
             self._persist_topology()
 
-        op_up, stp_state, _ = compute_stp(self.engines, self.links, down_switches=down_switches)
+        op_up, stp_state, _, switch_stp, link_stp = compute_stp_details(self.engines, self.links, down_switches=down_switches)
         desired_by_switch: dict[str, dict[str, dict]] = {sid: {} for sid in self.switch_order}
         flush_ports_by_switch: dict[str, set[str]] = defaultdict(set)
         flush_vlans_by_switch: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
         new_transit: dict[tuple[str, str], set[int]] = {}
+        newly_forwarding = False
+        expanded_transit = False
 
         for lid, link in self.links.items():
             st = stp_state[lid]
             prev_st = self._last_stp.get(lid)
             both_up = op_up[lid]
+            lstp = link_stp[lid]
+            if st == "forwarding" and prev_st != "forwarding":
+                newly_forwarding = True
             for (loc_sid, loc_pid, peer_sid, peer_pid) in (
                 (link.a_switch_id, link.a_port_id, link.b_switch_id, link.b_port_id),
                 (link.b_switch_id, link.b_port_id, link.a_switch_id, link.a_port_id),
@@ -324,7 +450,7 @@ class Topology:
                         "sys_descr": peer_cfg.switch.identity.sys_descr,
                         "management_ip": effective_management_ip(peer_cfg),
                     }
-                desired_by_switch[loc_sid][loc_pid] = {
+                peer_entry = {
                     "link_id": lid,
                     "peer_switch_id": peer_sid,
                     "peer_switch_name": peer_cfg.switch.name,
@@ -337,8 +463,14 @@ class Topology:
                     "speed_mbps": link.speed_mbps,
                     "stp_state": st,
                     "stp_blocked": st == "blocking",
+                    "stp_path_cost": lstp["path_cost"],
                     "lldp_neighbor": neighbor,
                 }
+                if "designated_bridge_mac" in lstp:
+                    peer_entry["stp_designated_cost"] = lstp["designated_cost"]
+                    peer_entry["stp_designated_bridge_mac"] = lstp["designated_bridge_mac"]
+                    peer_entry["stp_designated_port"] = lstp["designated_port"]
+                desired_by_switch[loc_sid][loc_pid] = peer_entry
                 if prev_st == "forwarding" and st != "forwarding":
                     flush_ports_by_switch[loc_sid].add(loc_pid)
                 if st == "forwarding":
@@ -349,20 +481,180 @@ class Topology:
                         removed = old_tv - tv
                         if removed:
                             flush_vlans_by_switch[loc_sid][loc_pid].update(removed)
+                        if tv - old_tv:
+                            expanded_transit = True
 
         for sid in self.switch_order:
             eng = self.engines[sid]
             desired = desired_by_switch[sid]
+            desired_stp = switch_stp[sid]
             f_ports = sorted(flush_ports_by_switch.get(sid, ()))
             f_vlans = {pid: sorted(vids) for pid, vids in flush_vlans_by_switch.get(sid, {}).items() if vids}
-            if not _link_peer_equal(desired, eng.state.link_peers) or f_ports or f_vlans:
+            stp_same = _stp_summary_equal(desired_stp, eng.state.stp_state) if (desired or eng.state.stp_state) else True
+            if not _link_peer_equal(desired, eng.state.link_peers) or not stp_same or f_ports or f_vlans:
                 await eng.execute(
                     "sync-topology",
-                    {"link_peers": desired, "flush_ports": f_ports, "flush_port_vlans": f_vlans, "boot": boot},
+                    {
+                        "link_peers": desired,
+                        "stp": desired_stp,
+                        "flush_ports": f_ports,
+                        "flush_port_vlans": f_vlans,
+                        "boot": boot,
+                    },
                 )
 
         self._last_stp = stp_state
         self._last_transit = new_transit
+
+        # Propagate active local (non-link) FDB entries immediately when a link
+        # becomes forwarding (without a simultaneous failover flush) or trunk VLANs expand.
+        if propagate_existing and not boot and not flush_ports_by_switch and (newly_forwarding or expanded_transit) and self.links:
+            local_entries: list[tuple[int, str, str, str, int, int]] = []
+            for sid in self.switch_order:
+                st = self.engines[sid].state
+                for row in st.fdb.values():
+                    if row["port_id"] in st.link_peers or row["expires_at_ms"] <= st.sim_ms:
+                        continue
+                    local_entries.append((row["last_seen_ms"], sid, row["port_id"], row["mac"], row["vid"], 0))
+            if local_entries:
+                await self._propagate_emitted(local_entries, count_traffic=False)
+
+    def _shared_library_payload(self, src_cfg: Configuration, *, changed_endpoints=(), restart_supplicant=None) -> dict:
+        return {
+            "endpoints": {k: v.model_dump(mode="json") for k, v in src_cfg.endpoints.items()},
+            "materials": {k: v.model_dump(mode="json") for k, v in src_cfg.radius.materials.items()},
+            "templates": {k: v.model_dump(mode="json") for k, v in src_cfg.radius.templates.items()},
+            "changed_endpoints": list(changed_endpoints),
+            "restart_supplicant": list(restart_supplicant) if restart_supplicant else None,
+        }
+
+    async def execute_mutation(
+        self,
+        switch_id: str | None,
+        action: str,
+        payload: dict,
+        expected=None,
+        key=None,
+        expected_config=None,
+    ) -> dict:
+        """Execute a switch mutation with topology-wide shared library sync and cross-switch attach moves."""
+        sid = switch_id or self.PRIMARY
+        eng = self.get_engine(sid)
+
+        if action == "endpoint-delete":
+            eid = payload["id"]
+            for other_sid in self.switch_order:
+                if other_sid == sid:
+                    continue
+                other_eng = self.engines[other_sid]
+                if eid in other_eng.state.cfg.attachments:
+                    pid = other_eng.state.cfg.attachments[eid]
+                    pname = other_eng.state.cfg.ports[pid].name if pid in other_eng.state.cfg.ports else pid
+                    require(False, f"Disconnect the endpoint from {other_eng.state.cfg.switch.name} ({pname}) before deleting it")
+
+        is_replay = bool(key and key in eng.idempotency)
+
+        if action == "attach" and len(self.switch_order) > 1:
+            eid = payload["id"]
+            pid = payload["port_id"]
+            if not is_replay:
+                # Validate target switch preconditions before detaching from another switch.
+                require(expected is None or expected == eng.state.revision, "Stale state revision; reload and retry")
+                require(expected_config is None or expected_config == eng.state.configuration_revision,
+                        "Configuration changed while editing; reload and retry")
+                require(eid in eng.state.cfg.endpoints, "Resource not found", 404)
+                require(pid in eng.state.cfg.ports, "Resource not found", 404)
+                require(pid not in eng.state.link_peers, "Disconnect the inter-switch link before attaching an endpoint")
+                target_port = eng.state.cfg.ports[pid]
+                require(target_port.mode == "shared" or not [e for e in eng.state.attached(pid) if e != eid],
+                        "Direct port already has an endpoint")
+                for other_sid in self.switch_order:
+                    if other_sid == sid:
+                        continue
+                    other_eng = self.engines[other_sid]
+                    if eid in other_eng.state.cfg.attachments:
+                        await other_eng.execute("detach", {"id": eid})
+                        await self.adapters[other_sid]._reconcile()
+                        await other_eng.dynamic.reconcile()
+
+        result = await eng.execute(action, payload, expected, key, expected_config)
+
+        if not is_replay and action in ("detach", "source-authentication") and len(self.switch_order) > 1:
+            eid = payload["id"]
+            for other_sid in self.switch_order:
+                if other_sid == sid:
+                    continue
+                other_eng = self.engines[other_sid]
+                if eid in other_eng.state.cfg.attachments:
+                    await other_eng.execute(action, payload)
+                    await self.adapters[other_sid]._reconcile()
+                    await other_eng.dynamic.reconcile()
+
+        if not is_replay and action in self.SHARED_LIBRARY_ACTIONS and len(self.switch_order) > 1:
+            changed_endpoints: list[str] = []
+            restart_supplicant = None
+            if action in ("endpoint-create", "endpoint-clone"):
+                if result and result.get("id"):
+                    changed_endpoints.append(result["id"])
+            elif action in ("endpoint-edit", "endpoint-delete"):
+                changed_endpoints.append(payload["id"])
+            elif action == "source-supplicant-save":
+                changed_endpoints.append(payload["id"])
+                if payload.get("restart"):
+                    restart_supplicant = (payload["id"], payload["source_id"])
+            elif action in ("radius-material-save", "radius-material-complete-csr"):
+                mid = (result or {}).get("id") or payload.get("id")
+                if mid:
+                    changed_endpoints = [
+                        eid for eid, ep in eng.state.cfg.endpoints.items()
+                        if any(
+                            src.supplicant and mid in (src.supplicant.trust_id, src.supplicant.client_identity_id)
+                            for src in ep.sources
+                        )
+                    ]
+            sync_payload = self._shared_library_payload(
+                eng.state.cfg,
+                changed_endpoints=changed_endpoints,
+                restart_supplicant=restart_supplicant,
+            )
+            for other_sid in self.switch_order:
+                if other_sid == sid:
+                    continue
+                await self.engines[other_sid].execute("sync-shared-library", sync_payload)
+        return result
+
+    async def copy_switch_settings(
+        self,
+        target_switch_id: str,
+        source_switch_id: str,
+        *,
+        snmp: bool = False,
+        radius: bool = False,
+        expected=None,
+        key=None,
+        expected_config=None,
+    ) -> dict:
+        require(snmp or radius, "Choose SNMP access, RADIUS settings, or both to copy", 422)
+        require(target_switch_id != source_switch_id, "Source and destination switches must be different", 422)
+        src_eng = self.get_engine(source_switch_id)
+        dst_eng = self.get_engine(target_switch_id)
+        src_cfg = src_eng.state.cfg
+        dst_cfg = dst_eng.state.cfg
+        payload: dict = {"source_switch_id": source_switch_id, "snmp": bool(snmp), "radius": bool(radius)}
+        if snmp:
+            payload["snmp_data"] = {
+                "views": {k: v.model_dump(mode="json") for k, v in src_cfg.views.items()},
+                "groups": {k: v.model_dump(mode="json") for k, v in src_cfg.groups.items()},
+                "credentials": {k: v.model_dump(mode="json") for k, v in src_cfg.credentials.items()},
+                "targets": {k: v.model_dump(mode="json") for k, v in src_cfg.targets.items()},
+                "sys_object_id": src_cfg.switch.identity.sys_object_id,
+            }
+        if radius:
+            payload["radius_data"] = copy_radius_settings(src_cfg, dst_cfg).model_dump(mode="json")
+        result = await dst_eng.execute("switch-copy-settings", payload, expected, key, expected_config)
+        await self.adapters[target_switch_id]._reconcile()
+        await dst_eng.dynamic.reconcile()
+        return result
 
     async def create_switch(self, payload: dict) -> dict:
         require(len(self.switch_order) < MAX_SWITCHES, f"Switch limit reached ({MAX_SWITCHES})", 429)
@@ -378,9 +670,13 @@ class Topology:
         port_count = payload.get("port_count", 8)
         require(type(port_count) is int and 0 <= port_count <= 256, "Port count must be 0–256", 422)
         cfg = initial_configuration(port_count)
-        cfg.paused = self.engines[self.PRIMARY].state.cfg.paused
+        primary_cfg = self.engines[self.PRIMARY].state.cfg
+        cfg.paused = primary_cfg.paused
+        cfg.endpoints = copy.deepcopy(primary_cfg.endpoints)
+        cfg.radius.materials = copy.deepcopy(primary_cfg.radius.materials)
+        cfg.radius.templates = copy.deepcopy(primary_cfg.radius.templates)
         cfg.switch.name = payload.get("name") or self._next_switch_name()
-        cfg.switch.base_mac = payload.get("base_mac") or self._next_base_mac()
+        cfg.switch.base_mac = payload.get("base_mac") or self._next_base_mac(port_count)
         if "description" in payload and payload["description"] is not None:
             cfg.switch.description = payload["description"]
         if "contact" in payload and payload["contact"] is not None:
@@ -420,9 +716,15 @@ class Topology:
             port=snmp_port,
             max_varbinds=snmp_in.get("max_varbinds", cfg.snmp.max_varbinds),
         )
-        if coa_host := (os.environ.get("SWITCHLAB_COA_DEFAULT_HOST") or "").strip():
-            dynamic = cfg.radius.dynamic_authorization
-            cfg.radius.dynamic_authorization = type(dynamic).model_validate({**dynamic.model_dump(), "host": coa_host})
+        coa_host = _default_coa_listen_host(cfg.switch.management_ip, cfg.radius.dynamic_authorization.host)
+        dynamic = cfg.radius.dynamic_authorization
+        cfg.radius.dynamic_authorization = type(dynamic).model_validate({**dynamic.model_dump(), "host": coa_host})
+
+        copy_radius_from = payload.get("copy_radius_settings_from")
+        if copy_radius_from is not None:
+            src_cfg = self.get_engine(copy_radius_from).state.cfg
+            cfg.radius = copy_radius_settings(src_cfg, cfg)
+
         # Re-validate complete Configuration before persisting anything.
         cfg = Configuration.model_validate(cfg.model_dump(mode="json"))
 
@@ -499,14 +801,16 @@ class Topology:
             adapter.configured = {}
             adapter.cold_sent = False
             if has_links:
-                await self.reconcile_topology()
+                await self.reconcile_topology(propagate_existing=False)
         await adapter._reconcile()
         await eng.dynamic.reconcile()
         return result
 
     async def create_link(self, payload: dict) -> dict:
         require(len(self.links) < MAX_LINKS, f"Link limit reached ({MAX_LINKS})", 429)
-        link = Link.model_validate(payload)
+        data = dict(payload)
+        admit_common_vlans = bool(data.pop("admit_common_vlans", False))
+        link = Link.model_validate(data)
         require(link.id not in self.links, "Link ID already exists", 409)
         eng_a = self.get_engine(link.a_switch_id)
         eng_b = self.get_engine(link.b_switch_id)
@@ -520,6 +824,16 @@ class Topology:
             endpoints = {(existing.a_switch_id, existing.a_port_id), (existing.b_switch_id, existing.b_port_id)}
             require((link.a_switch_id, link.a_port_id) not in endpoints, "Port A is already connected to a link", 409)
             require((link.b_switch_id, link.b_port_id) not in endpoints, "Port B is already connected to a link", 409)
+
+        if admit_common_vlans:
+            common = sorted((set(eng_a.state.cfg.vlans) & set(eng_b.state.cfg.vlans)) - {1})
+            if common:
+                for target_eng, target_pid in ((eng_a, link.a_port_id), (eng_b, link.b_port_id)):
+                    port = target_eng.state.cfg.ports[target_pid]
+                    admitted = sorted(set(port.admitted) | set(common))
+                    forbidden = [v for v in port.forbidden if v not in common]
+                    if admitted != port.admitted or forbidden != port.forbidden:
+                        await target_eng.execute("port-edit", {"id": target_pid, "patch": {"admitted": admitted, "forbidden": forbidden}})
 
         self.links[link.id] = link
         try:
@@ -583,12 +897,29 @@ class Topology:
     def topology_snapshot(self) -> dict:
         op_up, stp_state, roots = compute_stp(self.engines, self.links)
         switches = []
+        endpoint_attachments = {}
         for sid in self.switch_order:
             eng = self.engines[sid]
             s = eng.state
             cfg = s.cfg
             status = self.adapters[sid].status()
             up_ports = sum(1 for pid in cfg.ports if s.up(pid))
+            for eid, pid in cfg.attachments.items():
+                if pid in cfg.ports:
+                    endpoint_attachments[eid] = {
+                        "switch_id": sid,
+                        "switch_name": cfg.switch.name,
+                        "port_id": pid,
+                        "port_name": cfg.ports[pid].name,
+                    }
+            r = cfg.radius
+            has_radius = bool(
+                r.servers
+                or r.accounting.enabled
+                or r.accounting.targets
+                or r.dynamic_authorization.enabled
+                or r.dynamic_authorization.senders
+            )
             switches.append({
                 "id": sid,
                 "primary": sid == self.PRIMARY,
@@ -601,6 +932,8 @@ class Topology:
                 "sys_object_id": cfg.switch.identity.sys_object_id,
                 "snmp": cfg.snmp.model_dump(mode="json"),
                 "snmp_status": status,
+                "has_snmp_access": bool(cfg.credentials or cfg.switch.identity.sys_object_id),
+                "has_radius_settings": has_radius,
                 "port_count": len(cfg.ports),
                 "ports_up": up_ports,
                 "vlan_count": len(cfg.vlans),
@@ -618,9 +951,14 @@ class Topology:
         return {
             "switches": switches,
             "links": [self._format_link(link, op_up, stp_state) for link in self.links.values()],
+            "endpoint_attachments": endpoint_attachments,
             "paused": primary.cfg.paused,
             "simulation_ms": primary.sim_ms,
         }
+
+    def _is_waiting_advance(self, switch_id: str) -> bool:
+        st = self.engines[switch_id].state
+        return bool(st.radius_attempts or (st.advance_operation and st.advance_operation["status"] == "waiting"))
 
     async def execute_clock(self, switch_id: str, action: str, payload: dict, expected=None, key=None, expected_config=None) -> dict:
         """Synchronize pause/resume/advance across all switches and propagate FDB over links."""
@@ -636,26 +974,33 @@ class Topology:
             return res
 
         if action == "advance":
+            is_auto = bool(payload.get("automatic"))
             emitted: list[tuple[int, str, str, str, int, int]] = []
-            local_emitted = []
-            res = await self.engines[target_sid].execute(action, payload, expected, key, expected_config, _emitted=local_emitted)
-            for frame_ms, pid, addr, vid, octets in local_emitted:
-                emitted.append((frame_ms, target_sid, pid, addr, vid, octets))
+            res = None
+            if not (is_auto and self._is_waiting_advance(target_sid)):
+                local_emitted = []
+                res = await self.engines[target_sid].execute(action, payload, expected, key, expected_config, _emitted=local_emitted)
+                for frame_ms, pid, addr, vid, octets in local_emitted:
+                    emitted.append((frame_ms, target_sid, pid, addr, vid, octets))
             for sid in self.switch_order:
-                if sid == target_sid:
+                if sid == target_sid or self._is_waiting_advance(sid):
                     continue
                 peer_emitted = []
-                peer_payload = {"duration_ms": payload["duration_ms"], **({"automatic": True} if payload.get("automatic") else {})}
+                peer_payload = {"duration_ms": payload["duration_ms"], **({"automatic": True} if is_auto else {})}
                 await self.engines[sid].execute("advance", peer_payload, _emitted=peer_emitted)
                 for frame_ms, pid, addr, vid, octets in peer_emitted:
                     emitted.append((frame_ms, sid, pid, addr, vid, octets))
             if emitted and self.links:
                 await self._propagate_emitted(emitted)
+            if res is None:
+                st = self.engines[target_sid].state
+                res = dict(revision=st.revision, configuration_revision=st.configuration_revision,
+                           simulation_ms=st.sim_ms, advance=self.engines[target_sid].advance_status())
             return res
 
         return await self.engines[target_sid].execute(action, payload, expected, key, expected_config)
 
-    async def _propagate_emitted(self, emitted: list[tuple[int, str, str, str, int, int]]):
+    async def _propagate_emitted(self, emitted: list[tuple[int, str, str, str, int, int]], *, count_traffic: bool = True):
         """Loop-free BFS propagation of admitted endpoint frames across forwarding links."""
         _, stp_state, _ = compute_stp(self.engines, self.links)
         fwd_adj: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
@@ -669,6 +1014,7 @@ class Topology:
 
         arrivals: dict[str, list[tuple[int, str, str, int, int]]] = defaultdict(list)
         discards: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        egress: dict[str, list[tuple[str, int]]] = defaultdict(list)
 
         # Process chronologically by age-from-step-end so independent switch reboots
         # (different local sim_ms origins) still map accurately onto each peer's clock.
@@ -688,6 +1034,8 @@ class Topology:
                         continue
                     if cur_vid not in cur_cfg.vlans or cur_vid not in out_port.admitted or cur_vid in out_port.forbidden:
                         continue
+                    if count_traffic:
+                        egress[cur_sid].append((out_pid, octets))
                     is_untagged = cur_vid in out_port.untagged
                     nxt_eng = self.engines[nxt_sid]
                     nxt_cfg = nxt_eng.state.cfg
@@ -699,17 +1047,23 @@ class Topology:
                             or nxt_vid not in nxt_cfg.vlans
                             or nxt_vid not in nxt_port.admitted
                             or nxt_vid in nxt_port.forbidden):
-                        discards[nxt_sid].append((nxt_in_pid, octets))
+                        if count_traffic:
+                            discards[nxt_sid].append((nxt_in_pid, octets))
                         continue
                     peer_frame_ms = max(0, nxt_eng.state.sim_ms - offset_from_end)
                     arrivals[nxt_sid].append((peer_frame_ms, nxt_in_pid, mac_addr, nxt_vid, octets))
                     visited.add(nxt_sid)
                     queue.append((nxt_sid, nxt_in_pid, nxt_vid))
 
-        for sid in set(arrivals) | set(discards):
+        for sid in set(arrivals) | set(discards) | set(egress):
             await self.engines[sid].execute(
                 "propagate-frames",
-                {"arrivals": arrivals.get(sid, []), "discards": discards.get(sid, [])},
+                {
+                    "arrivals": arrivals.get(sid, []),
+                    "discards": discards.get(sid, []),
+                    "egress": egress.get(sid, []),
+                    "count_traffic": count_traffic,
+                },
             )
 
     def export_scenario(self, *, force_v2=False) -> dict:
@@ -749,8 +1103,29 @@ class Topology:
         if isinstance(scenario, dict) and scenario.get("schema_version") == 2:
             return await self._import_v2(scenario, expected=expected, expected_config=expected_config)
         # v1 single-switch import: validate and preserve exact existing behavior.
-        eng = self.get_engine(switch_id)
+        sid = switch_id or self.PRIMARY
+        eng = self.get_engine(sid)
+        if len(self.switch_order) > 1 and isinstance(scenario, dict) and isinstance(scenario.get("endpoints"), dict):
+            # Keep endpoints currently attached to other switches in the shared library.
+            other_attached_eps = {}
+            for other_sid in self.switch_order:
+                if other_sid == sid:
+                    continue
+                other_cfg = self.engines[other_sid].state.cfg
+                for eid in other_cfg.attachments:
+                    if eid not in scenario["endpoints"] and eid in other_cfg.endpoints:
+                        ep_dump = other_cfg.endpoints[eid].model_dump(mode="json")
+                        for src in ep_dump["sources"]:
+                            src.pop("supplicant", None)
+                        other_attached_eps[eid] = ep_dump
+            if other_attached_eps:
+                scenario = {**scenario, "endpoints": {**scenario["endpoints"], **other_attached_eps}}
         result = await eng.execute("import", scenario, expected, key, expected_config)
+        if len(self.switch_order) > 1:
+            sync_payload = self._shared_library_payload(eng.state.cfg, changed_endpoints=list(eng.state.cfg.endpoints))
+            for other_sid in self.switch_order:
+                if other_sid != sid:
+                    await self.engines[other_sid].execute("sync-shared-library", sync_payload)
         await self.reconcile_topology()
         return result
 
@@ -768,13 +1143,29 @@ class Topology:
         require(isinstance(raw_links, dict) and len(raw_links) <= MAX_LINKS, "Invalid topology links", 422)
         paused = bool(scenario["paused"])
 
-        # Validate every switch candidate and every link BEFORE touching live state.
+        # Shared lab library: preserve canonical materials/templates/supplicants across switches
+        # and unify imported endpoints across all switch entries.
+        canonical_cfg = primary.state.cfg
+        shared_materials = {k: v.model_dump(mode="json") for k, v in canonical_cfg.radius.materials.items()}
+        shared_templates = {k: v.model_dump(mode="json") for k, v in canonical_cfg.radius.templates.items()}
+        saved_supplicants = {}
+        for eng in self.engines.values():
+            for eid, ep in eng.state.cfg.endpoints.items():
+                for src in ep.sources:
+                    if src.supplicant is not None:
+                        saved_supplicants.setdefault((eid, src.id), src.supplicant.model_dump(mode="json"))
+
+        # Validate every switch candidate and unify shared endpoints BEFORE touching live state.
         candidates: dict[str, Configuration] = {}
         allowed_sw_keys = {
             "name", "description", "contact", "location", "base_mac", "management_ip",
             "lldp_enabled", "lab_settings", "ports", "vlans", "endpoints", "attachments",
         }
-        for sid, entry in raw_switches.items():
+        unified_endpoints: dict[str, dict] = {}
+        claimed_attachments: set[str] = set()
+        ordered_sids = [self.PRIMARY] + [sid for sid in raw_switches if sid != self.PRIMARY]
+        for sid in ordered_sids:
+            entry = raw_switches[sid]
             require(isinstance(sid, str) and (sid == self.PRIMARY or bool(SWITCH_ID_RE.fullmatch(sid))),
                     f"Invalid switch ID in scenario: {sid!r}", 422)
             require(isinstance(entry, dict) and set(entry) <= allowed_sw_keys and
@@ -782,41 +1173,48 @@ class Topology:
                     f"Invalid switch entry for {sid}", 422)
             require(isinstance(entry["lab_settings"], dict) and set(entry["lab_settings"]) == {"legacy_vlan", "aging_seconds"},
                     f"Invalid lab settings for {sid}", 422)
-            require(isinstance(entry["ports"], dict) and isinstance(entry["endpoints"], dict),
-                    f"Invalid ports or endpoints for {sid}", 422)
+            require(isinstance(entry["ports"], dict) and isinstance(entry["endpoints"], dict) and isinstance(entry["attachments"], dict),
+                    f"Invalid ports, endpoints, or attachments for {sid}", 422)
+            for eid in entry["attachments"]:
+                require(eid not in claimed_attachments, "An endpoint cannot be attached to multiple switches", 422)
+                claimed_attachments.add(eid)
+            for eid, efields in entry["endpoints"].items():
+                require(isinstance(efields, dict) and isinstance(efields.get("sources", []), list),
+                        "Invalid endpoint shape", 422)
+                ep_copy = copy.deepcopy(efields)
+                for sfields in ep_copy.get("sources", []):
+                    require(isinstance(sfields, dict) and "supplicant" not in sfields,
+                            "Scenario cannot contain supplicant security settings", 422)
+                    prof = saved_supplicants.get((eid, sfields.get("id")))
+                    if prof is not None:
+                        sfields["supplicant"] = copy.deepcopy(prof)
+                unified_endpoints.setdefault(eid, ep_copy)
+
+        for sid in ordered_sids:
+            entry = raw_switches[sid]
             imported = copy.deepcopy(entry)
             existing_eng = self.engines.get(sid)
             if existing_eng is not None:
                 base_cfg = existing_eng.state.cfg.model_dump(mode="json")
                 saved_auth = {pid: p.authentication.model_dump() for pid, p in existing_eng.state.cfg.ports.items()}
-                saved_supplicants = {
-                    (eid, src.id): src.supplicant.model_dump() if src.supplicant else None
-                    for eid, ep in existing_eng.state.cfg.endpoints.items() for src in ep.sources
-                }
             else:
                 base_cfg = initial_configuration(0).model_dump(mode="json")
                 base_cfg["snmp"]["host"] = _default_snmp_listen_host(
                     imported.get("management_ip"), base_cfg["snmp"]["host"]
                 )
-                if coa_host := (os.environ.get("SWITCHLAB_COA_DEFAULT_HOST") or "").strip():
-                    base_cfg["radius"]["dynamic_authorization"]["host"] = coa_host
+                base_cfg["radius"]["dynamic_authorization"]["host"] = _default_coa_listen_host(
+                    imported.get("management_ip"), base_cfg["radius"]["dynamic_authorization"]["host"]
+                )
                 saved_auth = {}
-                saved_supplicants = {}
+
+            base_cfg["radius"]["materials"] = copy.deepcopy(shared_materials)
+            base_cfg["radius"]["templates"] = copy.deepcopy(shared_templates)
 
             for pid, pfields in imported["ports"].items():
                 require(isinstance(pfields, dict) and "authentication" not in pfields,
                         "Scenario cannot contain port authentication settings", 422)
                 if pid in saved_auth:
                     pfields["authentication"] = saved_auth[pid]
-            for eid, efields in imported["endpoints"].items():
-                require(isinstance(efields, dict) and isinstance(efields.get("sources", []), list),
-                        "Invalid endpoint shape", 422)
-                for sfields in efields.get("sources", []):
-                    require(isinstance(sfields, dict) and "supplicant" not in sfields,
-                            "Scenario cannot contain supplicant security settings", 422)
-                    prof = saved_supplicants.get((eid, sfields.get("id")))
-                    if prof is not None:
-                        sfields["supplicant"] = prof
 
             parsed_ports = [Port.model_validate(p) for p in imported["ports"].values()]
             sw_dict = {**base_cfg["switch"]}
@@ -833,7 +1231,7 @@ class Topology:
                 "switch": sw_dict,
                 "ports": imported["ports"],
                 "vlans": imported["vlans"],
-                "endpoints": imported["endpoints"],
+                "endpoints": copy.deepcopy(unified_endpoints),
                 "attachments": imported["attachments"],
                 "paused": paused,
             }
@@ -913,6 +1311,7 @@ class Topology:
         """Service all switches on the 10Hz background loop with zero idle commits."""
         retry_due = now - last_bind_retry >= 1.0
         did_retry = False
+        continued_emitted: list[tuple[int, str, str, str, int, int]] = []
         for sid in list(self.switch_order):
             eng = self.engines[sid]
             adapter = self.adapters[sid]
@@ -925,7 +1324,13 @@ class Topology:
             if adapter.error == "listener_bind_failed" and eng.state.gate() and retry_due:
                 did_retry = True
                 await adapter.reconcile()
-            await eng.continue_advance()
+            local_emitted = []
+            await eng.continue_advance(_emitted=local_emitted)
+            for frame_ms, pid, addr, vid, octets in local_emitted:
+                continued_emitted.append((frame_ms, sid, pid, addr, vid, octets))
+
+        if continued_emitted and self.links:
+            await self._propagate_emitted(continued_emitted)
 
         if not self.engines[self.PRIMARY].storage_fault and not self.engines[self.PRIMARY].state.cfg.paused:
             await self.execute_clock(self.PRIMARY, "advance", {"duration_ms": max(1, min(elapsed_ms, 60000)), "automatic": True})

@@ -22,7 +22,7 @@ from pydantic import Field, ValidationError, create_model, model_validator
 
 from .engine import CommandError, Engine
 from .csr import generate_csr, validate_csr_parameters
-from .models import Configuration, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Identity, Link, Record, SnmpSettings, Source, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip, initial_configuration
+from .models import Configuration, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Identity, Link, Record, SnmpSettings, Source, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip, initial_configuration, random_switch_base_mac
 from .common import fixed_port, require
 from .snmp import SnmpAdapter
 from .storage import Store, StorageFault, RollbackFailed, CommitUncertain
@@ -245,6 +245,19 @@ class SwitchCreate(Revision):
     snmp_port: int | None = Field(default=None, ge=1, le=65535)
     snmp_enabled: bool = False
     copy_snmp_access_from: str | None = None
+    copy_radius_settings_from: str | None = None
+
+
+class SwitchCopySettings(Revision):
+    source_switch_id: str = Field(min_length=1, max_length=64)
+    snmp: bool = False
+    radius: bool = False
+
+    @model_validator(mode="after")
+    def at_least_one_group(self):
+        if not (self.snmp or self.radius):
+            raise ValueError("Choose SNMP access, RADIUS settings, or both to copy")
+        return self
 
 
 class LinkCreate(Revision):
@@ -257,6 +270,7 @@ class LinkCreate(Revision):
     admin_up: bool = True
     stp_blocked: bool = False
     label: str = Field(default="", max_length=128)
+    admit_common_vlans: bool = False
 
 
 class LinkPatch(Revision):
@@ -301,6 +315,7 @@ def create_app(store=None, configuration=None):
             saved = store.load()
             cfg = saved or configuration or initial_configuration(int(os.environ.get("SWITCHLAB_PORT_COUNT", "24")))
             if saved is None and configuration is None:
+                cfg.switch.base_mac = random_switch_base_mac()
                 cfg.snmp = SnmpSettings(host=os.environ.get("SWITCHLAB_SNMP_DEFAULT_HOST") or cfg.snmp.host)
                 # In a container a loopback listener cannot receive from a published port.
                 if coa_host := os.environ.get("SWITCHLAB_COA_DEFAULT_HOST"):
@@ -562,7 +577,7 @@ def create_app(store=None, configuration=None):
                     result = await topology.import_scenario(payload, switch_id=switch_id, expected=expected, key=idem_key, expected_config=expected_config)
                     await topology.reconcile_all_adapters()
                 else:
-                    result = await eng.execute(action, payload, expected, idem_key, expected_config)
+                    result = await topology.execute_mutation(switch_id, action, payload, expected, idem_key, expected_config)
                     if action in _TOPOLOGY_AFFECTING_ACTIONS:
                         await topology.reconcile_topology()
                     await adapter._reconcile()
@@ -619,7 +634,8 @@ def create_app(store=None, configuration=None):
             enforce(request, ACTION_PERMISSIONS["radius-material-csr"])
             eng = topology.get_engine(switch_id)
             adapter = topology.get_adapter(switch_id)
-            result = await eng.execute(
+            result = await topology.execute_mutation(
+                switch_id,
                 "radius-material-csr",
                 payload,
                 body.expected_revision,
@@ -725,6 +741,8 @@ def create_app(store=None, configuration=None):
         topology = app.state.topology
         async with topology.io_lock:
             enforce(request, "configuration:write")
+            if data.get("copy_snmp_access_from") is not None or data.get("copy_radius_settings_from") is not None:
+                enforce(request, "security:write")
             _check_primary_revision(expected, expected_config)
             result = await topology.create_switch(data)
         primary = app.state.engine.state
@@ -772,6 +790,24 @@ def create_app(store=None, configuration=None):
             )
             await adapter._reconcile()
             await eng.dynamic.reconcile()
+        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+
+    route_permissions.add("POST", "/api/v1/switches/{id}/copy-settings", ACTION_PERMISSIONS["switch-copy-settings"])
+    @app.post("/api/v1/switches/{id}/copy-settings", tags=["switches"])
+    async def copy_switch_settings(id: str, request: Request, body: SwitchCopySettings):
+        topology = app.state.topology
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["switch-copy-settings"])
+            eng = topology.get_engine(id)
+            result = await topology.copy_switch_settings(
+                id,
+                body.source_switch_id,
+                snmp=body.snmp,
+                radius=body.radius,
+                expected=body.expected_revision,
+                key=request.headers.get("idempotency-key"),
+                expected_config=body.expected_configuration_revision,
+            )
         return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
 
     route_permissions.add("GET", "/api/v1/switches/{id}/snmp/status", "state:read")

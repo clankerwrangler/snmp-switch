@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from .mib import entity_inventory, plan_set, current_vlan_ports
 from .storage import split_configuration, compose_configuration, reconciled_startup
 from .radius import RadiusError, resolve_nas_identity
-from .models import Configuration, Credential, CredentialAuth, Community, UsmUser, AccessGroup, PollingAccess, WritingAccess, incoming_policy, Endpoint, Port, SnmpSettings, Target, View, Vlan, configuration_error, uid
+from .models import Configuration, Credential, CredentialAuth, Community, UsmUser, AccessGroup, PollingAccess, WritingAccess, incoming_policy, Endpoint, Port, SnmpSettings, Target, View, Vlan, RadiusMaterial, SupplicantTemplate, RadiusSettings, configuration_error, uid
 from .common import CommandError, event_resource_label, require
 from .access_commands import ACCESS_ACTIONS, apply_access
 from .access_state import AccessSession, AccessState  # AccessSession is re-exported for callers
@@ -146,6 +146,7 @@ class Runtime(AccessState):
     link_peers: dict = field(default_factory=dict)
     lldp_stats: dict = field(default_factory=lambda: {"last_change": 0, "inserts": 0, "deletes": 0, "drops": 0, "ageouts": 0})
     lldp_next_rem_index: dict = field(default_factory=dict, repr=False)
+    stp_state: dict = field(default_factory=dict)
 
     def uptime(self):
         return int((time.monotonic() - self.boot_start) * 100) % 2**32
@@ -453,13 +454,15 @@ class Runtime(AccessState):
             self.vlan_times = {vid: [0, 0] for vid in self.cfg.vlans}
             self.lldp_stats = {"last_change": 0, "inserts": 0, "deletes": 0, "drops": 0, "ageouts": 0}
             self.lldp_next_rem_index.clear()
+            self.stp_state = {}
             for pid, peer in list(self.link_peers.items()):
                 if pid not in self.cfg.ports:
                     del self.link_peers[pid]
                 elif peer.get("lldp_neighbor") is not None:
                     self.link_peers[pid] = {**peer, "lldp_neighbor": None}
         self.learned_discards = 0
-        self.counters = {pid: dict(in_octets=0, in_ucast=0, in_discards=0, last_change=0 if reboot else self.uptime(),
+        self.counters = {pid: dict(in_octets=0, in_ucast=0, in_discards=0, out_octets=0, out_ucast=0,
+                                   last_change=0 if reboot else self.uptime(),
                                    discontinuity=0 if reboot else self.uptime()) for pid in self.cfg.ports}
         self.egens = {eid: uid() for eid in self.cfg.endpoints}
         self.pgens = {pid: uid() for pid in self.cfg.ports}
@@ -560,13 +563,13 @@ class Engine:
             public.update(status="failed-on-storage", waiting_reason=None)
         return public
 
-    async def continue_advance(self):
+    async def continue_advance(self, *, _emitted=None):
         async with self.lock:
             self.require_storage()
             operation = self.state.advance_operation
             if operation and operation["status"] == "waiting" and not self.state.radius_attempts:
                 try:
-                    return self._execute("advance-continue", {"id": operation["id"], "epoch": operation["epoch"]})
+                    return self._execute("advance-continue", {"id": operation["id"], "epoch": operation["epoch"]}, _emitted=_emitted)
                 except CommandError as error:
                     if error.status != 429:
                         raise
@@ -882,6 +885,7 @@ class Engine:
             id(old.link_peers): {k: v.copy() for k, v in old.link_peers.items()},
             id(old.lldp_stats): old.lldp_stats.copy(),
             id(old.lldp_next_rem_index): old.lldp_next_rem_index.copy(),
+            id(old.stp_state): old.stp_state.copy(),
         }
         if action in self._CFG_READONLY_ACTIONS:
             memo[id(old.cfg)] = old.cfg
@@ -1119,7 +1123,7 @@ class Engine:
             cfg.switch.port_count += 1
             cfg.switch.next_bridge_port += 1
             cfg.switch.next_if_index += 1
-            s.counters[p.id] = dict(in_octets=0, in_ucast=0, in_discards=0,
+            s.counters[p.id] = dict(in_octets=0, in_ucast=0, in_discards=0, out_octets=0, out_ucast=0,
                                    last_change=s.uptime(), discontinuity=s.uptime())
             ps.add(p.id)
             s.event("port-create", port_id=p.id)
@@ -1271,7 +1275,7 @@ class Engine:
                     operation.update(status="canceled" if action == "advance-cancel" else "failed-on-guard", waiting_reason=None)
                 else:
                     require(operation["epoch"] == s.epoch == d["epoch"], "Advance belongs to an earlier simulation")
-                    reached = s.advance(operation["target_ms"] - s.sim_ms)
+                    reached = s.advance(operation["target_ms"] - s.sim_ms, _emitted=_emitted)
                     operation.update(reached_ms=s.sim_ms, status="completed" if reached else "waiting",
                                      waiting_reason=None if reached else "authentication")
             return {"advance": {k:v for k,v in operation.items() if k != "epoch"}}
@@ -1438,6 +1442,25 @@ class Engine:
                     if not boot_sync and pid in cfg.ports:
                         s.event("lldp-neighbor-remove", port_id=pid, remote_sys_name=old_nb["sys_name"], remote_port=old_nb["port_name"])
             s.link_peers = new_peers
+            if "stp" in d and d["stp"] is not None:
+                prev_stp = s.stp_state
+                top_changes = int(prev_stp.get("top_changes", 0))
+                last_tc = int(prev_stp.get("last_topology_change", 0))
+                stp_changed = False
+                for pid in set(old_peers) | set(new_peers):
+                    was_fwd = old_peers.get(pid, {}).get("stp_state") == "forwarding"
+                    now_fwd = new_peers.get(pid, {}).get("stp_state") == "forwarding"
+                    if was_fwd != now_fwd:
+                        stp_changed = True
+                        break
+                if stp_changed and not boot_sync:
+                    top_changes += 1
+                    last_tc = s.uptime()
+                s.stp_state = {
+                    **d["stp"],
+                    "top_changes": top_changes,
+                    "last_topology_change": last_tc,
+                }
             flush_ports = set(d.get("flush_ports", ()))
             flush_port_vlans = {pid: set(vids) for pid, vids in d.get("flush_port_vlans", {}).items()}
             if flush_ports or flush_port_vlans:
@@ -1446,20 +1469,29 @@ class Engine:
                     if rpid in flush_ports or row["vid"] in flush_port_vlans.get(rpid, ()):
                         del s.fdb[fkey]
         elif action == "propagate-frames":
-            for pid, octets in d.get("discards", ()):
-                if pid in s.counters:
-                    s.counters[pid]["in_octets"] += octets
-                    s.counters[pid]["in_discards"] += 1
+            count_traffic = bool(d.get("count_traffic", True))
+            if count_traffic:
+                for pid, octets in d.get("egress", ()):
+                    if pid in s.counters:
+                        s.counters[pid]["out_octets"] += octets
+                        s.counters[pid]["out_ucast"] += 1
+                for pid, octets in d.get("discards", ()):
+                    if pid in s.counters:
+                        s.counters[pid]["in_octets"] += octets
+                        s.counters[pid]["in_discards"] += 1
             for frame_ms, pid, address, vid, octets in d.get("arrivals", ()):
                 port = cfg.ports.get(pid)
                 if port is None or not s.up(pid):
                     continue
                 ctr = s.counters[pid]
-                ctr["in_octets"] += octets
+                if count_traffic:
+                    ctr["in_octets"] += octets
                 if vid not in cfg.vlans or vid not in port.admitted or vid in port.forbidden or port.authentication.control == "force-unauthorized":
-                    ctr["in_discards"] += 1
+                    if count_traffic:
+                        ctr["in_discards"] += 1
                     continue
-                ctr["in_ucast"] += 1
+                if count_traffic:
+                    ctr["in_ucast"] += 1
                 expires_at = frame_ms + cfg.switch.aging_seconds * 1000
                 if expires_at <= s.sim_ms:
                     continue
@@ -1477,5 +1509,52 @@ class Engine:
                                   last_seen_ms=frame_ms, expires_at_ms=expires_at)
                 if old is None or old["port_id"] != port.id:
                     s.event("mac-learn" if old is None else "mac-move", mac=address, vid=vid, port_id=port.id)
+        elif action == "sync-shared-library":
+            cfg.endpoints = {k: Endpoint.model_validate(v) for k, v in d["endpoints"].items()}
+            cfg.radius.materials = {k: RadiusMaterial.model_validate(v) for k, v in d["materials"].items()}
+            cfg.radius.templates = {k: SupplicantTemplate.model_validate(v) for k, v in d["templates"].items()}
+            for eid in list(cfg.attachments):
+                if eid not in cfg.endpoints:
+                    del cfg.attachments[eid]
+                    es.add(eid)
+            es.update(d.get("changed_endpoints", ()))
+            restart_info = d.get("restart_supplicant")
+            if restart_info:
+                r_eid, r_sid = restart_info
+                pid = cfg.attachments.get(r_eid)
+                ep = cfg.endpoints.get(r_eid)
+                if pid is not None and ep is not None:
+                    src = next((item for item in ep.sources if item.id == r_sid), None)
+                    if src is not None:
+                        key = (pid, src.mac)
+                        session = s.session(*key)
+                        target = (key[0], session.mac) if session is not None else key
+                        s.retire_authentication(target)
+                        s.end_session(target, "manual-restart")
+                        s.radius_status.pop(target, None)
+                        if s.authentication_context(*key) is not None:
+                            s.begin_authentication(*key)
+                        s.event("authentication-restart", port_id=key[0], mac=target[1])
+        elif action == "switch-copy-settings":
+            if d.get("snmp"):
+                snmp_data = d["snmp_data"]
+                cfg.views = {k: View.model_validate(v) for k, v in snmp_data["views"].items()}
+                cfg.groups = {k: AccessGroup.model_validate(v) for k, v in snmp_data["groups"].items()}
+                cfg.credentials = {
+                    k: (Community if v["version"] == "2c" else UsmUser).model_validate(v)
+                    for k, v in snmp_data["credentials"].items()
+                }
+                cfg.targets = {k: Target.model_validate(v) for k, v in snmp_data["targets"].items()}
+                if snmp_data.get("sys_object_id"):
+                    cfg.switch.identity.sys_object_id = snmp_data["sys_object_id"]
+            if d.get("radius"):
+                cfg.radius = RadiusSettings.model_validate(d["radius_data"])
+            s.event(
+                "switch-copy-settings",
+                source_switch_id=d["source_switch_id"],
+                snmp=bool(d.get("snmp")),
+                radius=bool(d.get("radius")),
+            )
+            return {"copied": {"snmp": bool(d.get("snmp")), "radius": bool(d.get("radius"))}}
         else:
             raise CommandError(404, "Unknown command")

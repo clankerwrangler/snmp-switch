@@ -24,9 +24,10 @@ module.exports = async ({page, screenshot}) => {
   await page.locator('nav button[data-id=topology]').click();
   await page.getByRole('heading', {name: 'Topology', exact: true, level: 1}).waitFor();
   await page.locator('#topology-map svg').waitFor();
+  assert.equal(await page.locator('#topology-map button').count(), 0, 'Topology map header must not repeat Add/Connect buttons');
   assert.equal((await topo()).switches.length, 1);
 
-  // Add a second virtual switch with a full-length RFC 5737 IPv4 address and 4-digit SNMP port.
+  // Add a second virtual switch copying RADIUS settings & SNMP access, with RFC 5737 IPv4 address.
   await page.locator('#topology-switches').getByRole('button', {name: '+ Add switch', exact: true}).click();
   const dlg = page.getByRole('dialog');
   await dlg.getByLabel('Switch name', {exact: true}).fill('Access-SW2');
@@ -35,12 +36,56 @@ module.exports = async ({page, screenshot}) => {
   await dlg.getByLabel('Management IP', {exact: true}).fill('203.0.113.200');
   const snmpPortInp = dlg.locator('input[name=snmp_port]');
   if (await snmpPortInp.count()) await snmpPortInp.fill('1161');
+  const copyRadiusCb = dlg.locator('input[name=copy_radius]');
+  assert.equal(await copyRadiusCb.count(), 1, 'Add virtual switch must offer Copy RADIUS settings checkbox');
+  await copyRadiusCb.check();
   await dlg.getByRole('button', {name: 'Create switch', exact: true}).click();
   await dlg.waitFor({state: 'hidden'});
 
-  // Sidebar switch selector now shows both switches.
+  // Sidebar switch selector now shows both switches, with distinct non-overlapping MAC blocks.
   await page.locator('#active-switch').waitFor();
-  assert.equal((await topo()).switches.length, 2);
+  const afterAddTopo = await topo();
+  assert.equal(afterAddTopo.switches.length, 2);
+  assert.notEqual(afterAddTopo.switches[0].base_mac, afterAddTopo.switches[1].base_mac);
+  const sw1State = await state();
+  const sw2State = await page.evaluate(async () => (await fetch('/api/v1/state?switch_id=sw-2')).json());
+  assert.deepEqual(Object.keys(sw2State.endpoints).sort(), Object.keys(sw1State.endpoints).sort(), 'Endpoints must be shared across switches');
+  assert.deepEqual(Object.keys(sw2State.radius.templates).sort(), Object.keys(sw1State.radius.templates).sort(), 'Supplicant templates must be shared across switches');
+  assert.deepEqual(Object.keys(sw2State.radius.materials).sort(), Object.keys(sw1State.radius.materials).sort(), 'Certificates/CSRs must be shared across switches');
+  assert.equal(sw2State.radius.servers.length, sw1State.radius.servers.length, 'RADIUS servers copied on create');
+
+  // Verify Copy from switch… button works on RADIUS & SNMP pages when multiple switches exist.
+  await page.locator('nav button[data-id=radius]').click();
+  await page.getByRole('button', {name: 'Copy from switch…', exact: true}).click();
+  await dlg.getByRole('heading', {name: 'Copy settings to Access-SW2', exact: true}).waitFor();
+  await dlg.getByRole('button', {name: 'Copy settings', exact: true}).click();
+  await dlg.waitFor({state: 'hidden'});
+  await page.locator('nav button[data-id=snmp]').click();
+  await page.getByRole('button', {name: 'Copy from switch…', exact: true}).waitFor();
+
+  // Verify Endpoint library on Access-SW2 shows shared endpoints & Switch 1 attachment, and cross-switch move works!
+  await page.locator('nav button[data-id=endpoints]').click();
+  const attachedOnPrimary = Object.entries(afterAddTopo.endpoint_attachments || {}).find(([, att]) => att.switch_id === 'default');
+  if (attachedOnPrimary) {
+    const [moveEpId, origAtt] = attachedOnPrimary;
+    const epName = sw1State.endpoints[moveEpId].name;
+    const moveRow = page.locator('tbody tr').filter({hasText: epName});
+    await moveRow.getByText(`${origAtt.switch_name} · ${origAtt.port_name}`).waitFor();
+    await moveRow.getByRole('button', {name: `${origAtt.switch_name} · ${origAtt.port_name}`}).click();
+    const moveOptText = await dlg.locator('select[name=endpoint] option:checked').textContent();
+    assert.ok(moveOptText.includes(`On ${origAtt.switch_name} · ${origAtt.port_name} — will move`), `Unexpected option text: ${moveOptText}`);
+    await dlg.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
+    await dlg.waitFor({state: 'hidden'});
+    assert.equal((await topo()).endpoint_attachments[moveEpId].switch_id, 'sw-2', 'Endpoint must move cleanly from Switch 1 to Switch 2');
+    // Move endpoint back to primary switch so subsequent link wiring keeps free ports clean.
+    await page.locator('#active-switch').selectOption('default');
+    await moveRow.getByRole('button', {name: /Access-SW2 ·/}).click();
+    await dlg.locator('select[name=port]').selectOption(origAtt.port_id);
+    await dlg.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
+    await dlg.waitFor({state: 'hidden'});
+    await page.locator('#active-switch').selectOption('sw-2');
+  }
+  await page.locator('nav button[data-id=topology]').click();
 
   // Verify every Topology SVG node keeps its title and IP:port/ports-up subtitle inside the node rect.
   const svgBounds = await page.evaluate(() => {
@@ -104,13 +149,14 @@ module.exports = async ({page, screenshot}) => {
   if (screenshot) await screenshot('topology-mobile.png');
   await page.setViewportSize({width: 1440, height: 1100});
 
-  // Disconnect link and delete secondary switch to restore clean single-switch state.
+  // Disconnect link and delete secondary switch via calm Manage dialog to restore clean single-switch state.
   await page.locator('#topology-links').getByRole('button', {name: 'Disconnect', exact: true}).click();
   await dlg.getByRole('button', {name: 'Disconnect link', exact: true}).click();
   await dlg.waitFor({state: 'hidden'});
   assert.equal((await topo()).links.length, 0);
 
-  await page.locator('#topology-switches').getByRole('button', {name: 'Delete', exact: true}).click();
+  await page.locator('#topology-switches').locator('button[data-action=manage-switch][data-id=sw-2]').click();
+  await dlg.getByRole('button', {name: 'Delete switch…', exact: true}).click();
   await dlg.getByRole('button', {name: 'Delete switch', exact: true}).click();
   await dlg.waitFor({state: 'hidden'});
   assert.equal((await topo()).switches.length, 1);
@@ -119,9 +165,10 @@ module.exports = async ({page, screenshot}) => {
   if (addedUplinkId) {
     await page.locator('nav button[data-id=overview]').click();
     await page.locator(`button[data-action=select-port][data-id="${addedUplinkId}"]`).click();
-    await page.locator('.port-detail').getByRole('button', {name: 'Delete port', exact: true}).click();
+    await page.locator('.port-detail').getByRole('button', {name: 'Configure port', exact: true}).click();
+    await dlg.getByRole('button', {name: 'Delete port', exact: true}).click();
     await dlg.getByRole('button', {name: 'Delete port', exact: true}).click();
     await dlg.waitFor({state: 'hidden'});
   }
-  console.log('Topology UI passed: multi-switch creation, switch selector, link wiring, LLDP neighbors, mobile layout, and cleanup.');
+  console.log('Topology UI passed: multi-switch creation, shared lab library, cross-switch move, copy settings, link wiring, LLDP neighbors, calm Manage dialog, mobile layout, and cleanup.');
 };
