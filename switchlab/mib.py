@@ -12,6 +12,8 @@ from .models import Configuration, Vlan, effective_management_ip, port_mac_bytes
 
 
 def oid(value):
+    if type(value) is tuple:
+        return value
     return tuple(int(x) for x in value.split(".")) if isinstance(value, str) else tuple(value)
 
 
@@ -32,6 +34,7 @@ def _stp_port_id(bridge_port: int, priority: int = STP_PORT_PRIORITY) -> bytes:
 
 ENTITY = oid("1.3.6.1.2.1.47")
 PAE = oid("1.0.8802.1.1.1.1")
+PAE_SESSION_TIME = PAE + (2, 4, 1, 7)
 LLDP = oid("1.0.8802.1.1.2")
 LLDP_PORT_ADMIN = {"txOnly": 1, "rxOnly": 2, "txAndRx": 3, "disabled": 4}
 
@@ -73,7 +76,8 @@ def current_vlan_ports(state, vid):
 
 class _SharedProjection:
     __slots__ = ("includes", "values", "materialized", "bases", "tables", "table_keys",
-                 "scalar_keys", "families", "overlaps_cache", "entity_cache")
+                 "scalar_keys", "families", "overlaps_cache", "entity_cache",
+                 "active_pae_session_starts", "current0")
 
     def __init__(self, includes):
         self.includes = includes
@@ -86,6 +90,8 @@ class _SharedProjection:
         self.families = []
         self.overlaps_cache = {}
         self.entity_cache = None
+        self.active_pae_session_starts = {}
+        self.current0 = None
 
 
 def _port_bitmap_size(ports):
@@ -106,6 +112,7 @@ class Projection:
         self._filtered_keys = {}
         self._uptime_materialized = None
         self._stp_change_materialized = None
+        self._pae_time_materialized = None
         elapsed = int((time.monotonic() - state.boot_start) * 100)
         self.ticks = elapsed % 2**32
         self.wrapped = elapsed // 2**32 != state.uptime_epoch
@@ -151,6 +158,9 @@ class Projection:
             overrides[SYS_UPTIME] = (a.TimeTicks, self.ticks)
         if STP_TIME_SINCE_CHANGE in self._values:
             overrides[STP_TIME_SINCE_CHANGE] = (a.TimeTicks, self._stp_time_since_change())
+        for oid_name, started_ms in self._shared.active_pae_session_starts.items():
+            if oid_name in self._values:
+                overrides[oid_name] = (a.TimeTicks, ((self.state.sim_ms - started_ms) // 10) % 2**32)
         if overrides:
             return {**self._values, **overrides}
         return self._values
@@ -206,6 +216,15 @@ class Projection:
             if self._stp_change_materialized is None:
                 self._stp_change_materialized = a.TimeTicks(self._stp_time_since_change())
             return self._stp_change_materialized
+        active_starts = self._shared.active_pae_session_starts
+        if active_starts and name in active_starts:
+            if self._pae_time_materialized is None:
+                self._pae_time_materialized = {}
+            cached = self._pae_time_materialized.get(name)
+            if cached is None:
+                cached = a.TimeTicks(((self.state.sim_ms - active_starts[name]) // 10) % 2**32)
+                self._pae_time_materialized[name] = cached
+            return cached
         if name not in self.materialized:
             syntax, value = self._values[name]
             self.materialized[name] = syntax(value)
@@ -418,13 +437,19 @@ class Projection:
                     cfg_values.update({12:G(period),13:I(1 if enabled else 2)})
                     last = s.last_auth_sessions.get(pid)
                     if active:
-                        last = dict(id=active.id,in_octets=active.in_octets,in_packets=active.in_packets,
-                            started_ms=active.started_ms,ended_ms=s.sim_ms,cause=999)
-                    if last:
-                        row={1:H(last["in_octets"] % 2**64),3:C(last["in_packets"] % 2**32),5:O(last["id"]),6:I(1),
-                             7:T(((last["ended_ms"]-last["started_ms"])//10) % 2**32)}
-                        if last["cause"] is not None:row[8]=I(last["cause"])
-                        sessions.append((index,row))
+                        oid_name = PAE_SESSION_TIME + index
+                        if self.allowed(oid_name):
+                            self._shared.active_pae_session_starts[oid_name] = active.started_ms
+                        row = {1: H(active.in_octets % 2**64), 3: C(active.in_packets % 2**32),
+                               5: O(active.id), 6: I(1), 7: T(None), 8: I(999)}
+                        sessions.append((index, row))
+                    elif last:
+                        row = {1: H(last["in_octets"] % 2**64), 3: C(last["in_packets"] % 2**32),
+                               5: O(last["id"]), 6: I(1),
+                               7: T(((last["ended_ms"] - last["started_ms"]) // 10) % 2**32)}
+                        if last["cause"] is not None:
+                            row[8] = I(last["cause"])
+                        sessions.append((index, row))
                 configuration.append((index,cfg_values))
                 if facts is None or facts["precise"]:
                     counters = facts["counters"] if facts else [0]*8
@@ -520,6 +545,12 @@ class Projection:
     def current(self, cutoff):
         if cutoff in self.filtered:
             return self.filtered[cutoff]
+        if cutoff == 0:
+            cached = self._shared.current0
+            if cached is not None and cached[0] == self.wrapped:
+                self.filtered[0] = cached[1]
+                self._filtered_keys[0] = cached[2]
+                return cached[1]
         values = {}
         if not self.overlaps(CURRENT):
             self.filtered[cutoff] = values
@@ -556,8 +587,11 @@ class Projection:
                 name = CURRENT + (col, cutoff, vid)
                 if self.allowed(name):
                     values[name] = value
+        keys = sorted(values)
         self.filtered[cutoff] = values
-        self._filtered_keys[cutoff] = sorted(values)
+        self._filtered_keys[cutoff] = keys
+        if cutoff == 0:
+            self._shared.current0 = (self.wrapped, values, keys)
         return values
 
     def cutoff(self, name):

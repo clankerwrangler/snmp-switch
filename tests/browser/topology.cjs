@@ -83,7 +83,9 @@ module.exports = async ({page, screenshot}) => {
     await dlg.locator('select[name=port]').selectOption(origAtt.port_id);
     await dlg.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
     await dlg.waitFor({state: 'hidden'});
+    const sw2Refresh = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/api/v1/state?switch_id=sw-2') && r.status() === 200);
     await page.locator('#active-switch').selectOption('sw-2');
+    await sw2Refresh;
   }
   await page.locator('nav button[data-id=topology]').click();
 
@@ -153,12 +155,14 @@ module.exports = async ({page, screenshot}) => {
   await page.locator('#topology-links').getByRole('button', {name: 'Disconnect', exact: true}).click();
   await dlg.getByRole('button', {name: 'Disconnect link', exact: true}).click();
   await dlg.waitFor({state: 'hidden'});
+  await page.locator('#topology-links').getByText('No inter-switch links', {exact: true}).waitFor();
   assert.equal((await topo()).links.length, 0);
 
   await page.locator('#topology-switches').locator('button[data-action=manage-switch][data-id=sw-2]').click();
   await dlg.getByRole('button', {name: 'Delete switch…', exact: true}).click();
   await dlg.getByRole('button', {name: 'Delete switch', exact: true}).click();
   await dlg.waitFor({state: 'hidden'});
+  await page.waitForFunction(() => document.querySelectorAll('#topology-switches tbody tr').length === 1);
   assert.equal((await topo()).switches.length, 1);
   assert.equal((await state()).switch_id, 'default');
 

@@ -100,11 +100,11 @@ def material(directory):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("full", "ui"), default="full")
-    parser.add_argument("--timeout", type=int, default=165, help="Work budget, 1..165 seconds; cleanup adds at most 10")
+    parser.add_argument("--timeout", type=int, default=240, help="Work budget, 1..300 seconds; cleanup adds at most 10")
     parser.add_argument("--artifacts", type=Path, help="New directory for synthetic screenshots and result; never fixture keys or DB")
     args = parser.parse_args(argv)
-    if not 1 <= args.timeout <= 165:
-        parser.error("timeout must be 1..165")
+    if not 1 <= args.timeout <= 300:
+        parser.error("timeout must be 1..300")
     if sys.platform != "linux" or ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
         raise RuntimeError("Linux child-subreaper containment is required")
     os.umask(0o077)

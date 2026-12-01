@@ -296,7 +296,8 @@ class SnmpAdapter:
         self.set_error = None
         self._policy_cache_cfg = None
         self._policy_cache = {}
-        self._projection_state = None
+        self._projection_key = None
+        self._projection_cfg = None
         self._projection_cache = {}
 
     def _policy_index(self, cfg):
@@ -322,8 +323,10 @@ class SnmpAdapter:
         return entry[0], entry[1], entry[2]
 
     def _projection(self, state, includes):
-        if state is not self._projection_state:
-            self._projection_state = state
+        cache_key = (state.revision, state.epoch, state.uptime_epoch)
+        if cache_key != self._projection_key or state.cfg is not self._projection_cfg:
+            self._projection_key = cache_key
+            self._projection_cfg = state.cfg
             self._projection_cache = {}
         key = tuple(includes)
         shared = self._projection_cache.get(key)
@@ -902,5 +905,6 @@ class SnmpAdapter:
             self.snmp.close_dispatcher()
             self.snmp = None
         self.inbound = None
-        self._projection_state = None
+        self._projection_key = None
+        self._projection_cfg = None
         self._projection_cache = {}

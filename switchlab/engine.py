@@ -333,7 +333,7 @@ class Runtime(AccessState):
                 self.event("mac-age", mac=row["mac"], vid=row["vid"], port_id=row["port_id"])
 
     def _next_auto_work_ms(self):
-        if self.radius_attempts or any(p.authentication.control == "auto" for p in self.cfg.ports.values()):
+        if self.radius_attempts or next(self.authentication_candidates(), None) is not None:
             return 0
         candidates = []
         if self.jobs:

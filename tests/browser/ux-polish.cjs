@@ -473,12 +473,22 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
       await page.getByRole('button', {name: '▶ Resume', exact: true}).click();
       await page.getByRole('button', {name: 'Ⅱ Pause', exact: true}).waitFor();
     }
-    await page.waitForFunction(async ({lapMac, wsMac, wsPortId}) => {
+    await page.waitForFunction(async () => {
       const s = await (await fetch('/api/v1/state')).json();
-      const lapSettled = s.fdb.some(r => r.mac === lapMac);
-      const wsSettled = s.fdb.some(r => r.mac === wsMac) || (s.ports[wsPortId]?.counters?.in_discards ?? 0) > 0;
-      return lapSettled && wsSettled;
-    }, {lapMac: laptopEp.sources[0].mac, wsMac: createdEp.sources[0].mac, wsPortId: freePort.id});
+      const upActive = [];
+      for (const [epId, portId] of Object.entries(s.attachments)) {
+        const ep = s.endpoints[epId], p = s.ports[portId];
+        if (!ep || !ep.active || !p || !p.operational_up) continue;
+        for (const src of ep.sources || []) {
+          if (src.active !== false) upActive.push({mac: src.mac, portId, delay: src.initial_delay_ms ?? 0});
+        }
+      }
+      const maxDelay = upActive.reduce((m, x) => Math.max(m, x.delay), 0);
+      if (s.simulation_ms < maxDelay + 250) return false;
+      return upActive.every(x =>
+        s.fdb.some(r => r.mac === x.mac) || (s.ports[x.portId]?.counters?.in_discards ?? 0) > 0
+      );
+    }, null, {timeout: 15000});
     const settledRev = (await state()).revision;
     await page.waitForFunction(
       rev => Number(document.getElementById('state-revision')?.textContent ?? 0) >= rev,
@@ -486,6 +496,25 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
       {timeout: 10000}
     );
     await waitForPollCycle();
+
+    // Verify client-side simulation clock advances smoothly every second without skipping
+    // seconds (no 1.5s poll aliasing jumps like 1 -> 2 -> 4) while running.
+    if (!(await page.locator('#simulation').evaluate(el => el.open))) await page.locator('#simulation-summary').click();
+    const parseClockSec = text => {
+      const parts = String(text || '').trim().split(':').map(Number);
+      return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : NaN;
+    };
+    const seenSecs = [];
+    const clockStart = Date.now();
+    while (seenSecs.length < 3 && Date.now() - clockStart < 5000) {
+      const sec = parseClockSec(await page.locator('#simulation-clock').textContent());
+      if (!Number.isNaN(sec) && seenSecs.at(-1) !== sec) seenSecs.push(sec);
+      if (seenSecs.length < 3) await page.waitForTimeout(150);
+    }
+    assert.ok(seenSecs.length >= 3, `Expected smooth simulation clock progression, saw ${JSON.stringify(seenSecs)}`);
+    for (let i = 1; i < seenSecs.length; i++) {
+      assert.equal(seenSecs[i] - seenSecs[i - 1], 1, `Simulation clock must advance +1s sequentially without skipping: ${JSON.stringify(seenSecs)}`);
+    }
 
     const responseDetailsId = `current-response-${secondFreePort.id}-${laptopEp.sources[0].mac}`;
     const authHistoryId = `auth-history-${secondFreePort.id}-${laptopEp.sources[0].mac}`;
@@ -577,6 +606,20 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
 
   // Capture polished Overview (side-by-side + unsaved amber badge), RADIUS (split CA/Client cards), and Topology screenshots.
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
+  // Verify authentic rackmount vertical-first faceplate numbering (01 over 02, 03 right of 01).
+  const checkVerticalFirstFaceplate = async (label) => {
+    const boxes = await page.locator('.port-grid button.port').evaluateAll(btns => btns.map(b => {
+      const r = b.getBoundingClientRect();
+      return {num: b.querySelector('.port-number')?.textContent?.trim(), x: r.x, y: r.y, w: r.width, h: r.height};
+    }));
+    assert.ok(boxes.length >= 3, `${label}: expected >=3 ports, got ${boxes.length}`);
+    assert.ok(Math.abs(boxes[1].x - boxes[0].x) < 1 && boxes[1].y > boxes[0].y + 10, `${label}: port 2 must sit directly below port 1: ${JSON.stringify(boxes.slice(0, 4))}`);
+    assert.ok(boxes[2].x > boxes[0].x + 10 && Math.abs(boxes[2].y - boxes[0].y) < 1, `${label}: port 3 must sit to the right of port 1: ${JSON.stringify(boxes.slice(0, 4))}`);
+    if (boxes.length >= 4) {
+      assert.ok(Math.abs(boxes[3].x - boxes[2].x) < 1 && boxes[3].y > boxes[2].y + 10, `${label}: port 4 must sit directly below port 3: ${JSON.stringify(boxes.slice(0, 4))}`);
+    }
+  };
+  await checkVerticalFirstFaceplate('default-desktop');
   await screenshot('ux-overview-desktop.png');
 
   // Regression: holding mouse.down() on Disconnect across a full 1.5s polling interval
@@ -705,12 +748,20 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
   await screenshot('ux-topology-desktop.png');
 
+  // Verify 8-port secondary switch renders vertical-first faceplate cleanly on desktop and mobile,
+  // and deleting the CURRENTLY ACTIVE secondary switch triggers zero 404 errors and switches back cleanly.
+  await page.locator('#active-switch').selectOption('ux-sw-2');
+  await page.locator('nav button[data-id=overview]').click();
+  await page.locator('.chassis-label b').filter({hasText: 'Edge-SW-2'}).waitFor();
+  await checkVerticalFirstFaceplate('ux-sw-2-8port-desktop');
+
   // Verify mobile viewport stacks Overview cards cleanly without overlap or horizontal overflow.
   await page.setViewportSize({width: 390, height: 844});
   for (const dest of ['overview', 'snmp', 'radius', 'topology']) {
     await page.locator(`nav button[data-id=${dest}]`).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
     if (dest === 'overview') {
+      await checkVerticalFirstFaceplate('ux-sw-2-8port-mobile');
       const mobileStack = await page.evaluate(() => {
         const card = document.querySelector('.port-card')?.getBoundingClientRect();
         const detail = document.querySelector('.port-detail')?.getBoundingClientRect();
@@ -728,11 +779,22 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   }
   await page.setViewportSize({width: 1440, height: 1100});
 
-  // Clean up temporary secondary switch via calm Manage dialog.
-  await page.locator('nav button[data-id=topology]').click();
-  await page.locator('button[data-action=manage-switch][data-id=ux-sw-2]').click();
-  await dialog.getByRole('button', {name: 'Delete switch…', exact: true}).click();
-  await dialog.getByRole('button', {name: 'Delete switch', exact: true}).click();
-  await dialog.waitFor({state: 'hidden'});
+  // Delete temporary secondary switch WHILE it is the active switch — must emit zero 404 responses!
+  const delete404s = [];
+  const onDeleteResp = r => {
+    if (r.status() === 404 && new URL(r.url()).pathname.startsWith('/api/v1/')) delete404s.push(r.url());
+  };
+  page.on('response', onDeleteResp);
+  try {
+    await page.locator('nav button[data-id=topology]').click();
+    await page.locator('button[data-action=manage-switch][data-id=ux-sw-2]').click();
+    await dialog.getByRole('button', {name: 'Delete switch…', exact: true}).click();
+    await dialog.getByRole('button', {name: 'Delete switch', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+    await page.waitForFunction(() => document.querySelectorAll('#topology-switches tbody tr').length === 1);
+  } finally {
+    page.off('response', onDeleteResp);
+  }
+  assert.deepEqual(delete404s, [], `Deleting active switch must not issue 404 state requests: ${JSON.stringify(delete404s)}`);
   console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, balanced overview & Port access grid, idle-poll DOM/disclosure stability, hold-across-poll Disconnect reliability, endpoint icons, mobile fit.');
 };

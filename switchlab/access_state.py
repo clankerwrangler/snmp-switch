@@ -322,8 +322,7 @@ class AccessState:
                     candidates.append(renewal)
             else:
                 status = self.radius_status.get(key, {})
-                if "discovery_due_ms" in status:
-                    candidates.append(status["discovery_due_ms"])
+                candidates.append(status.get("discovery_due_ms", self.sim_ms))
         return max(self.sim_ms, min(candidates)) if candidates else None
 
     def request_renewal(self, key, *, automatic):

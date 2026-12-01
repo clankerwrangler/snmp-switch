@@ -79,8 +79,55 @@ const securityActions=new Set(['viewer-access','radius-material-csr','radius-mat
 function actionAllowed(action:string){return action==='logout'?ready:can(action==='export'?'scenario:export':readActions.has(action)?'state:read':securityActions.has(action)?'security:write':simulationActions.has(action)?'simulation:write':'configuration:write');}
 const disconnecting=new Set<string>();
 let lastShellTemplate='',pointerState:'idle'|'down'|'settling'='idle',pointerReleaseTimer:number|undefined,deferredRender=false,toastTimer:number|undefined;
+let clockAnchor:{switchId:string;simMs:number;uptimeMs:number;at:number;paused:boolean;waiting:boolean}|null=null;
+let displayedSimSec:number|null=null;
+let displayedUptimeSec:number|null=null;
+function resetClockAnchor(){clockAnchor=null;displayedSimSec=null;displayedUptimeSec=null;}
+function syncClockAnchor(next:State){
+  const now=performance.now();
+  const uptimeMs=next.uptime*10;
+  const waiting=next.advance?.status==='waiting';
+  const prev=clockAnchor;
+  if(!prev||prev.switchId!==next.switch_id){
+    displayedSimSec=null;displayedUptimeSec=null;
+  }else{
+    if(next.paused||waiting||next.simulation_ms<prev.simMs){
+      displayedSimSec=null;
+    }else if(displayedSimSec!==null){
+      const delta=next.simulation_ms-displayedSimSec*1000;
+      if(delta<-1500||delta>2000)displayedSimSec=null;
+    }
+    if(uptimeMs<prev.uptimeMs){
+      displayedUptimeSec=null;
+    }else if(displayedUptimeSec!==null){
+      const delta=uptimeMs-displayedUptimeSec*1000;
+      if(delta<-1500||delta>2000)displayedUptimeSec=null;
+    }
+  }
+  clockAnchor={switchId:next.switch_id,simMs:next.simulation_ms,uptimeMs,at:now,paused:next.paused,waiting};
+}
+function displayedClockMs(){
+  if(!clockAnchor||clockAnchor.switchId!==state.switch_id)return {simMs:state.simulation_ms,uptimeMs:state.uptime*10};
+  const elapsed=Math.max(0,performance.now()-clockAnchor.at);
+  let simMs:number;
+  if(clockAnchor.paused||clockAnchor.waiting){
+    simMs=clockAnchor.simMs;
+    displayedSimSec=Math.floor(simMs/1000);
+  }else{
+    const rawSimMs=clockAnchor.simMs+elapsed;
+    let simSec=Math.floor(rawSimMs/1000);
+    if(displayedSimSec!==null&&simSec<displayedSimSec&&displayedSimSec*1000-rawSimMs<=1500)simSec=displayedSimSec;
+    displayedSimSec=simSec;
+    simMs=simSec*1000;
+  }
+  const rawUptimeMs=clockAnchor.uptimeMs+elapsed;
+  let uptimeSec=Math.floor(rawUptimeMs/1000);
+  if(displayedUptimeSec!==null&&uptimeSec<displayedUptimeSec&&displayedUptimeSec*1000-rawUptimeMs<=1500)uptimeSec=displayedUptimeSec;
+  displayedUptimeSec=uptimeSec;
+  return {simMs,uptimeMs:uptimeSec*1000};
+}
 function resetPointerTracking(){clearTimeout(pointerReleaseTimer);pointerReleaseTimer=undefined;pointerState='idle';deferredRender=false;}
-function clearSession(){ready=false;csrf='';role=null;permissions.clear();activeSwitch='default';topology={switches:[],links:[],endpoint_attachments:{},paused:false,simulation_ms:0};selectedPorts.clear();disconnecting.clear();lastClickedPort='';portView='faceplate';lastShellTemplate='';resetPointerTracking();sessionEpoch++;quickSetupCredential=undefined;quickSetupGroup=undefined;dismissForm();app.replaceChildren();}
+function clearSession(){ready=false;csrf='';role=null;permissions.clear();activeSwitch='default';topology={switches:[],links:[],endpoint_attachments:{},paused:false,simulation_ms:0};selectedPorts.clear();disconnecting.clear();lastClickedPort='';portView='faceplate';lastShellTemplate='';resetClockAnchor();resetPointerTracking();sessionEpoch++;quickSetupCredential=undefined;quickSetupGroup=undefined;dismissForm();app.replaceChildren();}
 function acceptSession(auth:ManagementAuth){
   const changed=csrf!==auth.csrf_token||role!==auth.role||JSON.stringify([...permissions])!==JSON.stringify(auth.permissions);
   if(changed){clearSession();csrf=auth.csrf_token??'';role=auth.role;permissions=new Set(auth.permissions);}
@@ -161,7 +208,7 @@ async function refresh(fromPoll=false){
   try{next=await api('/state');}catch(err){if(activeSwitch!=='default'){activeSwitch='default';next=await api('/state');}else throw err;}
   const [history,topo]=await Promise.all([api('/events?limit=2000'),api('/topology')]);
   if(!ready||epoch!==sessionEpoch||started<refreshShown)return;
-  refreshShown=started;state=next;events=history.events;topology=topo;render(fromPoll?'poll':'async');
+  refreshShown=started;state=next;events=history.events;topology=topo;syncClockAnchor(next);render(fromPoll?'poll':'async');
 }
 function primaryRevision(){return topology.switches.find(s=>s.primary)?.configuration_revision??state.configuration_revision;}
 async function write(path:string,method:string,data:any={},revision?:number){
@@ -226,18 +273,20 @@ async function showAuthentication(forceSignIn=false){
 const simulation=()=>document.querySelector<HTMLDetailsElement>('#simulation');
 function closeSimulation(focus=false){const el=simulation();if(el?.open){el.open=false;if(focus)el.querySelector<HTMLElement>('summary')!.focus();}}
 function patchLiveMetrics(){
-  const clock=document.getElementById('simulation-clock'),simText=duration(state.simulation_ms);
+  if(!state)return;
+  const {simMs,uptimeMs}=displayedClockMs();
+  const clock=document.getElementById('simulation-clock'),simText=duration(simMs);
   if(clock&&clock.textContent!==simText)clock.textContent=simText;
   const rev=document.getElementById('state-revision'),revText=String(state.revision);
   if(rev&&rev.textContent!==revText)rev.textContent=revText;
-  const uptime=document.getElementById('management-uptime'),uptimeText=duration(state.uptime*10);
+  const uptime=document.getElementById('management-uptime'),uptimeText=duration(uptimeMs);
   if(uptime&&uptime.textContent!==uptimeText)uptime.textContent=uptimeText;
 }
 function render(mode:'immediate'|'async'|'poll'='immediate'){
   if(!ready||dialog.open)return;
   // Defer background DOM updates while a primary pointer press is active or settling so
   // the browser still dispatches click on the original button before any re-render.
-  if((mode==='poll'&&pointerState!=='idle')||(mode==='async'&&pointerState==='down')){deferredRender=true;return;}
+  if((mode==='poll'||mode==='async')&&pointerState!=='idle'){deferredRender=true;return;}
   deferredRender=false;
   const ports=values(state.ports).sort((a,b)=>a.bridge_port-b.bridge_port),eps=values(state.endpoints),up=ports.filter(p=>p.operational_up).length;
   if(!state.ports[selected])selected=ports[0]?.id??'';
@@ -295,7 +344,7 @@ function overview(ports:Port[],eps:Endpoint[],up:number){
   const writable=can('configuration:write');
   const multiActive=writable&&selectedPorts.size>=2;
   const viewToggle=`<div class="view-toggle" role="tablist" aria-label="Port view"><button type="button" role="tab" aria-selected="${portView==='faceplate'}" data-port-view="faceplate" class="view-toggle-btn ${portView==='faceplate'?'active':''}">Faceplate</button><button type="button" role="tab" aria-selected="${portView==='counters'}" data-port-view="counters" class="view-toggle-btn ${portView==='counters'?'active':''}">Counters table</button></div>`;
-  const faceplateBody=`<div class="switch-chassis"><div class="chassis-label"><b>${esc(state.switch.name)}</b><span>BRIDGE ${esc(state.switch.base_mac)}</span></div><div class="port-grid">${ports.map(port=>{
+  const renderPort=(port:Port)=>{
     const isMulti=selectedPorts.has(port.id);
     const isSelected=multiActive?isMulti:selected===port.id;
     const attachedEps=port.attachments.map(id=>state.endpoints[id]).filter(Boolean);
@@ -312,7 +361,14 @@ function overview(ports:Port[],eps:Endpoint[],up:number){
         ? `Port ${String(port.bridge_port).padStart(2,'0')} · ${attachedEps.map(e=>e.name).join(', ')}`
         : '';
     return `<button aria-label="Port ${port.bridge_port}, ${port.operational_up?'up':'down'}" ${tip?`title="${esc(tip)}"`:''} data-action="select-port" data-id="${port.id}" class="port ${port.operational_up?'up':''} ${port.forced_down?'fault':''} ${isSelected?'selected':''} ${isMulti&&multiActive?'multi-selected':''}"><span class="port-number">${String(port.bridge_port).padStart(2,'0')}</span><div class="jack"><i></i><b></b></div>${portTag}</button>`;
-  }).join('')}</div>${ports.length?'':'<p class="muted">No ports configured. Add a port to connect endpoints.</p>'}<div class="chassis-foot"><span>● SYSTEM · ${state.paused?'Ⅱ PAUSED':'● RUNNING'}</span>${button('+ Add port','new-port','','quiet-btn')}</div></div>`;
+  };
+  // Rackmount vertical-first numbering: odd ports on top row, even ports directly below.
+  const portPairs:string[]=[];
+  for(let i=0;i<ports.length;i+=2){
+    const top=ports[i],bottom=ports[i+1];
+    portPairs.push(`<div class="port-pair">${renderPort(top)}${bottom?renderPort(bottom):'<div class="port-slot-empty" aria-hidden="true"></div>'}</div>`);
+  }
+  const faceplateBody=`<div class="switch-chassis"><div class="chassis-label"><b>${esc(state.switch.name)}</b><span>BRIDGE ${esc(state.switch.base_mac)}</span></div><div class="port-grid">${portPairs.join('')}</div>${ports.length?'':'<p class="muted">No ports configured. Add a port to connect endpoints.</p>'}<div class="chassis-foot"><span>● SYSTEM · ${state.paused?'Ⅱ PAUSED':'● RUNNING'}</span>${button('+ Add port','new-port','','quiet-btn')}</div></div>`;
   const countersBody=ports.length?`${countersTableBody(ports)}<div class="counters-foot">${button('+ Add port','new-port','','quiet-btn')}</div>`:`<div class="detail-body"><p class="muted">No ports configured. Add a port to connect endpoints.</p>${button('+ Add port','new-port','','quiet-btn')}</div>`;
   const sidePanel=multiActive?multiPortDetails(ports):(p?portDetails(p):'');
   const recentCard=`<section class="card recent-activity-card" aria-label="Recent activity"><div class="card-head compact"><h2>Recent activity</h2>${button('View history →','nav','events','text-button')}</div>${events.length?eventTable(events.slice(-4).reverse()):blank('No recent activity','Attach an endpoint to generate switch events.')}</section>`;
@@ -395,7 +451,13 @@ function topologyView(){
   <section id="topology-lldp" class="card"><div class="card-head"><div><h2>LLDP neighbors · ${esc(state.switch.name)} <span class="count">${neighbors.length}</span></h2></div></div>${neighbors.length?`<div class="table-wrap"><table><thead><tr><th>Local port</th><th>Remote system</th><th>Remote port</th><th>Remote chassis MAC</th><th>Remote management IP</th></tr></thead><tbody>${neighbors.map(n=>`<tr><td><b>${esc(n.local_port_name)}</b><small>bridgePort ${n.local_bridge_port}</small></td><td><b>${esc(n.sys_name)}</b><small>${esc(n.sys_descr)}</small></td><td>${esc(n.port_name)}<small>${esc(n.port_desc)}</small></td><td><code>${esc(n.chassis_mac)}</code></td><td><code>${esc(n.management_ip??'—')}</code></td></tr>`).join('')}</tbody></table></div>`:'<div class="detail-body"><p class="muted">No active LLDP neighbors.</p></div>'}</section>
   </div>`;
 }
-function responseAttributes(response:AccessResponse|null){if(!response)return '';return `<p>RADIUS response: ${esc(response.nas_code===2?'Access-Accept':response.nas_code===3?'Access-Reject':String(response.nas_code))}</p><dl class="facts">${response.attributes.map((a:any)=>`<div><dt>${esc(a.name)}</dt><dd>${a.status==='present'?esc(a.value):esc(a.status)}</dd></div>`).join('')}${response.omitted.map((a:any)=>`<div><dt>${esc(a.name)}</dt><dd>Present × ${esc(a.count)}; value omitted</dd></div>`).join('')}</dl>`;}
+function responseAttributes(response:AccessResponse|null){
+  if(!response)return '';
+  const shown=response.attributes.filter((a:any)=>a.status!=='absent');
+  const entries=shown.map((a:any)=>`<div><dt>${esc(a.name)}</dt><dd>${a.status==='present'?esc(a.value):esc(a.status)}</dd></div>`).join('')
+    +response.omitted.map((a:any)=>`<div><dt>${esc(a.name)}</dt><dd>Present × ${esc(a.count)}; value omitted</dd></div>`).join('');
+  return `<p>RADIUS response: ${esc(response.nas_code===2?'Access-Accept':response.nas_code===3?'Access-Reject':String(response.nas_code))}</p>${entries?`<dl class="facts">${entries}</dl>`:'<p class="muted">No attributes returned.</p>'}`;
+}
 function authenticationHistory(p:Port,mac:string,portEvents:HistoryEvent[]){const rows=portEvents.filter(e=>!e.mac||e.mac===mac).slice(-20).reverse();return `<details id="auth-history-${esc(p.id)}-${esc(mac)}"><summary id="auth-history-toggle-${esc(p.id)}-${esc(mac)}">Authentication history (${rows.length} events)</summary>${eventTable(rows,`client-${p.id}-${mac}`)}</details>`;}
 const accessControlLabel=(value:string)=>({'force-authorized':'Force authorized',auto:'Auto (authentication required)','force-unauthorized':'Force unauthorized'} as Record<string,string>)[value]??value;
 const hostModeLabel=(value:string)=>({'single-host':'Single-host','multi-host':'Multi-host','multi-auth':'Multi-auth'} as Record<string,string>)[value]??value;
@@ -1467,7 +1529,7 @@ function addSwitch(){
   const hasAccess=curSw?.has_snmp_access??(Object.keys(state.credentials).length>0||!!state.switch.identity.sys_object_id);
   const hasRadius=curSw?.has_radius_settings??(state.radius.servers.length>0||state.radius.accounting.enabled||state.radius.accounting.targets.length>0||state.radius.dynamic_authorization.enabled||state.radius.dynamic_authorization.senders.length>0);
   const copyChecks=can('security:write')?`${check(`Copy SNMP access from ${esc(state.switch.name)}`,'copy_access',hasAccess)}${check(`Copy RADIUS settings from ${esc(state.switch.name)}`,'copy_radius',hasRadius)}`:'';
-  form('Add virtual switch',`<div class="form-grid">${input('Switch name','name',`Switch ${nextNum}`,'text','required maxlength="255"')}${input('Switch ID','id','','text','maxlength="64" placeholder="Auto (e.g. sw-2)"')}${input('Initial ports','port_count',8,'number','min="0" max="256" required')}${input('Base MAC','base_mac','','text','placeholder="Auto unique MAC"')}${input('Management IP','management_ip','','text','placeholder="e.g. 10.0.1.12"')}${input('SNMP listen IP','snmp_host','','text','placeholder="Defaults to management IP"')}${state.fixed_ports.snmp?`<div class="kv"><span>SNMP UDP port</span><code>${state.fixed_ports.snmp}</code></div>`:input('SNMP UDP port','snmp_port',161,'number','min="1" max="65535"')}${input('sysObjectID','sys_object_id','','text','placeholder="e.g. 1.3.6.1.4.1.x.y"')}</div><div class="checks">${check('Enable LLDP','lldp_enabled',true)}${check('Enable SNMP listener','snmp_enabled',false)}${copyChecks}</div><p class="hint">Host-network mode: assign distinct host IPs to share UDP 161.</p>`,async (f,commit)=>{
+  form('Add virtual switch',`<div class="form-grid">${input('Switch name','name',`Switch ${nextNum}`,'text','required maxlength="255"')}${input('Switch ID','id','','text','maxlength="64" placeholder="Auto (e.g. sw-2)"')}${input('Initial ports','port_count',8,'number','min="0" max="256" required')}${input('Base MAC','base_mac','','text','placeholder="Auto unique MAC"')}${input('Management IP','management_ip','','text','placeholder="e.g. 10.0.1.12"')}${input('SNMP listen IP','snmp_host','','text','placeholder="Defaults to management IP"')}${state.fixed_ports.snmp?`<div class="kv"><span>SNMP UDP port</span><code>${state.fixed_ports.snmp}</code></div>`:input('SNMP UDP port','snmp_port',161,'number','min="1" max="65535"')}${input('sysObjectID','sys_object_id','','text','placeholder="e.g. 1.3.6.1.4.1.x.y"')}</div><div class="checks">${check('Enable LLDP','lldp_enabled',true)}${check('Enable SNMP listener','snmp_enabled',false)}${copyChecks}</div><p class="hint">Host-network mode: assign distinct host IPs to share UDP 161.</p>`,async f=>{
     const d=data(f),body:any={name:d.name,port_count:Number(d.port_count),lldp_enabled:!!d.lldp_enabled,snmp_enabled:!!d.snmp_enabled};
     if(String(d.id).trim())body.id=String(d.id).trim();
     if(String(d.base_mac).trim())body.base_mac=String(d.base_mac).trim();
@@ -1477,8 +1539,9 @@ function addSwitch(){
     if(String(d.sys_object_id).trim())body.sys_object_id=String(d.sys_object_id).trim();
     if(d.copy_access)body.copy_snmp_access_from=activeSwitch;
     if(d.copy_radius)body.copy_radius_settings_from=activeSwitch;
-    const result=await commit('/switches','POST',body,primaryRevision());
-    if(result?.id){activeSwitch=result.id;selected='';}
+    const result=await api('/switches','POST',{...body,expected_configuration_revision:primaryRevision()});
+    if(result?.id){activeSwitch=result.id;selected='';lastClickedPort='';selectedPorts.clear();}
+    await refresh();
     return `Added switch ${body.name}`;
   },'Create switch',primaryRevision());
 }
@@ -1867,7 +1930,12 @@ function openDeletePort(id:string){
 function openDeleteSwitch(id:string){
   const sw=topology.switches.find(x=>x.id===id);
   if(!sw)return;
-  form(`Delete ${esc(sw.name)}`,`<p>Delete virtual switch <b>${esc(sw.name)}</b> (<code>${esc(sw.id)}</code>) permanently? Any links connected to it will be disconnected, attached endpoints will return to the shared library, and its SNMP listener will stop.</p>`,async (_f,commit)=>{await commit(`/switches/${encodeURIComponent(id)}`,'DELETE',{},primaryRevision());if(activeSwitch===id){activeSwitch='default';selected='';lastClickedPort='';selectedPorts.clear();}return 'Switch deleted';},'Delete switch',primaryRevision());
+  form(`Delete ${esc(sw.name)}`,`<p>Delete virtual switch <b>${esc(sw.name)}</b> (<code>${esc(sw.id)}</code>) permanently? Any links connected to it will be disconnected, attached endpoints will return to the shared library, and its SNMP listener will stop.</p>`,async ()=>{
+    await api(`/switches/${encodeURIComponent(id)}`,'DELETE',{expected_configuration_revision:primaryRevision()});
+    if(activeSwitch===id){activeSwitch='default';selected='';lastClickedPort='';selectedPorts.clear();}
+    await refresh();
+    return 'Switch deleted';
+  },'Delete switch',primaryRevision());
 }
 function openRebootSwitch(id:string){
   const sw=topology.switches.find(x=>x.id===id);
@@ -2061,7 +2129,7 @@ function endPointer(){
   clearTimeout(pointerReleaseTimer);
   pointerReleaseTimer=window.setTimeout(()=>{
     pointerReleaseTimer=undefined;pointerState='idle';
-    if(deferredRender){deferredRender=false;render('poll');}
+    if(deferredRender){deferredRender=false;render('async');}
   },0);
 }
 app.addEventListener('pointerdown',beginPointer);
@@ -2076,6 +2144,9 @@ void authenticate().catch(e=>toast(e.message,true));
 // Applied switch settings are lost on restart unless saved; warn before leaving with them unsaved.
 addEventListener('beforeunload',e=>{if(ready&&state?.configuration_status?.unsaved&&can('configuration:write')){e.preventDefault();e.returnValue='';}});
 let polling=false;
+setInterval(()=>{
+  if(ready&&state)patchLiveMetrics();
+},250);
 setInterval(()=>{
   if(!ready||polling)return;polling=true;
   void (async()=>{

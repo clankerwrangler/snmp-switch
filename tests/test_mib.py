@@ -658,3 +658,110 @@ def test_dot1d_stp_standalone_link_speed_and_out_counters(engine):
     assert int(m2.get(f"1.3.6.1.2.1.31.1.1.1.11.{p1.if_index}")[1]) == 2**32 + 7
     assert int(m2.get(f"1.3.6.1.2.1.17.2.15.1.3.{p1.bridge_port}")[1]) == 5  # forwarding
     assert int(m2.get(f"1.3.6.1.2.1.17.2.15.1.5.{p1.bridge_port}")[1]) == 2000
+
+
+async def test_snmp_projection_cache_survives_idle_ticks_and_tracks_live_pae_and_mutations(store):
+    from switchlab.access_state import AccessSession
+    from switchlab.mib import PAE_SESSION_TIME
+    from switchlab.radius import Authorization
+    from switchlab.snmp import SnmpAdapter
+
+    cfg = initial_configuration(24)
+    cfg.paused = False
+    e = Engine(cfg, store)
+    adapter = SnmpAdapter(e, store)
+    includes = cfg.views["all"].includes
+
+    # First projection populates the shared cache; full walk loads tables and current(0).
+    s0 = e.state
+    p0 = adapter._projection(s0, includes)
+    walked0, cursor = 0, (1, 0)
+    while True:
+        name, val = p0.next(cursor)
+        if val.tagSet == rfc1905.endOfMibView.tagSet:
+            break
+        walked0 += 1
+        cursor = name
+    assert walked0 > 500
+    assert p0._shared.current0 is not None
+    shared0 = p0._shared
+
+    # Idle 100ms automatic clock ticks publish shallow Runtime copies with identical
+    # revision/epoch/uptime_epoch — _projection_cache MUST stay warm across them!
+    for _ in range(10):
+        await e.execute("advance", {"duration_ms": 100, "automatic": True})
+    s1 = e.state
+    assert s1 is not s0
+    assert (s1.revision, s1.epoch, s1.uptime_epoch) == (s0.revision, s0.epoch, s0.uptime_epoch)
+    assert s1.sim_ms == s0.sim_ms + 1000
+    p1 = adapter._projection(s1, includes)
+    assert p1._shared is shared0
+    assert p1.current(0) is p0.current(0)
+
+    # Repeated full walks interleaved with idle 100ms ticks must never rebuild _shared.
+    walk_times = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        cursor = (1, 0)
+        count = 0
+        step = 0
+        while True:
+            if step % 8 == 0:
+                await e.execute("advance", {"duration_ms": 100, "automatic": True})
+            proj = adapter._projection(e.state, includes)
+            assert proj._shared is shared0
+            for _ in range(40):
+                name, val = proj.next(cursor)
+                if val.tagSet == rfc1905.endOfMibView.tagSet:
+                    break
+                count += 1
+                cursor = name
+            if val.tagSet == rfc1905.endOfMibView.tagSet:
+                break
+            step += 1
+        walk_times.append(time.perf_counter() - t0)
+        assert count == walked0
+    assert max(walk_times) < 0.25, f"Cached walks unexpectedly slow: {walk_times}"
+
+    # Real config change invalidates immediately.
+    pid = next(iter(e.state.cfg.ports))
+    if_index = e.state.cfg.ports[pid].if_index
+    await e.execute("port-edit", {"id": pid, "patch": {"alias": "Cache invalidated", "authentication": {"control": "auto", "host_mode": "single-host"}}})
+    p2 = adapter._projection(e.state, includes)
+    assert p2._shared is not shared0
+    assert p2.get(oid("1.3.6.1.2.1.31.1.1.1.18") + (if_index,))[1].asOctets() == b"Cache invalidated"
+
+    # Active 802.1X PAE session time (dot1xAuthSessionTime) still advances live across
+    # idle ticks while _shared remains warm (both via materialize() and .values).
+    policy = Authorization(vid=1, source="radius")
+    mac = "02:00:00:00:00:aa"
+    e.state.radius_sessions[(pid, mac)] = AccessSession("sess-live-1", pid, mac, "dot1x", policy, e.state.sim_ms)
+    # Bump revision once to simulate the session-install commit.
+    e.state.revision += 1
+    pae_oid = PAE_SESSION_TIME + (if_index,)
+    p_pae0 = adapter._projection(e.state, includes)
+    shared_pae = p_pae0._shared
+    assert int(p_pae0.get(pae_oid)[1]) == 0
+    assert p_pae0.values[pae_oid][1] == 0
+
+    for _ in range(5):
+        await e.execute("advance", {"duration_ms": 100, "automatic": True})
+    p_pae1 = adapter._projection(e.state, includes)
+    assert p_pae1._shared is shared_pae
+    assert int(p_pae1.get(pae_oid)[1]) == 50  # 500ms = 50 centiseconds (TimeTicks)
+    assert p_pae1.values[pae_oid][1] == 50
+
+    # FDB learn / traffic change on an automatic tick invalidates cache immediately.
+    await e.execute("port-edit", {"id": pid, "patch": {"authentication": {"control": "force-authorized"}}})
+    await endpoint(e)
+    shared_before_learn = adapter._projection(e.state, includes)._shared
+    await e.execute("advance", {"duration_ms": 1000, "automatic": True})
+    p_after_learn = adapter._projection(e.state, includes)
+    assert p_after_learn._shared is not shared_before_learn
+    assert int(p_after_learn.get(oid("1.3.6.1.2.1.17.7.1.2.2.1.2.1001.2.0.0.0.0.16"))[1]) == 1
+
+    # Reboot invalidates cache immediately (epoch & revision change).
+    shared_before_reboot = p_after_learn._shared
+    await e.execute("reboot")
+    assert adapter._projection(e.state, includes)._shared is not shared_before_reboot
+    adapter.close()

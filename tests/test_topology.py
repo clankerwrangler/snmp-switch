@@ -798,7 +798,10 @@ def test_shared_lab_library_cross_switch_sync_move_delete_and_legacy_migration(t
         store3.close()
 
 
-def test_copy_radius_and_snmp_settings_on_create_and_existing_switches(store):
+def test_copy_radius_and_snmp_settings_on_create_and_existing_switches(store, monkeypatch):
+    # Test native/host-mode default IP inheritance explicitly (Docker test stage sets 0.0.0.0).
+    monkeypatch.delenv("SWITCHLAB_SNMP_DEFAULT_HOST", raising=False)
+    monkeypatch.delenv("SWITCHLAB_COA_DEFAULT_HOST", raising=False)
     cfg = initial_configuration(4)
     cfg.paused = True
     cfg.switch.name = "Core-1"
@@ -882,6 +885,20 @@ def test_copy_radius_and_snmp_settings_on_create_and_existing_switches(store):
         assert len(s3["radius"]["servers"]) == 1 and s3["radius"]["servers"][0]["label"] == "NPS-1"
         assert s3["radius"]["dynamic_authorization"]["port"] == 13799  # preserved SW3's own CoA port!
         assert s3["radius"]["dynamic_authorization"]["enabled"] is True
+
+        # 3. Docker bridge env (0.0.0.0 defaults) must preserve 0.0.0.0 on copied CoA settings.
+        monkeypatch.setenv("SWITCHLAB_SNMP_DEFAULT_HOST", "0.0.0.0")
+        monkeypatch.setenv("SWITCHLAB_COA_DEFAULT_HOST", "0.0.0.0")
+        r4 = change(c, "/switches", {
+            "id": "sw-4", "name": "Edge-4", "port_count": 4,
+            "management_ip": "192.0.2.40", "snmp_port": 1164,
+            "copy_snmp_access_from": "default", "copy_radius_settings_from": "default",
+        })
+        assert r4.status_code == 200, r4.text
+        s4 = c.get("/api/v1/switches/sw-4").json()
+        assert s4["snmp"]["host"] == "0.0.0.0"
+        assert s4["radius"]["dynamic_authorization"]["host"] == "0.0.0.0"
+        assert s4["radius"]["dynamic_authorization"]["enabled"] is True
 
 
 def test_randomized_non_overlapping_switch_macs_and_port_macs(store):
