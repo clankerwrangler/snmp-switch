@@ -476,28 +476,39 @@ function portDetails(p:Port){
 function topologyDiagram(){
   const sws=topology.switches,links=topology.links;
   if(!sws.length)return '';
-  const W=760,H=300,cx=W/2,cy=H/2;
+  const W=860,H=310,cx=W/2,cy=H/2;
   const pos=new Map<string,{x:number;y:number}>();
   if(sws.length===1){pos.set(sws[0].id,{x:cx,y:cy});}
-  else if(sws.length===2){pos.set(sws[0].id,{x:185,y:cy});pos.set(sws[1].id,{x:575,y:cy});}
+  else if(sws.length===2){pos.set(sws[0].id,{x:148,y:cy});pos.set(sws[1].id,{x:W-148,y:cy});}
   else{
-    const rx=240,ry=102;
+    const rx=290,ry=104;
     sws.forEach((sw,i)=>{const a=-Math.PI/2+(2*Math.PI*i)/sws.length;pos.set(sw.id,{x:Math.round(cx+rx*Math.cos(a)),y:Math.round(cy+ry*Math.sin(a))});});
   }
   const pairCount=new Map<string,number>();
-  const linkSvg=links.map(l=>{
+  const linkPathParts:string[]=[];
+  const linkLabelParts:string[]=[];
+  for(const l of links){
     const pa=pos.get(l.a_switch_id),pb=pos.get(l.b_switch_id);
-    if(!pa||!pb)return '';
+    if(!pa||!pb)continue;
     const key=[l.a_switch_id,l.b_switch_id].sort().join('\0');
     const idx=pairCount.get(key)??0;pairCount.set(key,idx+1);
     const dx=pb.x-pa.x,dy=pb.y-pa.y,len=Math.hypot(dx,dy)||1;
-    const offset=idx===0?0:(idx%2===1?1:-1)*Math.ceil(idx/2)*28;
-    const mx=(pa.x+pb.x)/2+(-dy/len)*offset,my=(pa.y+pb.y)/2+(dx/len)*offset;
+    const offset=idx===0?0:(idx%2===1?1:-1)*Math.ceil(idx/2)*34;
+    const mx=Math.round((pa.x+pb.x)/2+(-dy/len)*offset),my=Math.round((pa.y+pb.y)/2+(dx/len)*offset);
     const color=l.stp_state==='forwarding'?(l.vlan_warning?'#c28e2c':'#5c8d3e'):l.stp_state==='blocking'?'#c28e2c':'#b5beb0';
     const dash=l.stp_state==='forwarding'?'':'stroke-dasharray="6 4"';
-    const tag=`${l.a_port_name} ↔ ${l.b_port_name}${l.stp_state==='blocking'?' (BLK)':l.stp_state==='down'?' (DOWN)':l.vlan_warning?` (${l.vlan_warning.summary})`:''}`;
-    return `<path d="M ${pa.x} ${pa.y} Q ${mx} ${my} ${pb.x} ${pb.y}" fill="none" stroke="${color}" stroke-width="2.5" ${dash}/><text x="${mx}" y="${my-6}" text-anchor="middle" class="topo-edge-label ${l.vlan_warning?'topo-edge-warn':''}">${esc(tag)}</text>`;
-  }).join('');
+    const tag=`${l.a_port_name} ↔ ${l.b_port_name}${l.stp_state==='blocking'?' (BLK)':l.stp_state==='down'?' (DOWN)':''}`;
+    linkPathParts.push(`<path d="M ${pa.x} ${pa.y} Q ${mx} ${my} ${pb.x} ${pb.y}" fill="none" stroke="${color}" stroke-width="2.5" ${dash}/>`);
+    let labelGroup=`<text x="${mx}" y="${my-8}" text-anchor="middle" class="topo-edge-label">${esc(tag)}</text>`;
+    if(l.vlan_warning){
+      const warnText=l.vlan_warning.summary;
+      const pillW=Math.max(84,Math.min(220,Math.ceil(warnText.length*5.8)+18));
+      const pillX=Math.max(6,Math.min(W-pillW-6,Math.round(mx-pillW/2)));
+      const pillY=Math.min(H-22,my+6);
+      labelGroup+=`<g class="topo-edge-warn-group"><rect x="${pillX}" y="${pillY}" width="${pillW}" height="18" rx="9" class="topo-edge-warn-pill"/><text x="${pillX+Math.round(pillW/2)}" y="${pillY+12}" text-anchor="middle" class="topo-edge-warn">${esc(warnText)}</text></g>`;
+    }
+    linkLabelParts.push(labelGroup);
+  }
   const nodeSvg=sws.map(sw=>{
     const p=pos.get(sw.id)!;
     const active=sw.id===activeSwitch;
@@ -513,7 +524,7 @@ function topologyDiagram(){
     const boxY=Math.round(p.y-30);
     return `<g class="topo-node" data-switch-id="${esc(sw.id)}" transform="translate(${boxX},${boxY})"><rect width="${nodeW}" height="60" rx="8" fill="${off?'#f3f5f2':active?'#edf5e4':'#ffffff'}" stroke="${off?'#b9c1b6':active?'#5c8d3e':'#cfd8c8'}" stroke-width="${active?2.2:1.2}" ${off?'stroke-dasharray="5 3"':''}/><circle cx="15" cy="20" r="4.5" fill="${dot}"/><text x="27" y="24" class="topo-node-name">${esc(displayName)}</text><text x="14" y="42" class="topo-node-meta">${esc(meta)}</text></g>`;
   }).join('');
-  return `<div class="topology-map-wrap"><svg class="topology-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Virtual switch topology graph">${linkSvg}${nodeSvg}</svg></div>`;
+  return `<div class="topology-map-wrap"><svg class="topology-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Virtual switch topology graph">${linkPathParts.join('')}${nodeSvg}${linkLabelParts.join('')}</svg></div>`;
 }
 function topologyView(){
   const sws=topology.switches,links=topology.links;
