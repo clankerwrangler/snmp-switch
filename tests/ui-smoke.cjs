@@ -1440,7 +1440,7 @@ const path = require('node:path');
   const inventoryBounds=await page.locator('.port-card button[data-action=new-port],.port-heading button').evaluateAll(controls=>controls.map(control=>{const box=control.getBoundingClientRect();return {x:box.x,width:box.width,height:box.height,visible:getComputedStyle(control).visibility==='visible'};}));
   console.log('Port inventory mobile bounds:',JSON.stringify(inventoryBounds));
   if(inventoryBounds.some(box=>!box.visible||box.width<=0||box.height<=0||box.x<0||box.x+box.width>390))console.log('Port inventory layout:',await page.evaluate(()=>({innerWidth,scrollX,scrollWidth:document.documentElement.scrollWidth,rects:[...document.querySelectorAll('.sidebar,main,.port-heading')].map(el=>({selector:el.className||el.tagName,rect:el.getBoundingClientRect().toJSON()}))})));
-  assert.equal(inventoryBounds.length,2);for(const box of inventoryBounds)assert.ok(box.visible&&box.width>0&&box.height>0&&box.x>=0&&box.x+box.width<=390);
+  assert.equal(inventoryBounds.length,4);for(const box of inventoryBounds)assert.ok(box.visible&&box.width>0&&box.height>0&&box.x>=0&&box.x+box.width<=390);
   await screenshot('port-inventory-mobile.png');await page.setViewportSize({width:1440,height:1100});
   await page.locator('nav button[data-id=radius]').click();
   console.log('Port inventory browser passed: canceled/stale confirmations, create-and-select, physical deletion/disconnection with copied profiles retained, recorded historical identity, zero-port Add/disabled Connect, fresh indexes, durable reboot and normal reconnection.');

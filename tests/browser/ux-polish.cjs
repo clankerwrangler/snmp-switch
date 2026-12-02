@@ -212,23 +212,37 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await dialog.waitFor({state: 'hidden'});
   await page.locator(`button[data-action=select-port][data-id="${targetPort.id}"]`).click();
 
-  // Inline quick Admin down / Admin up and Force link fault / Clear link fault toggles.
+  // Inline quick Admin down / Admin up and Force link fault / Clear link fault toggles folded into .port-heading.
+  assert.equal(await page.locator('.port-detail:not(.multi-port-detail) .port-quick-bar').count(), 0, 'Single-port details must not render a separate .port-quick-bar row');
+  const headingBtnBoxes = await page.locator('.port-heading .actions button').evaluateAll(btns => btns.map(b => {
+    const r = b.getBoundingClientRect();
+    return {action: b.dataset.action, width: Math.round(r.width), height: Math.round(r.height)};
+  }));
+  assert.deepEqual(headingBtnBoxes.map(b => b.action), ['port-toggle-admin', 'port-toggle-fault', 'edit-port']);
+  for (const b of headingBtnBoxes) {
+    assert.equal(b.width, headingBtnBoxes[0].width, 'Port heading icon buttons must share uniform width');
+    assert.equal(b.height, headingBtnBoxes[0].height, 'Port heading icon buttons must share uniform height');
+  }
   const patchPort = async (selector, nextLabel) => {
     const resp = page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/ports/${targetPort.id}` && r.request().method() === 'PATCH');
     await page.locator(selector).click();
     assert.equal((await resp).status(), 200);
     await page.locator(`${selector}[aria-label="${nextLabel}"]`).waitFor();
   };
-  await patchPort('.port-quick-bar button[data-action=port-toggle-admin]', 'Admin up');
+  await patchPort('.port-heading button[data-action=port-toggle-admin]', 'Admin up');
   assert.equal((await state()).ports[targetPort.id].admin_up, false);
+  await page.locator('.port-heading .port-title-row').getByText('Admin down', {exact: true}).waitFor();
   await page.locator('#configuration-status.config-pill.unsaved').waitFor();
   await page.locator('#save-configuration.icon-btn-primary.save-highlight').waitFor();
-  await patchPort('.port-quick-bar button[data-action=port-toggle-admin]', 'Admin down');
+  await patchPort('.port-heading button[data-action=port-toggle-admin]', 'Admin down');
   assert.equal((await state()).ports[targetPort.id].admin_up, true);
-  await patchPort('.port-quick-bar button[data-action=port-toggle-fault]', 'Clear link fault');
+  assert.equal(await page.locator('.port-heading .port-title-row').getByText('Admin down', {exact: true}).count(), 0);
+  await patchPort('.port-heading button[data-action=port-toggle-fault]', 'Clear link fault');
   assert.equal((await state()).ports[targetPort.id].forced_down, true);
-  await patchPort('.port-quick-bar button[data-action=port-toggle-fault]', 'Force link fault');
+  await page.locator('.port-heading .port-title-row').getByText('Forced link fault', {exact: true}).waitFor();
+  await patchPort('.port-heading button[data-action=port-toggle-fault]', 'Force link fault');
   assert.equal((await state()).ports[targetPort.id].forced_down, false);
+  assert.equal(await page.locator('.port-heading .port-title-row').getByText('Forced link fault', {exact: true}).count(), 0);
 
   // Configure port: grouped sections, speed presets, visual 802.1Q matrix, conditional fields.
   await page.locator('.port-detail').getByRole('button', {name: 'Configure port', exact: true}).click();
