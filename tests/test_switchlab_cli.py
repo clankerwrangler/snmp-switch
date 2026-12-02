@@ -448,7 +448,7 @@ def test_interactive_configured_menu_actions(
         out = capsys.readouterr().out
         assert "Multi-switch (host)" in out
         assert "2) Rebuild" in out
-        assert "3) Update (git pull + rebuild)" in out
+        assert "3) Update (git pull + rebuild if updated)" in out
 
 
 def test_interactive_setup_zero_flag_host_and_bridge_fallthrough(
@@ -949,7 +949,7 @@ def test_interactive_menu_update_dispatch(
         (["git", "pull", "--ff-only"], tmp_path),
         ([sys.executable, str(SCRIPT_PATH.resolve()), "rebuild"], tmp_path),
     ]
-    assert "3) Update (git pull + rebuild)" in capsys.readouterr().out
+    assert "3) Update (git pull + rebuild if updated)" in capsys.readouterr().out
 
     _feed_inputs(monkeypatch, ["0"])
     rec_quit = Recorder()
@@ -967,7 +967,7 @@ def test_interactive_menu_update_dispatch(
     ]
     out = capsys.readouterr().out
     assert "2) Rebuild" in out
-    assert "3) Update (git pull + rebuild)" in out
+    assert "3) Update (git pull + rebuild if updated)" in out
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")

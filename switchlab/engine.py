@@ -508,7 +508,7 @@ class Runtime(AccessState):
 
 
 class Engine:
-    def __init__(self, cfg, store=None):
+    def __init__(self, cfg, store=None, *, initial_sim_ms: int = 0):
         self.store = store
         saved = None
         if store:
@@ -552,7 +552,7 @@ class Engine:
             if not self.state.accounting_policy_matches(record):
                 self.state.accounting_outbox.remove(record)
                 self.state.accounting_drop("configuration-change", record_id=record["id"])
-        self.state.reset_operational(reboot=True, announce=False)
+        self.state.reset_operational(reboot=True, announce=False, sim_ms=initial_sim_ms)
         if self.state.cfg.switch.powered_on:
             self.state.event("boot")
             self.state.queue_accounting(7)

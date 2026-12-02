@@ -415,5 +415,82 @@ module.exports = async function csrChecks({page, screenshot}) {
   await dialog.locator('.dialog-head .close').click();
   await dialog.waitFor({state: 'hidden'});
   await page.setViewportSize({width: 1440, height: 1100});
-  console.log('CSR browser checks passed: file-label autofill, Endpoint->Supplicant->CSR->Cert lifecycle, Machine/User/Custom presets, cross-field Domain sync & localStorage persistence, optional server_name, certless & pending-CSR templates/profiles, DER & PEM chain import, mismatch 422, zero private-key leakage, mobile fit & modal header clearance.');
+
+  // Verify RADIUS CA certs, Client CSRs, and Supplicant templates remain visible and editable at 0 switches.
+  let atZeroSwitches = false;
+  const zeroSwitchPolls = [];
+  const onResp = r => {
+    if (!atZeroSwitches) return;
+    const p = new URL(r.url()).pathname;
+    if (p === '/api/v1/state' || p === '/api/v1/events') zeroSwitchPolls.push(`${r.request().method()} ${p}`);
+  };
+  page.on('response', onResp);
+  try {
+    await page.locator('nav button[data-id=topology]').click();
+    await page.getByRole('heading', {name: 'Topology', exact: true, level: 1}).waitFor();
+    while (true) {
+      const manageBtns = page.locator('#topology-switches button[data-action=manage-switch]');
+      if (await manageBtns.count() === 0) break;
+      await manageBtns.first().click();
+      await dialog.locator('#sw-manage-delete').click();
+      await dialog.getByRole('button', {name: 'Delete switch', exact: true}).click();
+      await dialog.waitFor({state: 'hidden'});
+    }
+    atZeroSwitches = true;
+    await page.locator('#topology-switches').getByText('No virtual switches yet').waitFor();
+
+    // Navigate to RADIUS at 0 switches and create a Client CSR, a CA cert, and a Supplicant template.
+    await page.locator('nav button[data-id=radius]').click();
+    await page.locator('.radius-empty-notice').getByText('No virtual switches yet').waitFor();
+    assert.equal(await page.locator('#radius-access').count(), 0);
+    const caCard = page.locator('#radius-ca-materials');
+    const tplCard = page.locator('#radius-templates');
+
+    // Generate a Client CSR at 0 switches -> immediately visible in #radius-client-materials.
+    await clientCard.getByRole('button', {name: 'Generate CSR', exact: true}).click();
+    await dialog.getByRole('heading', {name: 'Generate CSR', exact: true}).waitFor();
+    await dialog.locator('[name=csr_profile]').selectOption('custom');
+    await dialog.getByLabel('Label', {exact: true}).fill('zero-sw-client');
+    await dialog.getByLabel('Common Name (CN)', {exact: true}).fill('zero-sw-client.lab.example');
+    await dialog.locator('[name=key_type]').selectOption('ec256');
+    await dialog.getByRole('button', {name: 'Generate CSR', exact: true}).click();
+    await dialog.getByRole('heading', {name: 'CSR ready · zero-sw-client', exact: true}).waitFor();
+    await dialog.getByRole('button', {name: 'Done', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+    await clientCard.locator('.setting-row').filter({hasText: 'zero-sw-client'}).getByText('CSR pending').waitFor();
+
+    // Add a Trusted CA cert at 0 switches -> immediately visible in #radius-ca-materials.
+    await caCard.getByRole('button', {name: 'Add CA certificate', exact: true}).click();
+    await dialog.getByLabel('Label', {exact: true}).fill('Zero-Switch-CA');
+    await dialog.locator('[name=certificate_input]').selectOption('paste');
+    await dialog.locator('textarea[name=certificate]').fill(caCertPem);
+    await dialog.getByRole('button', {name: 'Save changes', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+    await caCard.locator('.setting-row').filter({hasText: 'Zero-Switch-CA'}).waitFor();
+
+    // Create a Supplicant template at 0 switches referencing both -> immediately visible in #radius-templates.
+    await tplCard.getByRole('button', {name: 'Add supplicant template', exact: true}).click();
+    await dialog.getByLabel('Template label', {exact: true}).fill('Zero-Switch-Template');
+    await dialog.getByLabel('EAP identity', {exact: true}).fill('host/zero-sw-client.lab.example');
+    await dialog.locator('[name=trust_id]').selectOption({label: 'Zero-Switch-CA'});
+    await dialog.locator('[name=client_identity_id]').selectOption({label: 'zero-sw-client (CSR pending)'});
+    await dialog.getByRole('button', {name: 'Save changes', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+    await tplCard.locator('.setting-row').filter({hasText: 'Zero-Switch-Template'}).getByText('CSR pending').waitFor();
+    await screenshot('radius-zero-switches.png');
+
+    assert.deepEqual(zeroSwitchPolls, [], `Unexpected switch-scoped polls at 0 switches: ${JSON.stringify(zeroSwitchPolls)}`);
+
+    // Restore a switch directly from the 0-switch RADIUS banner.
+    atZeroSwitches = false;
+    await page.locator('.radius-empty-notice').getByRole('button', {name: 'Add switch', exact: true}).click();
+    await dialog.getByLabel('Switch name', {exact: true}).fill('Restored-SW1');
+    await dialog.getByRole('button', {name: 'Create switch', exact: true}).click();
+    await dialog.waitFor({state: 'hidden'});
+    await page.getByRole('heading', {name: 'Switch overview', exact: true}).waitFor();
+  } finally {
+    page.off('response', onResp);
+  }
+
+  console.log('CSR browser checks passed: file-label autofill, Endpoint->Supplicant->CSR->Cert lifecycle, Machine/User/Custom presets, cross-field Domain sync & localStorage persistence, optional server_name, certless & pending-CSR templates/profiles, DER & PEM chain import, mismatch 422, zero private-key leakage, 0-switch RADIUS CSR/CA/template visibility, mobile fit & modal header clearance.');
 };

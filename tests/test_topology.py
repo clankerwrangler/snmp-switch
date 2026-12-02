@@ -1464,6 +1464,10 @@ def test_add_switch_from_zero_inherits_lab_clock_and_catalog(store):
         assert ep_id in st["endpoints"]
         assert ca_id in st["radius"]["materials"]
         assert tpl_id in st["radius"]["templates"]
+        # Boot event on the newly added switch must record the current lab clock, not 00:00:00.
+        boot_events = [e for e in c.get(f"/api/v1/events?switch_id={new_sid}").json()["events"] if e["kind"] == "boot"]
+        assert len(boot_events) == 1
+        assert boot_events[0]["simulation_ms"] == 5000
 
         # Attach existing lab endpoint right away and advance clock -> FDB learns it!
         p0 = next(iter(st["ports"]))

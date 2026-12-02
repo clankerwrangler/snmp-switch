@@ -1318,8 +1318,7 @@ class Topology:
         cfg = Configuration.model_validate(cfg.model_dump(mode="json"))
 
         scoped = self.store.scoped(sid)
-        eng = Engine(cfg, scoped)
-        eng.state.sim_ms = self.sim_ms
+        eng = Engine(cfg, scoped, initial_sim_ms=self.sim_ms)
         adapter = SnmpAdapter(eng, scoped, io_lock=self.io_lock)
         self._attach_engine_hooks(eng, adapter)
         self.switch_order.append(sid)

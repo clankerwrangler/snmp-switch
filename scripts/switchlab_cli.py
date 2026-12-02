@@ -982,7 +982,7 @@ def interactive_menu(repo_root: Path, runner: Runner) -> int:
         print("Switch Lab (not configured)")
         print("  1) Setup")
         print("  2) Start (defaults: 127.0.0.1:8000)")
-        print("  3) Update (git pull + rebuild)")
+        print("  3) Update (git pull + rebuild if updated)")
         print("  0) Quit")
         choice = prompt_line("Choice", "1")
         if choice == "1":
@@ -1002,7 +1002,7 @@ def interactive_menu(repo_root: Path, runner: Runner) -> int:
     print(f"Switch Lab — {mode} (http://{bind}:{http_port})")
     print("  1) Start")
     print("  2) Rebuild")
-    print("  3) Update (git pull + rebuild)")
+    print("  3) Update (git pull + rebuild if updated)")
     print("  4) Stop")
     print("  5) Logs")
     print("  6) Status")
