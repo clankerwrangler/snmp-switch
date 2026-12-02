@@ -503,10 +503,11 @@ async def test_unread_projection_cells_keep_the_captured_publication(engine):
 
 def test_same_published_state_samples_uptime_per_projection(engine, monkeypatch):
     state = engine.state
-    clock = [state.boot_start + 1]
+    monkeypatch.setattr(state, "boot_start", 1000.0)
+    clock = [1001.0]
     monkeypatch.setattr("switchlab.mib.time.monotonic", lambda: clock[0])
     early = Projection(state, ["1.3.6.1.2.1.1.3"])
-    clock[0] += 2
+    clock[0] = 1003.0
     later = Projection(state, ["1.3.6.1.2.1.1.3"])
     name = oid("1.3.6.1.2.1.1.3.0")
     assert early.state is later.state
