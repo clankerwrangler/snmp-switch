@@ -20,11 +20,10 @@ from starlette._utils import get_route_path
 from cryptography.fernet import Fernet
 from pydantic import Field, ValidationError, create_model, model_validator
 
-from .engine import CommandError, Engine
+from .engine import CommandError
 from .csr import generate_csr, validate_csr_parameters
-from .models import Configuration, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Identity, Link, Record, SnmpSettings, Source, StaticArpEntry, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip, initial_configuration, random_switch_base_mac
+from .models import Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Link, Port, Record, SnmpSettings, Source, StaticArpEntry, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip
 from .common import fixed_port, require
-from .snmp import SnmpAdapter
 from .storage import Store, StorageFault, RollbackFailed, CommitUncertain
 from .management import Management, RoutePermissions, ROLE_PERMISSIONS, ACTION_PERMISSIONS, PUBLIC_ROUTES, ViewerConflict, SessionCapacity
 from .topology import Topology
@@ -112,8 +111,6 @@ class ViewerWrite(Record):
 def patch_model(name, model, fields):
     return create_model(name, __base__=Revision, **{k: (model.model_fields[k].annotation | None, None) for k in fields})
 
-
-from .models import Port
 
 PortCreate = patch_model("PortCreate", Port, ["name", "speed", "mtu"])
 PortPatch = patch_model("PortPatch", Port, [k for k in Port.model_fields if k not in ("id", "bridge_port", "if_index")])
@@ -323,37 +320,12 @@ def create_app(store=None, configuration=None):
             database = os.environ.get("SWITCHLAB_DB", "data/switch.db")
             key = configuration_key(Path(os.environ.get("SWITCHLAB_KEY_FILE", "secrets/config.key")), Path(database))
             store = Store(database, key)
-        task = adapter = None
+        task = None
         try:
             app.state.management = Management(store)
-            saved = store.load()
-            cfg = saved or configuration or initial_configuration(int(os.environ.get("SWITCHLAB_PORT_COUNT", "24")))
-            if saved is None and configuration is None:
-                cfg.switch.base_mac = random_switch_base_mac()
-                cfg.snmp = SnmpSettings(host=os.environ.get("SWITCHLAB_SNMP_DEFAULT_HOST") or cfg.snmp.host)
-                # In a container a loopback listener cannot receive from a published port.
-                if coa_host := os.environ.get("SWITCHLAB_COA_DEFAULT_HOST"):
-                    dynamic = cfg.radius.dynamic_authorization
-                    cfg.radius.dynamic_authorization = type(dynamic).model_validate({**dynamic.model_dump(), "host": coa_host})
-            if getattr(store, "startup_warning", None):
-                app.state.startup_warning = store.startup_warning
-            # An explicit overlay applies only to a fresh database, never to upgrades.
-            overlay = os.environ.get("SWITCHLAB_CONFIG")
-            if overlay and saved is None:
-                raw = json.loads(Path(overlay).read_text())
-                merged = cfg.model_dump(mode="json")
-                if "identity" in raw:
-                    merged["switch"]["identity"].update(raw["identity"])
-                if "snmp" in raw:
-                    merged["snmp"].update(raw["snmp"])
-                try:
-                    cfg = Configuration.model_validate(merged)
-                except ValidationError:
-                    # Repairable identity/setup failure must not make the UI unavailable.
-                    app.state.startup_warning = "Invalid startup configuration; SNMP remains disabled. Repair settings."
-            app.state.engine = Engine(cfg, store)
-            adapter = app.state.adapter = SnmpAdapter(app.state.engine, store)
-            app.state.topology = Topology(app.state.engine, adapter, store)
+            app.state.topology = Topology(store, initial_config=configuration)
+            if app.state.topology.startup_warning:
+                app.state.startup_warning = app.state.topology.startup_warning
             await app.state.topology.initialize_runtime()
             app.state.background_error = None
 
@@ -394,12 +366,7 @@ def create_app(store=None, configuration=None):
             if task is not None:
                 await step(stop_background)
             if hasattr(app.state, "topology"):
-                await app.state.topology.close_secondary(step)
-            if hasattr(app.state, "engine"):
-                await step(app.state.engine.dynamic.close)
-                await step(app.state.engine.close_radius)
-            if adapter is not None:
-                await step(adapter.close)
+                await app.state.topology.close_all(step)
             if hasattr(app.state, "management"):
                 await step(app.state.management.close)
             if owned:
@@ -432,7 +399,7 @@ def create_app(store=None, configuration=None):
     async def storage_error(request, exc):
         return JSONResponse({"detail": "Storage is faulted; this process serves its last confirmed snapshot. "
                              "Writes and trap sends require a successful restart from the saved database.",
-                             "storage_status": app.state.engine.storage_status()}, status_code=503)
+                             "storage_status": app.state.topology.storage_status()}, status_code=503)
 
     @app.exception_handler(CommandError)
     async def command_error(request, exc):
@@ -449,7 +416,7 @@ def create_app(store=None, configuration=None):
     async def security(request, call_next):
         path = get_route_path(request.scope)
         if path.startswith("/api/"):
-            if not hasattr(app.state, "engine"):
+            if not hasattr(app.state, "topology"):
                 return JSONResponse({"detail": "Initializing"}, 503)
             if request.method not in ("GET", "HEAD", "OPTIONS"):
                 try:
@@ -498,7 +465,7 @@ def create_app(store=None, configuration=None):
 
     @app.get("/healthz")
     async def health():
-        return {"ready": hasattr(app.state, "engine")}
+        return {"ready": hasattr(app.state, "topology")}
 
     @app.get("/api/v1/auth/status")
     async def auth_status(request: Request):
@@ -551,7 +518,7 @@ def create_app(store=None, configuration=None):
     @app.put("/api/v1/management/viewer")
     async def viewer_update(body: ViewerWrite, request: Request):
         hashed = await app.state.management.hash_password(body.password) if body.password is not None else None
-        async with app.state.adapter.io_lock:
+        async with app.state.topology.io_lock:
             enforce(request, "security:write")
             try:
                 result = store.configure_viewer(body.expected_generation, body.enabled, hashed)
@@ -564,6 +531,7 @@ def create_app(store=None, configuration=None):
         "switch-edit", "port-create", "port-delete", "port-edit", "port-bulk-edit",
         "vlan-create", "vlan-edit", "vlan-delete", "snmp-settings",
     })
+    _CLOCK_ACTIONS = frozenset({"pause", "resume", "advance", "advance-cancel"})
 
     def mutation(method, path, model, action, transform=None):
         permission = ACTION_PERMISSIONS[action]
@@ -574,34 +542,39 @@ def create_app(store=None, configuration=None):
             expected_config = data.pop("expected_configuration_revision", None)
             payload = transform(data, request.path_params) if transform else data
             topology = app.state.topology
-            switch_id = request.query_params.get("switch_id") or Topology.PRIMARY
+            switch_id = request.query_params.get("switch_id") or None
             # The gate, reconfiguration and all send paths share this boundary.
             async with topology.io_lock:
                 enforce(request, permission)
-                eng = topology.get_engine(switch_id)
-                adapter = topology.get_adapter(switch_id)
                 idem_key = request.headers.get("idempotency-key")
-                if action == "reboot":
-                    result = await topology.reboot_switch(switch_id, expected, idem_key, expected_config)
-                elif action == "shutdown":
-                    result = await topology.shutdown_switch(switch_id, expected, idem_key, expected_config)
-                elif action == "power-on":
-                    result = await topology.power_on_switch(switch_id, expected, idem_key, expected_config)
-                elif action in ("pause", "resume", "advance"):
-                    result = await topology.execute_clock(switch_id, action, payload, expected, idem_key, expected_config)
-                    await adapter._reconcile()
-                    await eng.dynamic.reconcile()
-                elif action == "import":
-                    result = await topology.import_scenario(payload, switch_id=switch_id, expected=expected, key=idem_key, expected_config=expected_config)
+                if action in _CLOCK_ACTIONS:
+                    result = await topology.execute_clock(action, payload, expected, idem_key, expected_config)
                     await topology.reconcile_all_adapters()
-                else:
+                elif action in Topology.CATALOG_ACTIONS:
+                    result = await topology.execute_catalog(action, payload, expected, idem_key, expected_config)
+                elif action == "import":
+                    result = await topology.import_scenario(payload, expected=expected, key=idem_key, expected_config=expected_config)
+                elif action == "detach":
                     result = await topology.execute_mutation(switch_id, action, payload, expected, idem_key, expected_config)
-                    if action in _TOPOLOGY_AFFECTING_ACTIONS:
-                        await topology.reconcile_topology()
-                    await adapter._reconcile()
-                    await eng.dynamic.reconcile()
+                else:
+                    sid = topology.resolve_switch_id(switch_id)
+                    eng = topology.engines[sid]
+                    adapter = topology.adapters[sid]
+                    if action == "reboot":
+                        result = await topology.reboot_switch(sid, expected, idem_key, expected_config)
+                    elif action == "shutdown":
+                        result = await topology.shutdown_switch(sid, expected, idem_key, expected_config)
+                    elif action == "power-on":
+                        result = await topology.power_on_switch(sid, expected, idem_key, expected_config)
+                    else:
+                        result = await topology.execute_mutation(sid, action, payload, expected, idem_key, expected_config)
+                        if action in _TOPOLOGY_AFFECTING_ACTIONS:
+                            await topology.reconcile_topology()
+                        await adapter._reconcile()
+                        await eng.dynamic.reconcile()
+                        topology._sync_revisions_from(eng)
             # Reconciliation may commit coldStart; return the current write revision.
-            response = {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+            response = {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
             if action == "advance" and response.get("advance", {}).get("status") == "waiting":
                 return JSONResponse(response, status_code=202)
             return response
@@ -627,8 +600,6 @@ def create_app(store=None, configuration=None):
     @app.post("/api/v1/radius/materials/csr", tags=["radius"])
     async def create_radius_material_csr(request: Request, body: RadiusMaterialCsrCreate):
         topology = app.state.topology
-        switch_id = request.query_params.get("switch_id") or Topology.PRIMARY
-        topology.get_engine(switch_id)
         params = validate_csr_parameters(
             common_name=body.common_name,
             key_type=body.key_type,
@@ -650,19 +621,14 @@ def create_app(store=None, configuration=None):
         }
         async with topology.io_lock:
             enforce(request, ACTION_PERMISSIONS["radius-material-csr"])
-            eng = topology.get_engine(switch_id)
-            adapter = topology.get_adapter(switch_id)
-            result = await topology.execute_mutation(
-                switch_id,
+            result = await topology.execute_catalog(
                 "radius-material-csr",
                 payload,
                 body.expected_revision,
                 request.headers.get("idempotency-key"),
                 body.expected_configuration_revision,
             )
-            await adapter._reconcile()
-            await eng.dynamic.reconcile()
-        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
     mutation("POST", "/radius/templates", RadiusTemplateWrite, "radius-template-save")
     mutation("DELETE", "/radius/templates/{id}", Revision, "radius-template-delete", lambda d,p: {"id":p["id"]})
     mutation("POST", "/endpoints/{id}/supplicant", SourceSupplicantWrite, "source-supplicant-save", lambda d,p: {"id":p["id"], **d})
@@ -704,11 +670,13 @@ def create_app(store=None, configuration=None):
 
     def _switch_state_response(switch_id: str | None = None):
         topology = app.state.topology
-        sid = switch_id or Topology.PRIMARY
-        eng = topology.get_engine(sid)
-        adapter = topology.get_adapter(sid)
+        sid = topology.resolve_switch_id(switch_id)
+        eng = topology.engines[sid]
+        adapter = topology.adapters[sid]
         return {**eng.snapshot(),
                 "switch_id": sid,
+                "revision": topology.revision,
+                "configuration_revision": topology.configuration_revision,
                 "snmp_status": adapter.status(),
                 "topology_summary": {"switch_count": len(topology.switch_order), "link_count": len(topology.links)},
                 # Container-side listener ports fixed by the image (null natively).
@@ -716,7 +684,7 @@ def create_app(store=None, configuration=None):
                 "warning": ("Storage is faulted (" + eng.storage_fault + "). Showing the last confirmed snapshot; "
                             "writes and trap sends require a successful restart from the saved database."
                             if eng.storage_fault else
-                            getattr(app.state, "startup_warning", None) or app.state.background_error)}
+                            getattr(app.state, "startup_warning", None) or topology.startup_warning or app.state.background_error)}
 
     route_permissions.add("GET", "/api/v1/state", "state:read")
     @app.get("/api/v1/state")
@@ -736,24 +704,18 @@ def create_app(store=None, configuration=None):
     route_permissions.add("GET", "/api/v1/topology", "state:read")
     @app.get("/api/v1/topology", tags=["topology"])
     async def topology_state():
-        return app.state.topology.topology_snapshot()
+        return app.state.topology.topology_snapshot(background_error=app.state.background_error)
 
     route_permissions.add("GET", "/api/v1/topology/export", "scenario:export")
     @app.get("/api/v1/topology/export", tags=["topology"])
     async def topology_export():
-        return app.state.topology.export_scenario(force_v2=True)
+        return app.state.topology.export_scenario()
 
     route_permissions.add("GET", "/api/v1/switches", "state:read")
     @app.get("/api/v1/switches", tags=["switches"])
     async def list_switches():
-        snap = app.state.topology.topology_snapshot()
+        snap = app.state.topology.topology_snapshot(background_error=app.state.background_error)
         return {"switches": snap["switches"]}
-
-    def _check_primary_revision(expected, expected_config):
-        primary = app.state.engine.state
-        require(expected is None or expected == primary.revision, "Stale state revision; reload and retry")
-        require(expected_config is None or expected_config == primary.configuration_revision,
-                "Configuration changed while editing; reload and retry")
 
     route_permissions.add("POST", "/api/v1/switches", "configuration:write")
     @app.post("/api/v1/switches", tags=["switches"])
@@ -766,10 +728,9 @@ def create_app(store=None, configuration=None):
             enforce(request, "configuration:write")
             if data.get("copy_snmp_access_from") is not None or data.get("copy_radius_settings_from") is not None:
                 enforce(request, "security:write")
-            _check_primary_revision(expected, expected_config)
+            topology.check_lab_revision(expected, expected_config)
             result = await topology.create_switch(data)
-        primary = app.state.engine.state
-        return {**result, "revision": primary.revision, "configuration_revision": primary.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("GET", "/api/v1/switches/{id}", "state:read")
     @app.get("/api/v1/switches/{id}", tags=["switches"])
@@ -782,10 +743,9 @@ def create_app(store=None, configuration=None):
         topology = app.state.topology
         async with topology.io_lock:
             enforce(request, "configuration:write")
-            _check_primary_revision(body.expected_revision, body.expected_configuration_revision)
+            topology.check_lab_revision(body.expected_revision, body.expected_configuration_revision)
             result = await topology.delete_switch(id)
-        primary = app.state.engine.state
-        return {**result, "revision": primary.revision, "configuration_revision": primary.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("POST", "/api/v1/switches/{id}/reboot", "configuration:write")
     @app.post("/api/v1/switches/{id}/reboot", tags=["switches"])
@@ -796,8 +756,7 @@ def create_app(store=None, configuration=None):
             result = await topology.reboot_switch(
                 id, body.expected_revision, request.headers.get("idempotency-key"), body.expected_configuration_revision
             )
-            eng = topology.get_engine(id)
-        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("POST", "/api/v1/switches/{id}/shutdown", "configuration:write")
     @app.post("/api/v1/switches/{id}/shutdown", tags=["switches"])
@@ -808,8 +767,7 @@ def create_app(store=None, configuration=None):
             result = await topology.shutdown_switch(
                 id, body.expected_revision, request.headers.get("idempotency-key"), body.expected_configuration_revision
             )
-            eng = topology.get_engine(id)
-        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("POST", "/api/v1/switches/{id}/power-on", "configuration:write")
     @app.post("/api/v1/switches/{id}/power-on", tags=["switches"])
@@ -820,8 +778,7 @@ def create_app(store=None, configuration=None):
             result = await topology.power_on_switch(
                 id, body.expected_revision, request.headers.get("idempotency-key"), body.expected_configuration_revision
             )
-            eng = topology.get_engine(id)
-        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("POST", "/api/v1/switches/{id}/save", "configuration:write")
     @app.post("/api/v1/switches/{id}/save", tags=["switches"])
@@ -831,13 +788,14 @@ def create_app(store=None, configuration=None):
             enforce(request, "configuration:write")
             eng = topology.get_engine(id)
             adapter = topology.get_adapter(id)
-            result = await eng.execute(
-                "save-startup", {}, body.expected_revision,
+            result = await topology.execute_mutation(
+                id, "save-startup", {}, body.expected_revision,
                 request.headers.get("idempotency-key"), body.expected_configuration_revision
             )
             await adapter._reconcile()
             await eng.dynamic.reconcile()
-        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+            topology._sync_revisions_from(eng)
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("POST", "/api/v1/switches/{id}/copy-settings", ACTION_PERMISSIONS["switch-copy-settings"])
     @app.post("/api/v1/switches/{id}/copy-settings", tags=["switches"])
@@ -845,7 +803,6 @@ def create_app(store=None, configuration=None):
         topology = app.state.topology
         async with topology.io_lock:
             enforce(request, ACTION_PERMISSIONS["switch-copy-settings"])
-            eng = topology.get_engine(id)
             result = await topology.copy_switch_settings(
                 id,
                 body.source_switch_id,
@@ -856,7 +813,7 @@ def create_app(store=None, configuration=None):
                 key=request.headers.get("idempotency-key"),
                 expected_config=body.expected_configuration_revision,
             )
-        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("GET", "/api/v1/switches/{id}/snmp/status", "state:read")
     @app.get("/api/v1/switches/{id}/snmp/status", tags=["switches"])
@@ -880,7 +837,7 @@ def create_app(store=None, configuration=None):
             },
             "stats": s.lldp_stats.copy(),
             "neighbors": eng.lldp_snapshot(),
-            "revision": s.revision,
+            "revision": app.state.topology.revision,
         }
 
     route_permissions.add("GET", "/api/v1/switches/{id}/events", "state:read")
@@ -894,7 +851,7 @@ def create_app(store=None, configuration=None):
     route_permissions.add("GET", "/api/v1/links", "state:read")
     @app.get("/api/v1/links", tags=["links"])
     async def list_links():
-        return {"links": app.state.topology.topology_snapshot()["links"]}
+        return {"links": app.state.topology.topology_snapshot(background_error=app.state.background_error)["links"]}
 
     route_permissions.add("POST", "/api/v1/links", "configuration:write")
     @app.post("/api/v1/links", tags=["links"])
@@ -905,10 +862,9 @@ def create_app(store=None, configuration=None):
         topology = app.state.topology
         async with topology.io_lock:
             enforce(request, "configuration:write")
-            _check_primary_revision(expected, expected_config)
+            topology.check_lab_revision(expected, expected_config)
             result = await topology.create_link(data)
-        primary = app.state.engine.state
-        return {**result, "revision": primary.revision, "configuration_revision": primary.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("PATCH", "/api/v1/links/{id}", "configuration:write")
     @app.patch("/api/v1/links/{id}", tags=["links"])
@@ -919,10 +875,9 @@ def create_app(store=None, configuration=None):
         topology = app.state.topology
         async with topology.io_lock:
             enforce(request, "configuration:write")
-            _check_primary_revision(expected, expected_config)
+            topology.check_lab_revision(expected, expected_config)
             result = await topology.edit_link(id, data)
-        primary = app.state.engine.state
-        return {**result, "revision": primary.revision, "configuration_revision": primary.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     route_permissions.add("DELETE", "/api/v1/links/{id}", "configuration:write")
     @app.delete("/api/v1/links/{id}", tags=["links"])
@@ -930,10 +885,9 @@ def create_app(store=None, configuration=None):
         topology = app.state.topology
         async with topology.io_lock:
             enforce(request, "configuration:write")
-            _check_primary_revision(body.expected_revision, body.expected_configuration_revision)
+            topology.check_lab_revision(body.expected_revision, body.expected_configuration_revision)
             result = await topology.delete_link(id)
-        primary = app.state.engine.state
-        return {**result, "revision": primary.revision, "configuration_revision": primary.configuration_revision}
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
     def _events_after(event_list, after):
         if not event_list or after >= event_list[-1]["id"]:
@@ -975,26 +929,52 @@ def create_app(store=None, configuration=None):
     route_permissions.add("GET", "/api/v1/vlans/{vid}/deletion-preview", "state:read")
     @app.get("/api/v1/vlans/{vid}/deletion-preview")
     async def preview(vid: int, switch_id: str | None = None):
-        s = app.state.topology.get_engine(switch_id).state
+        topology = app.state.topology
+        s = topology.get_engine(switch_id).state
         if vid not in s.cfg.vlans:
             raise HTTPException(404, "VLAN not found")
         return {"vid": vid, "fallback_ports": [p.name for p in s.cfg.ports.values() if p.pvid == vid],
-                "membership_ports": [p.name for p in s.cfg.ports.values() if vid in p.admitted], "revision": s.revision, "configuration_revision": s.configuration_revision}
+                "membership_ports": [p.name for p in s.cfg.ports.values() if vid in p.admitted],
+                "revision": topology.revision, "configuration_revision": topology.configuration_revision}
 
-    for family, key in (("switch","switch"), ("ports","ports"), ("endpoints","endpoints"), ("vlans","vlans"), ("fdb","fdb"), ("arp","arp"),
+    route_permissions.add("GET", "/api/v1/endpoints", "state:read")
+    @app.get("/api/v1/endpoints", tags=["endpoints"])
+    async def read_endpoints():
+        return app.state.topology.endpoints_snapshot()
+
+    route_permissions.add("GET", "/api/v1/endpoints/{id}", "state:read")
+    @app.get("/api/v1/endpoints/{id}", tags=["endpoints"])
+    async def read_one_endpoint(id: str):
+        result = app.state.topology.endpoints_snapshot(id)
+        if result is None:
+            raise HTTPException(404, "Resource not found")
+        return result
+
+    route_permissions.add("GET", "/api/v1/radius/materials", "state:read")
+    @app.get("/api/v1/radius/materials", tags=["radius"])
+    async def read_radius_materials():
+        return app.state.topology.materials_snapshot()
+
+    route_permissions.add("GET", "/api/v1/radius/templates", "state:read")
+    @app.get("/api/v1/radius/templates", tags=["radius"])
+    async def read_radius_templates():
+        return app.state.topology.templates_snapshot()
+
+    for family, key in (("switch","switch"), ("ports","ports"), ("vlans","vlans"), ("fdb","fdb"), ("arp","arp"),
                         ("snmp/settings","snmp"), ("snmp/credentials","credentials"), ("snmp/groups","groups"), ("snmp/views","views"), ("notifications/targets","targets")):
         def register_read(family, key):
             route_permissions.add("GET", "/api/v1/"+family, "state:read")
             async def collection(switch_id: str | None = None):
-                return app.state.topology.get_engine(switch_id).resource_snapshot(key)
+                result = app.state.topology.get_engine(switch_id).resource_snapshot(key)
+                return {**result, "revision": app.state.topology.revision}
             app.add_api_route("/api/v1/"+family, collection, methods=["GET"], name="read_"+key)
-            if key in ("ports", "endpoints", "vlans"):
+            if key in ("ports", "vlans"):
                 route_permissions.add("GET", "/api/v1/"+family+"/{id}", "state:read")
                 async def item(id: str, switch_id: str | None = None):
                     result = app.state.topology.get_engine(switch_id).resource_snapshot(key, id)
                     if result is None:
                         raise HTTPException(404, "Resource not found")
-                    return result
+                    return {**result, "revision": app.state.topology.revision}
                 app.add_api_route("/api/v1/"+family+"/{id}", item, methods=["GET"], name="read_one_"+key)
         register_read(family,key)
 

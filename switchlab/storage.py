@@ -319,7 +319,7 @@ class Store:
             self._rollback(failure)
             raise
 
-    def commit(self, state, idempotency, durable=True, radius_metadata=None, save_startup=False):
+    def commit(self, state, idempotency, durable=True, radius_metadata=None, save_startup=False, extra_kv=None):
         encoded_updates = {}
         with self.transaction():
             initial = (not self._format_v2) and (self.configuration_format() != 2)
@@ -355,6 +355,9 @@ class Store:
             if new_events:
                 self.db.executemany("INSERT INTO events VALUES (?, ?)", new_events)
                 self.db.execute("DELETE FROM events WHERE id < ?", (max(0, state.event_id - 2000),))
+            if extra_kv:
+                for key, value in extra_kv.items():
+                    self.put(key, value)
         self._format_v2 = True
         self._committed_kv.update(encoded_updates)
         self.last_event = state.event_id
@@ -392,7 +395,7 @@ class Store:
         return bytes.fromhex(identity), boots
 
     def delete_switch_data(self, switch_id: str):
-        """Remove all persisted state for a secondary switch inside the active transaction."""
+        """Remove all persisted state for a switch inside the active transaction."""
         self.require_healthy()
         prefix = f"sw:{switch_id}:"
         self.db.execute("DELETE FROM kv WHERE key LIKE ?", (prefix + "%",))
@@ -400,8 +403,8 @@ class Store:
         self.db.execute("DELETE FROM switch_radius_das WHERE switch_id = ?", (switch_id,))
 
     def scoped(self, switch_id: str):
-        """Return a Store view for a switch ('default' returns this Store unchanged)."""
-        return self if switch_id == "default" else ScopedStore(self, switch_id)
+        """Return a per-switch ScopedStore namespace backed by this Store."""
+        return ScopedStore(self, switch_id)
 
     def close(self):
         self.db.close()
@@ -487,9 +490,19 @@ class ScopedStore:
             if type(revision) is not int or revision < 0:
                 raise ValueError("Invalid startup revision")
             return compose_configuration(self.get("lab_configuration"), self.get("startup_configuration"), legacy=version == 1)
+        raw = self.get("configuration")
+        if raw is not None:
+            if "views" not in raw:
+                raw = {**raw, "views": {key: view.model_dump() for key, view in default_views(legacy=True).items()}}
+            try:
+                Identity.model_validate(raw["switch"]["identity"])
+            except ValidationError:
+                self.startup_warning = "Invalid saved identity was disabled. Configure a valid system object ID to enable SNMP."
+                raw["switch"]["identity"] = Identity().model_dump()
+            return Configuration.model_validate(raw)
         return None
 
-    def commit(self, state, idempotency, durable=True, radius_metadata=None, save_startup=False):
+    def commit(self, state, idempotency, durable=True, radius_metadata=None, save_startup=False, extra_kv=None):
         self._sync_cache()
         encoded_updates = {}
         with self.transaction():
@@ -502,6 +515,7 @@ class ScopedStore:
                 self.put("startup_revision", state.startup_revision)
             if initial:
                 self.put("configuration_format", 2)
+                self.db.execute("DELETE FROM kv WHERE key = ?", (self.prefix + "configuration",))
             kv_pairs = (
                 ("configuration_revision", state.configuration_revision),
                 ("revision", state.revision),
@@ -525,6 +539,9 @@ class ScopedStore:
                     "DELETE FROM switch_events WHERE switch_id = ? AND id < ?",
                     (self.switch_id, max(0, state.event_id - 2000)),
                 )
+            if extra_kv:
+                for key, value in extra_kv.items():
+                    self.parent.put(key, value)
         self._format_v2 = True
         self._committed_kv.update(encoded_updates)
         self.last_event = state.event_id
@@ -567,5 +584,5 @@ class ScopedStore:
         return bytes.fromhex(identity), boots
 
     def close(self):
-        # Secondary scopes do not close the shared parent SQLite connection.
+        # Per-switch scopes do not close the shared parent SQLite connection.
         pass

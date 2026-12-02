@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 module.exports = async ({page, screenshot}) => {
   const state = () => page.evaluate(async () => (await fetch('/api/v1/state')).json());
   const topo = () => page.evaluate(async () => (await fetch('/api/v1/topology')).json());
-  const primaryName = (await state()).switch.name;
+  const firstSwitchId = (await state()).switch_id;
+  const firstSwitchName = (await state()).switch.name;
   const waitHidden = async (dialogLocator, step) => {
     try {
       await dialogLocator.waitFor({state: 'hidden'});
@@ -17,7 +18,7 @@ module.exports = async ({page, screenshot}) => {
     }
   };
 
-  // Ensure the primary switch has a free port (earlier smoke steps attach an endpoint to its sole port).
+  // Ensure the first switch has a free port (earlier smoke steps attach an endpoint to its sole port).
   const initialState = await state();
   const hasFree = Object.values(initialState.ports).some(p => !p.link && !p.attachments.length);
   let addedUplinkId = null;
@@ -32,12 +33,15 @@ module.exports = async ({page, screenshot}) => {
     addedUplinkId = Object.values(updated.ports).find(p => p.name === 'Uplink1').id;
   }
 
-  // Open Topology tab and inspect initial primary-only view.
+  // Open Topology tab and inspect initial single-switch peer view (no "primary" badge or field).
   await page.locator('nav button[data-id=topology]').click();
   await page.getByRole('heading', {name: 'Topology', exact: true, level: 1}).waitFor();
   await page.locator('#topology-map svg').waitFor();
   assert.equal(await page.locator('#topology-map button').count(), 0, 'Topology map header must not repeat Add/Connect buttons');
-  assert.equal((await topo()).switches.length, 1);
+  const initialTopo = await topo();
+  assert.equal(initialTopo.switches.length, 1);
+  assert.equal('primary' in initialTopo.switches[0], false, 'Topology switches must not expose a primary flag');
+  assert.equal(await page.locator('#topology-switches').getByText(/^Primary$/i).count(), 0, 'Topology must not render a Primary badge');
 
   // Add a second virtual switch copying RADIUS settings & SNMP access, with RFC 5737 IPv4 address.
   await page.locator('#topology-switches').getByRole('button', {name: 'Add switch', exact: true}).click();
@@ -77,9 +81,9 @@ module.exports = async ({page, screenshot}) => {
 
   // Verify Endpoint library on Access-SW2 shows shared endpoints & Switch 1 attachment, and cross-switch move works!
   await page.locator('nav button[data-id=endpoints]').click();
-  const attachedOnPrimary = Object.entries(afterAddTopo.endpoint_attachments || {}).find(([, att]) => att.switch_id === 'default');
-  if (attachedOnPrimary) {
-    const [moveEpId, origAtt] = attachedOnPrimary;
+  const attachedOnFirst = Object.entries(afterAddTopo.endpoint_attachments || {}).find(([, att]) => att.switch_id === firstSwitchId);
+  if (attachedOnFirst) {
+    const [moveEpId, origAtt] = attachedOnFirst;
     const epName = sw1State.endpoints[moveEpId].name;
     const moveRow = page.locator('tbody tr').filter({hasText: epName});
     await moveRow.getByText(`${origAtt.switch_name} · ${origAtt.port_name}`).waitFor();
@@ -89,12 +93,14 @@ module.exports = async ({page, screenshot}) => {
     await dlg.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
     await waitHidden(dlg, 'Move endpoint to sw-2');
     assert.equal((await topo()).endpoint_attachments[moveEpId].switch_id, 'sw-2', 'Endpoint must move cleanly from Switch 1 to Switch 2');
-    // Move endpoint back to primary switch so subsequent link wiring keeps free ports clean.
-    await page.locator('#active-switch').selectOption('default');
+    // Move endpoint back to first switch so subsequent link wiring keeps free ports clean.
+    const sw1Refresh = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes(`/api/v1/state?switch_id=${firstSwitchId}`) && r.status() === 200);
+    await page.locator('#active-switch').selectOption(firstSwitchId);
+    await sw1Refresh;
     await moveRow.getByRole('button', {name: /Access-SW2 ·/}).click();
     await dlg.locator('select[name=port]').selectOption(origAtt.port_id);
     await dlg.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
-    await waitHidden(dlg, 'Move endpoint back to default');
+    await waitHidden(dlg, 'Move endpoint back to first switch');
     const sw2Refresh = page.waitForResponse(r => r.request().method() === 'GET' && r.url().includes('/api/v1/state?switch_id=sw-2') && r.status() === 200);
     await page.locator('#active-switch').selectOption('sw-2');
     await sw2Refresh;
@@ -128,7 +134,7 @@ module.exports = async ({page, screenshot}) => {
     assert.ok(node.rectLeft >= node.svgLeft && node.rectRight <= node.svgRight + 1, `SVG node outside viewBox: ${JSON.stringify(node)}`);
   }
 
-  // Connect primary switch and Access-SW2 with an inter-switch link.
+  // Connect first switch and Access-SW2 with an inter-switch link.
   await page.locator('#topology-links').getByRole('button', {name: 'Connect switches', exact: true}).first().click();
   await dlg.getByRole('heading', {name: 'Connect switches', exact: true}).waitFor();
   await dlg.getByRole('button', {name: 'Connect link', exact: true}).click();
@@ -142,10 +148,10 @@ module.exports = async ({page, screenshot}) => {
   assert.equal(linked.links[0].lldp_b_sees_a, true);
 
   // LLDP neighbors table on Topology page displays the connected peer.
-  await page.locator('#topology-lldp').getByText(primaryName).first().waitFor();
+  await page.locator('#topology-lldp').getByText(firstSwitchName).first().waitFor();
 
-  // Switch back to primary switch via sidebar selector and check LLDP neighbor.
-  await page.locator('#active-switch').selectOption('default');
+  // Switch back to first switch via sidebar selector and check LLDP neighbor.
+  await page.locator('#active-switch').selectOption(firstSwitchId);
   await page.locator('#topology-lldp').getByText('Access-SW2').first().waitFor();
   await page.locator('#topology-lldp').getByText('203.0.113.200').first().waitFor();
   if (screenshot) await screenshot('topology-desktop.png');
@@ -163,12 +169,18 @@ module.exports = async ({page, screenshot}) => {
   if (screenshot) await screenshot('topology-mobile.png');
   await page.setViewportSize({width: 1440, height: 1100});
 
-  // Disconnect link and delete secondary switch via calm Manage dialog to restore clean single-switch state.
+  // Disconnect link and delete Access-SW2 via calm Manage dialog to restore clean single-switch state.
   await page.locator('#topology-links').getByRole('button', {name: 'Disconnect', exact: true}).click();
   await dlg.getByRole('button', {name: 'Disconnect link', exact: true}).click();
   await waitHidden(dlg, 'Disconnect inter-switch link');
   await page.locator('#topology-links').getByText('No inter-switch links', {exact: true}).waitFor();
   assert.equal((await topo()).links.length, 0);
+
+  // Verify the initial switch's Manage dialog also offers Delete switch (no primary restriction).
+  await page.locator('#topology-switches').locator(`button[data-action=manage-switch][data-id="${firstSwitchId}"]`).click();
+  await dlg.getByRole('button', {name: 'Delete switch…', exact: true}).waitFor();
+  await dlg.getByRole('button', {name: 'Done', exact: true}).click();
+  await waitHidden(dlg, 'Close first switch Manage dialog');
 
   await page.locator('#topology-switches').locator('button[data-action=manage-switch][data-id=sw-2]').click();
   await dlg.getByRole('button', {name: 'Delete switch…', exact: true}).click();
@@ -176,7 +188,7 @@ module.exports = async ({page, screenshot}) => {
   await waitHidden(dlg, 'Delete switch sw-2');
   await page.waitForFunction(() => document.querySelectorAll('#topology-switches tbody tr').length === 1);
   assert.equal((await topo()).switches.length, 1);
-  assert.equal((await state()).switch_id, 'default');
+  assert.equal((await state()).switch_id, firstSwitchId);
 
   if (addedUplinkId) {
     await page.locator('nav button[data-id=overview]').click();

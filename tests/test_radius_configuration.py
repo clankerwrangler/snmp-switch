@@ -18,20 +18,20 @@ def test_radius_server_order_sparse_secret_and_redaction(store):
         two=change(client,'/radius/servers',{'label':'Backup','address':'192.0.2.2','secret':'synthetic-two'}).json()['id']
         response=change(client,'/radius/servers',{'id':two,'label':'First','position':0,'secret':''})
         assert response.status_code==200
-        saved=client.app.state.engine.state.cfg;assert [s.id for s in saved.radius.servers]==[two,one]
+        saved=client.app.state.topology.get_engine().state.cfg;assert [s.id for s in saved.radius.servers]==[two,one]
         assert saved.radius.servers[0].secret=='synthetic-two'
         state=client.get('/api/v1/state').json();text=json.dumps(state)
         assert 'synthetic-one' not in text and 'synthetic-two' not in text
         assert all(s['has_secret'] and 'secret' not in s for s in state['radius']['servers'])
-        before=client.app.state.engine.state.cfg.model_dump(mode='json')
+        before=client.app.state.topology.get_engine().state.cfg.model_dump(mode='json')
         bad=change(client,'/radius/settings',{'nas_identifier':''},method='PATCH')
-        assert bad.status_code==422 and client.app.state.engine.state.cfg.model_dump(mode='json')==before
+        assert bad.status_code==422 and client.app.state.topology.get_engine().state.cfg.model_dump(mode='json')==before
         assert change(client,'/radius/settings',{'nas_identifier':'Override'},method='PATCH').status_code==200
         assert change(client,'/radius/settings',{'nas_identifier':None},method='PATCH').status_code==200
-        assert client.app.state.engine.state.cfg.radius.nas_identifier is None
-        assert not store.load().radius.servers
+        assert client.app.state.topology.get_engine().state.cfg.radius.nas_identifier is None
+        assert not store.scoped('sw-1').load().radius.servers
         assert change(client,'/switch/save').status_code==200
-        assert [s.id for s in store.load().radius.servers]==[two,one]
+        assert [s.id for s in store.scoped('sw-1').load().radius.servers]==[two,one]
 
 
 def test_templates_make_independent_copies_and_material_references_are_protected(configured,store):
@@ -49,20 +49,20 @@ def test_templates_make_independent_copies_and_material_references_are_protected
         assert change(client,f'/endpoints/{endpoint}/supplicant',{'source_id':source_id,'template_id':tid}).status_code==200
         assert change(client,f'/endpoints/{endpoint}/supplicant',{'source_id':source_id,'profile':{'username':'custom'}}).status_code==200
         assert change(client,'/radius/templates',{'id':tid,'profile':{'password':'replacement'}}).status_code==200
-        saved=store.load()
-        assert saved.endpoints[endpoint].sources[0].supplicant.password=='synthetic-profile-password'
-        assert saved.endpoints[endpoint].sources[0].supplicant.username=='custom'
-        assert saved.radius.templates[tid].profile.password=='replacement' and saved.radius.templates[tid].revision==1
+        saved_catalog=store.get('lab_catalog')
+        assert saved_catalog['endpoints'][endpoint]['sources'][0]['supplicant']['password']=='synthetic-profile-password'
+        assert saved_catalog['endpoints'][endpoint]['sources'][0]['supplicant']['username']=='custom'
+        assert saved_catalog['templates'][tid]['profile']['password']=='replacement' and saved_catalog['templates'][tid]['revision']==1
         assert change(client,f'/radius/materials/{trust.id}',method='DELETE').status_code==422
-        before=client.app.state.engine.state.cfg.model_dump(mode='json')
+        before=client.app.state.topology.get_engine().state.cfg.model_dump(mode='json')
         assert change(client,f'/endpoints/{endpoint}/supplicant',{'source_id':source_id,'profile':{'trust_id':'missing'}}).status_code==422
-        assert client.app.state.engine.state.cfg.model_dump(mode='json')==before
+        assert client.app.state.topology.get_engine().state.cfg.model_dump(mode='json')==before
         state=client.get('/api/v1/state').json();text=json.dumps(state)
         assert 'synthetic-profile-password' not in text and 'replacement' not in text and 'BEGIN CERTIFICATE' not in text and 'PRIVATE KEY' not in text
         assert state['endpoints'][endpoint]['sources'][0]['supplicant']['has_password']
         clone=change(client,f'/endpoints/{endpoint}/clone',{}).json()['id']
-        saved=store.load();assert saved.endpoints[clone].sources[0].mac!=saved.endpoints[endpoint].sources[0].mac
-        assert saved.endpoints[clone].sources[0].supplicant==saved.endpoints[endpoint].sources[0].supplicant
+        saved_catalog=store.get('lab_catalog');assert saved_catalog['endpoints'][clone]['sources'][0]['mac']!=saved_catalog['endpoints'][endpoint]['sources'][0]['mac']
+        assert saved_catalog['endpoints'][clone]['sources'][0]['supplicant']==saved_catalog['endpoints'][endpoint]['sources'][0]['supplicant']
         scenario=client.get('/api/v1/scenarios/export').json()
         assert 'radius' not in scenario and all('supplicant' not in s for e in scenario['endpoints'].values() for s in e['sources'])
 

@@ -9,7 +9,7 @@ module.exports = async ({page}) => {
   const simulation = page.locator('#simulation');
   if (!await simulation.evaluate(el => el.open)) await simulation.locator('summary').click();
   if ((await state()).paused) { await resume.click(); await pause.waitFor(); }
-  const stateURL = new URL('/api/v1/state', page.url()).href;
+  const stateRoute = u => u.pathname === '/api/v1/state';
   let armed = true, captured, release;
   const held = new Promise(resolve => captured = resolve), gate = new Promise(resolve => release = resolve);
   // Answer the next periodic read with the running clock as it is now, but only after the change.
@@ -21,18 +21,18 @@ module.exports = async ({page}) => {
     await gate;
     await route.fulfill({response: old});
   };
-  await page.route(stateURL, holdOldRead);
+  await page.route(stateRoute, holdOldRead);
   try {
     await held;
     await pause.click();
     await resume.waitFor();
-    const oldHistory = page.waitForResponse(r => r.url().endsWith('/api/v1/events?limit=2000'));
+    const oldHistory = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/events');
     release();
     await oldHistory;
     await page.waitForTimeout(200);
   } finally {
     release();
-    await page.unroute(stateURL, holdOldRead);
+    await page.unroute(stateRoute, holdOldRead);
   }
   assert.equal(await resume.isVisible(), true, 'an older state read replaced the paused clock');
   assert.equal((await state()).paused, true);

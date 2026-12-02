@@ -162,12 +162,13 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
       }
       await route.continue();
     };
-    await viewer.route('**/api/v1/state',revokeDuringLoad);
+    const stateMatcher=u=>u.pathname==='/api/v1/state';
+    await viewer.route(stateMatcher,revokeDuringLoad);
     try {
       await viewer.reload();
       await viewer.getByRole('heading',{name:'Sign in',exact:true}).waitFor();
       assert.equal(revokeOnLoad,false,'Exercise the initial state-read revocation');
-    } finally {await viewer.unroute('**/api/v1/state',revokeDuringLoad);}
+    } finally {await viewer.unroute(stateMatcher,revokeDuringLoad);}
     await login(firstPassword);
 
     // Concurrent generation conflict stays visible and does not silently replay a secret.

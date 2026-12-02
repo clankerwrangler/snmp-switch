@@ -772,18 +772,31 @@ def _mock_git_subprocess(
     status_rc: int = 0,
     status_out: str = "",
     status_err: str = "",
+    head_shas: Sequence[str] | None = None,
+    head_rc: int = 0,
     raise_not_found: bool = False,
 ) -> list[tuple[list[str], str | None]]:
     seen: list[tuple[list[str], str | None]] = []
+    head_calls = 0
 
     def fake_run(cmd: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal head_calls
         cmd_list = list(cmd)
         cwd = kwargs.get("cwd")
         seen.append((cmd_list, str(cwd) if cwd is not None else None))
         if raise_not_found:
             raise FileNotFoundError(2, "No such file or directory", cmd_list[0])
-        if cmd_list[:2] == ["git", "rev-parse"]:
+        if cmd_list[:3] == ["git", "rev-parse", "--show-toplevel"]:
             return subprocess.CompletedProcess(cmd_list, toplevel_rc, toplevel_out, toplevel_err)
+        if cmd_list[:3] == ["git", "rev-parse", "HEAD"]:
+            head_calls += 1
+            if head_rc != 0:
+                return subprocess.CompletedProcess(cmd_list, head_rc, "", "fatal: bad revision 'HEAD'\n")
+            if head_shas is not None:
+                sha = head_shas[min(head_calls - 1, len(head_shas) - 1)]
+            else:
+                sha = f"{head_calls:040x}"
+            return subprocess.CompletedProcess(cmd_list, 0, f"{sha}\n", "")
         if cmd_list[:2] == ["git", "status"]:
             return subprocess.CompletedProcess(cmd_list, status_rc, status_out, status_err)
         raise AssertionError(f"Unexpected subprocess.run command: {cmd_list}")
@@ -804,6 +817,8 @@ def test_update_clean_pulls_and_reinvokes_fresh_cli_rebuild(
     assert seen == [
         (["git", "rev-parse", "--show-toplevel"], str(tmp_path)),
         (["git", "status", "--porcelain", "--untracked-files=no"], str(tmp_path)),
+        (["git", "rev-parse", "HEAD"], str(tmp_path)),
+        (["git", "rev-parse", "HEAD"], str(tmp_path)),
     ]
     assert rec.calls == [
         (["git", "pull", "--ff-only"], tmp_path),
@@ -820,6 +835,27 @@ def test_update_clean_pulls_and_reinvokes_fresh_cli_rebuild(
     assert rec2.calls == [
         (["git", "pull", "--ff-only"], tmp_path),
         ([sys.executable, str(local_cli.resolve()), "rebuild"], tmp_path),
+    ]
+
+
+def test_update_skips_rebuild_when_already_up_to_date_and_force_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sha = "abcdef1234567890abcdef1234567890abcdef12"
+    _mock_git_subprocess(monkeypatch, toplevel_out=f"{tmp_path}\n", status_out="", head_shas=(sha, sha))
+    rec = Recorder()
+    rc = cli.main(["update"], repo_root=tmp_path, runner=rec, is_tty=False)
+    assert rc == 0
+    assert rec.calls == [(["git", "pull", "--ff-only"], tmp_path)]
+    assert "Already up to date (abcdef1); skipping rebuild." in capsys.readouterr().out
+
+    # --force still runs rebuild even when HEAD did not change
+    rec_force = Recorder()
+    rc_force = cli.main(["update", "--force"], repo_root=tmp_path, runner=rec_force, is_tty=False)
+    assert rc_force == 0
+    assert rec_force.calls == [
+        (["git", "pull", "--ff-only"], tmp_path),
+        ([sys.executable, str(SCRIPT_PATH.resolve()), "rebuild"], tmp_path),
     ]
 
 
@@ -998,6 +1034,20 @@ def test_update_real_git_checkout_pulls_ignores_untracked_and_runs_updated_cli(
     assert (clone / ".env").read_text(encoding="utf-8") == "SWITCHLAB_HTTP_PORT=8080\n"
     assert (clone / "data" / "switch.db").read_text(encoding="utf-8") == "local-db"
     assert (clone / "secrets" / "config.key").read_text(encoding="utf-8") == "local-key"
+
+    # Re-running update when already up to date skips rebuild
+    head_v2 = git(clone, "rev-parse", "HEAD")
+    marker.unlink()
+    capsys.readouterr()
+    rc_noop = cli.main(["update"], repo_root=clone, runner=cli.default_runner, is_tty=False)
+    assert rc_noop == 0
+    assert not marker.exists()
+    assert f"Already up to date ({head_v2[:7]}); skipping rebuild." in capsys.readouterr().out
+
+    # --force rebuilds even when already up to date
+    rc_force = cli.main(["update", "--force"], repo_root=clone, runner=cli.default_runner, is_tty=False)
+    assert rc_force == 0
+    assert marker.read_text(encoding="utf-8") == "rebuilt-by-v2"
 
     # Dirty tracked file must refuse before pulling v3
     (upstream / "README.md").write_text("v3\n", encoding="utf-8")

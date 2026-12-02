@@ -65,15 +65,15 @@ const path = require('node:path');
   };
   async function clockRefresh(){
     await new Promise((resolve,reject)=>{
-      let sawState=false,sawEvents=false,sawTopo=false;
+      let sawTopo=false,sawState=false,sawEvents=false;
       const timer=setTimeout(()=>{cleanup();reject(new Error('Timed out waiting for periodic refresh'));},10000);
       const onFinished=req=>{
         if(req.method()!=='GET')return;
         const p=new URL(req.url()).pathname;
-        if(p==='/api/v1/state'){sawState=true;sawEvents=false;sawTopo=false;}
-        else if(sawState&&p==='/api/v1/events')sawEvents=true;
-        else if(sawState&&p==='/api/v1/topology')sawTopo=true;
-        if(sawState&&sawEvents&&sawTopo){cleanup();resolve();}
+        if(p==='/api/v1/topology'){sawTopo=true;sawState=false;sawEvents=false;}
+        else if(sawTopo&&p==='/api/v1/state')sawState=true;
+        else if(sawTopo&&p==='/api/v1/events')sawEvents=true;
+        if(sawTopo&&sawState&&sawEvents){cleanup();resolve();}
       };
       const cleanup=()=>{clearTimeout(timer);page.off('requestfinished',onFinished);};
       page.on('requestfinished',onFinished);
@@ -340,7 +340,8 @@ const path = require('node:path');
   const sharedPort=Object.keys(attachedBefore.ports).find(id=>id!==firstPort);
   const detail=page.locator('.port-detail');
   const disconnect=e=>detail.getByRole('button',{name:`Disconnect ${e.name}`,exact:true});
-  const deleteURL=new URL(`/api/v1/endpoints/${endpoint.id}/attachment`,fixtureURL).href;
+  const deletePath=`/api/v1/endpoints/${endpoint.id}/attachment`;
+  const deleteRoute=u=>u.pathname===deletePath;
   async function attachFromPort(eid,pid){
     await page.locator(`button[data-action="select-port"][data-id="${pid}"]`).click();
     await detail.getByRole('button',{name:'Attach endpoint',exact:true}).click();
@@ -350,7 +351,7 @@ const path = require('node:path');
     await page.locator('dialog').waitFor({state:'hidden'});
     await disconnect((await state()).endpoints[eid]).waitFor();
   }
-  let detachResponse=page.waitForResponse(r=>r.url()===deleteURL&&r.request().method()==='DELETE');
+  let detachResponse=page.waitForResponse(r=>new URL(r.url()).pathname===deletePath&&r.request().method()==='DELETE');
   await disconnect(endpoint).click();
   assert.equal((await detachResponse).status(),200);
   await detail.getByText('No endpoint attached.',{exact:true}).waitFor();
@@ -374,11 +375,11 @@ const path = require('node:path');
   // This selects-only form has no text entry; add an inert field to exercise the
   // browser's Enter/default-button rule rather than choosing a submitter in JS.
   await page.locator('dialog form').evaluate(form=>{const input=document.createElement('input');form.append(input);input.focus();});
-  const defaultConnect=page.waitForResponse(r=>r.url()===deleteURL&&r.request().method()==='PUT');
+  const defaultConnect=page.waitForResponse(r=>new URL(r.url()).pathname===deletePath&&r.request().method()==='PUT');
   const beforeDefaultConnect=mutations.length;
   let releaseConnect,connectRequested;
   const connectGate=new Promise(resolve=>releaseConnect=resolve),connectHeld=new Promise(resolve=>connectRequested=resolve);
-  await page.route(deleteURL,async route=>{connectRequested();await connectGate;await route.continue();});
+  await page.route(deleteRoute,async route=>{connectRequested();await connectGate;await route.continue();});
   try{
     await page.keyboard.press('Enter');await connectHeld;
     assert.deepEqual(await page.locator('dialog [type=submit]').evaluateAll(buttons=>buttons.map(button=>button.disabled)),[true,true]);
@@ -387,7 +388,7 @@ const path = require('node:path');
   }finally{releaseConnect();}
   assert.equal((await defaultConnect).status(),200);
   await page.locator('dialog').waitFor({state:'hidden'});
-  await page.unroute(deleteURL);
+  await page.unroute(deleteRoute);
   assert.equal(mutations.length,beforeDefaultConnect+1);
   assert.equal((await state()).attachments[endpoint.id],firstPort);
   // The existing endpoint-library disconnect remains available.
@@ -428,12 +429,12 @@ const path = require('node:path');
     if(route.request().method()!=='DELETE')return route.continue();
     deleteCount++;markPending();await held;await route.continue();
   };
-  await page.route(deleteURL,holdDelete);
+  await page.route(deleteRoute,holdDelete);
   try{
-    detachResponse=page.waitForResponse(r=>r.url()===deleteURL&&r.request().method()==='DELETE');
+    detachResponse=page.waitForResponse(r=>new URL(r.url()).pathname===deletePath&&r.request().method()==='DELETE');
     await disconnect(endpoint).click();await pending;
     assert.ok(await disconnect(endpoint).isDisabled());
-    const periodic=page.waitForResponse(r=>r.url().endsWith('/api/v1/events?limit=2000'));
+    const periodic=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/events');
     await periodic;
     await page.locator(`button[data-action="select-port"][data-id="${sharedPort}"]`).click();
     assert.ok(await disconnect(endpoint).isDisabled());
@@ -441,7 +442,7 @@ const path = require('node:path');
     assert.equal(deleteCount,1);
     assert.deepEqual((await state()).attachments,sharedBefore.attachments);
     releaseDetach();assert.equal((await detachResponse).status(),200);
-  }finally{releaseDetach();await page.unroute(deleteURL,holdDelete);}
+  }finally{releaseDetach();await page.unroute(deleteRoute,holdDelete);}
   await disconnect(endpoint).waitFor({state:'hidden'});
   detached=await state();
   assert.deepEqual(detached.endpoints,sharedBefore.endpoints);
@@ -463,9 +464,9 @@ const path = require('node:path');
     conflictSnapshot=await state();
     await route.continue();
   };
-  await page.route(deleteURL,staleDelete);
+  await page.route(deleteRoute,staleDelete);
   try{
-    detachResponse=page.waitForResponse(r=>r.url()===deleteURL&&r.request().method()==='DELETE');
+    detachResponse=page.waitForResponse(r=>new URL(r.url()).pathname===deletePath&&r.request().method()==='DELETE');
     await disconnect(endpoint).click();assert.equal((await detachResponse).status(),409);
     await page.locator('#toast.show.error').filter({hasText:'Configuration changed while editing; reload and retry'}).waitFor();
     const rejected=await state();
@@ -475,11 +476,11 @@ const path = require('node:path');
     assert.equal(await disconnect(endpoint).isEnabled(),true);
     assert.equal(await page.locator('dialog[open]').count(),0);
     assert.equal(await page.locator('.port.selected').getAttribute('data-id'),sharedPort);
-  }finally{await page.unroute(deleteURL,staleDelete);}
+  }finally{await page.unroute(deleteRoute,staleDelete);}
   // A normal refresh allows retry with the new revision, without removing the other endpoint.
   await page.reload();
   await page.locator(`button[data-action="select-port"][data-id="${sharedPort}"]`).click();
-  detachResponse=page.waitForResponse(r=>r.url()===deleteURL&&r.request().method()==='DELETE');
+  detachResponse=page.waitForResponse(r=>new URL(r.url()).pathname===deletePath&&r.request().method()==='DELETE');
   await disconnect(endpoint).click();assert.equal((await detachResponse).status(),200);
   await disconnect(endpoint).waitFor({state:'hidden'});
   assert.equal((await state()).attachments[second.id],sharedPort);
@@ -497,7 +498,7 @@ const path = require('node:path');
   await page.locator('button[data-action=switch-settings]').click();
   assert.equal(await page.locator('dialog [name=oid]').count(),0);
   await page.getByLabel('Location',{exact:true}).fill('Synthetic settings location');
-  const generalWrite=page.waitForRequest(r=>r.url().endsWith('/api/v1/switch')&&r.method()==='PATCH');
+  const generalWrite=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/v1/switch'&&r.method()==='PATCH');
   await page.getByRole('button',{name:'Apply',exact:true}).click();await page.locator('dialog[open]').waitFor({state:'hidden'});
   const generalPayload=(await generalWrite).postDataJSON();
   assert.equal('identity' in generalPayload,false);assert.equal('queue_limit' in generalPayload,false);
@@ -505,7 +506,7 @@ const path = require('node:path');
   assert.deepEqual((await state()).radius,beforeGeneral.radius);
   await page.locator('nav button[data-id=snmp]').click();await page.locator('button[data-action=identity]').click();
   assert.equal(await page.locator('dialog [name=name]').count(),0);assert.equal(await page.locator('dialog [name=aging_seconds]').count(),0);
-  const snmpIdentityWrite=page.waitForRequest(r=>r.url().endsWith('/api/v1/switch')&&r.method()==='PATCH');
+  const snmpIdentityWrite=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/v1/switch'&&r.method()==='PATCH');
   await page.getByRole('button',{name:'Apply',exact:true}).click();await page.locator('dialog[open]').waitFor({state:'hidden'});
   const identityPayload=(await snmpIdentityWrite).postDataJSON();assert.equal('name' in identityPayload,false);assert.equal('aging_seconds' in identityPayload,false);
   assert.equal((await state()).switch.location,'Synthetic settings location');
@@ -650,14 +651,14 @@ const path = require('node:path');
   await page.getByLabel('Authentication passphrase',{exact:true}).fill('inline-browser-auth');
   await page.getByLabel('Privacy passphrase',{exact:true}).fill('inline-browser-priv');
   await page.getByLabel('Destination IP address',{exact:true}).fill('invalid-address');
-  let response=page.waitForResponse(r=>r.url().endsWith('/api/v1/notifications/targets')&&r.request().method()==='POST');
+  let response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/notifications/targets'&&r.request().method()==='POST');
   await page.getByRole('button',{name:'Apply',exact:true}).click();
   assert.equal((await response).status(),422);
   await page.locator('.form-error').filter({hasText:'IP'}).waitFor();
   assert.deepEqual((await state()).credentials,beforeTraps.credentials);
   assert.deepEqual((await state()).targets,beforeTraps.targets);
   await page.getByLabel('Destination IP address',{exact:true}).fill('127.0.0.1');
-  response=page.waitForResponse(r=>r.url().endsWith('/api/v1/notifications/targets')&&r.request().method()==='POST');
+  response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/notifications/targets'&&r.request().method()==='POST');
   await page.getByRole('button',{name:'Apply',exact:true}).click();
   const createdResponse=await response;assert.equal(createdResponse.status(),200);
   const created=await createdResponse.json();
@@ -677,7 +678,7 @@ const path = require('node:path');
   assert.equal(await page.locator('[name=auth_key],[name=priv_key],[name=community]').count(),0);
   await page.locator('dialog select[name=version]').selectOption('2c');
   assert.deepEqual(await page.locator('dialog select[name=credential_id]').locator('option').evaluateAll(o=>o.map(x=>x.value)),[sharedId]);
-  response=page.waitForResponse(r=>r.url().endsWith('/api/v1/notifications/targets/'+created.id)&&r.request().method()==='PUT');
+  response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/notifications/targets/'+created.id&&r.request().method()==='PUT');
   await page.getByRole('button',{name:'Apply',exact:true}).click();
   const selected=await response;assert.equal(selected.status(),200);
   assert.equal('new_credential' in selected.request().postDataJSON(),false);
@@ -761,7 +762,7 @@ const path = require('node:path');
   assert.deepEqual(result.credential.writing,{enabled:true,view_id:writeViewId,networks:['192.0.2.0/24','2001:db8::/32']});
   await page.locator(`button[data-action=view][data-id="${writeViewId}"]`).click();
   await page.locator('dialog').getByRole('button',{name:'Delete',exact:true}).click();
-  response=page.waitForResponse(r=>r.url().endsWith('/snmp/views/'+writeViewId)&&r.request().method()==='DELETE');
+  response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/snmp/views/'+writeViewId&&r.request().method()==='DELETE');
   await page.getByRole('button',{name:'Delete record',exact:true}).click();assert.equal((await response).status(),422);
   await page.getByRole('button',{name:'Cancel',exact:true}).click();
   await openLiteral();await writeNets().fill('');await saveCredential('2c');
@@ -816,7 +817,7 @@ const path = require('node:path');
   await clockRefresh(); // Publish the competing revision after dismissing the stale form.
   await require('./browser/snmp-security.cjs')({page,state,saveForm,editCredential,grouped,groupId,screenshot});
   // Only presentation is synthetic here: the actual application remains disabled/unset.
-  const statusURL=new URL('/api/v1/state',fixtureURL).href;
+  const statusURL=u=>u.pathname==='/api/v1/state';
   const displayWriter=async route=>{
     const actual=await route.fetch(),body=await actual.json();
     body.snmp_status={...body.snmp_status,ready:false,reason:'credentials_required',listener_ready:true,writing_ready:true,writing_reason:'ready'};
@@ -856,7 +857,7 @@ const path = require('node:path');
   await page.locator(`button[data-action="select-port"][data-id="${sharedPort}"]`).click();
   const openPort=()=>detail.getByRole('button',{name:'Configure port',exact:true}).click();
   const savePort=async()=>{
-    const request=page.waitForRequest(r=>r.url().endsWith('/api/v1/ports/'+sharedPort)&&r.method()==='PATCH');
+    const request=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/v1/ports/'+sharedPort&&r.method()==='PATCH');
     await page.getByRole('button',{name:'Apply',exact:true}).click();
     const payload=(await request).postDataJSON();
     await page.locator('dialog').waitFor({state:'hidden'});
@@ -904,7 +905,7 @@ const path = require('node:path');
   assert.deepEqual(snapshot.ports[sharedPort].forbidden,[30]);assert.deepEqual(snapshot.endpoints,endpointData);
   await openPort();
   await page.getByLabel(flabel).fill('1');
-  response=page.waitForResponse(r=>r.url().endsWith('/api/v1/ports/'+sharedPort)&&r.request().method()==='PATCH');
+  response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/ports/'+sharedPort&&r.request().method()==='PATCH');
   await page.getByRole('button',{name:'Apply',exact:true}).click();
   assert.equal((await response).status(),422);
   await page.locator('.form-error').filter({hasText:'forbidden VLANs cannot be admitted'}).waitFor();
@@ -1121,7 +1122,7 @@ const path = require('node:path');
     if(historyRollover)body.events=body.events.filter(e=>e.id>=900000);
     body.oldest_id=body.events[0]?.id??0;body.latest_id=body.events.at(-1)?.id??0;
     await route.fulfill({response:actual,json:body});};
-  const eventsURL=new URL('/api/v1/events?limit=2000',fixtureURL).href;
+  const eventsURL=u=>u.pathname==='/api/v1/events';
   await page.route(statusURL,displayRadius);await page.route(eventsURL,displayHistory);
   try{
     await page.reload();await page.locator(`button[data-action=select-port][data-id="${sharedPort}"]`).click();
@@ -1289,7 +1290,7 @@ const path = require('node:path');
   // Explicit startup save is global; lab saves never save dirty switch policy.
   assert.equal(await page.getByRole('button',{name:'Save configuration',exact:true}).count(),1);
   const saveConfiguration=async()=>{
-    const response=page.waitForResponse(r=>r.url().endsWith('/api/v1/switch/save')&&r.request().method()==='POST');
+    const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/switch/save'&&r.request().method()==='POST');
     await page.getByRole('button',{name:'Save configuration',exact:true}).click();
     assert.equal((await response).status(),200);
     await page.locator('#configuration-status').getByText('Saved',{exact:true}).waitFor();
@@ -1305,17 +1306,17 @@ const path = require('node:path');
   await page.getByLabel('VLAN ID',{exact:true}).fill('3099');await page.getByLabel('Name',{exact:true}).fill('Saved browser VLAN');
   await page.getByRole('button',{name:'Apply',exact:true}).click();await page.locator('dialog[open]').waitFor({state:'hidden'});
   await page.locator('#configuration-status').getByText('Unsaved changes',{exact:true}).waitFor();
-  const beforeSave=await state(),saveURL=new URL('/api/v1/switch/save',fixtureURL).href;
-  await page.route(saveURL,async route=>{
+  const beforeSave=await state(),saveRoute=u=>u.pathname==='/api/v1/switch/save';
+  await page.route(saveRoute,async route=>{
     const body=route.request().postDataJSON();body.expected_configuration_revision=beforeSave.configuration_revision-1;
     await route.continue({postData:JSON.stringify(body)});
   });
   try{
-    const denied=page.waitForResponse(r=>r.url()===saveURL&&r.request().method()==='POST');
+    const denied=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/switch/save'&&r.request().method()==='POST');
     await page.getByRole('button',{name:'Save configuration',exact:true}).click();assert.equal((await denied).status(),409);
     await page.locator('#toast').getByText('Configuration changed while editing; reload and retry',{exact:true}).waitFor();
     assert.deepEqual((await state()).configuration_status,beforeSave.configuration_status);
-  }finally{await page.unroute(saveURL);}
+  }finally{await page.unroute(saveRoute);}
   await page.getByRole('button',{name:'Save configuration',exact:true}).focus();
   await clockRefresh();
   assert.equal(await page.locator('#save-configuration').evaluate(el=>el===document.activeElement),true);
@@ -1331,7 +1332,7 @@ const path = require('node:path');
   assert.equal(dirtyLab.configuration_status.startup_revision,savedStartup.configuration_status.startup_revision);
   await page.locator('nav button[data-id=settings]').click();await page.locator('button[data-action=reboot]').click();
   await page.locator('dialog').getByText(/Discard unsaved switch settings/).waitFor();
-  const bootResponse=page.waitForResponse(r=>r.url().endsWith('/api/v1/switch/reboot')&&r.request().method()==='POST');
+  const bootResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/switch/reboot'&&r.request().method()==='POST');
   await page.locator('dialog').getByRole('button',{name:'Reboot switch',exact:true}).click();assert.equal((await bootResponse).status(),200);await page.locator('dialog[open]').waitFor({state:'hidden'});
   const booted=await state();assert.equal(booted.vlans['3099'].name,'Saved browser VLAN');
   assert.equal(booted.endpoints[endpoint.id].name,'Durable browser endpoint');assert.deepEqual(booted.attachments,dirtyLab.attachments);
@@ -1354,7 +1355,7 @@ const path = require('node:path');
   await page.getByRole('button',{name:'Add port',exact:true}).click();
   await page.getByLabel('Name',{exact:true}).fill('Browser added port');
   await page.getByLabel('Speed (bits/s)',{exact:true}).fill('2500000000');await page.getByLabel('MTU',{exact:true}).fill('9000');
-  const addResponse=page.waitForResponse(r=>r.url()===portsURL&&r.request().method()==='POST');
+  const addResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/ports'&&r.request().method()==='POST');
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();
   const addedResponse=await addResponse;assert.equal(addedResponse.status(),200);
   const addedID=(await addedResponse.json()).id;
@@ -1378,7 +1379,7 @@ const path = require('node:path');
   assert.ok((await page.locator('dialog').textContent()).includes('supplicant profiles are kept'));
   // A real concurrent mutation invalidates the confirmation, without deleting anything.
   assert.equal((await page.request.post(new URL('/api/v1/clock/pause',fixtureURL).href,{headers:{'X-CSRF-Token':auth.csrf_token},data:{expected_configuration_revision:attachedInventory.configuration_revision}})).status(),200);
-  const stalePortDelete=page.waitForResponse(r=>r.url()===portsURL+'/'+addedID&&r.request().method()==='DELETE');
+  const stalePortDelete=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/ports/'+addedID&&r.request().method()==='DELETE');
   await page.locator('dialog').getByRole('button',{name:'Delete port',exact:true}).click();
   const rejectedDelete=await stalePortDelete;assert.equal(rejectedDelete.status(),409);
   assert.equal(rejectedDelete.request().postDataJSON().expected_configuration_revision,attachedInventory.configuration_revision);
@@ -1387,7 +1388,7 @@ const path = require('node:path');
   await page.getByRole('button',{name:'Cancel',exact:true}).click();await clockRefresh();
   await detail.getByRole('button',{name:'Configure port',exact:true}).click();
   await page.locator('dialog').getByRole('button',{name:'Delete port',exact:true}).click();
-  const deletePortResponse=page.waitForResponse(r=>r.url()===portsURL+'/'+addedID&&r.request().method()==='DELETE');
+  const deletePortResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/ports/'+addedID&&r.request().method()==='DELETE');
   await page.locator('dialog').getByRole('button',{name:'Delete port',exact:true}).click();assert.equal((await deletePortResponse).status(),200);
   await page.locator('dialog[open]').waitFor({state:'hidden'});
   const deletedInventory=await state();assert.equal(deletedInventory.ports[addedID],undefined);
@@ -1420,7 +1421,7 @@ const path = require('node:path');
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();
   assert.equal(await page.getByLabel('Name',{exact:true}).inputValue(),'');
   assert.equal(await page.getByLabel('Speed (bits/s)',{exact:true}).inputValue(),'1000000000');assert.equal(await page.getByLabel('MTU',{exact:true}).inputValue(),'1500');
-  const restoreResponse=page.waitForResponse(r=>r.url()===portsURL&&r.request().method()==='POST');
+  const restoreResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/ports'&&r.request().method()==='POST');
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();assert.equal((await restoreResponse).status(),200);
   const restoredID=(await (await restoreResponse).json()).id;
   await page.locator('dialog[open]').waitFor({state:'hidden'});

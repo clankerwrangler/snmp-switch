@@ -529,7 +529,15 @@ def _run_git_capture(args: Sequence[str], cwd: Path) -> subprocess.CompletedProc
     )
 
 
-def do_update(*, repo_root: Path, runner: Runner) -> int:
+def _head_sha(repo_root: Path) -> str:
+    try:
+        res = _run_git_capture(["rev-parse", "HEAD"], repo_root)
+    except FileNotFoundError:
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def do_update(*, repo_root: Path, runner: Runner, force: bool = False) -> int:
     if not repo_root.is_dir():
         print(f"Error: repository directory not found: {repo_root}.", file=sys.stderr)
         return 1
@@ -574,6 +582,8 @@ def do_update(*, repo_root: Path, runner: Runner) -> int:
         print("Commit, stash (`git stash`), or discard your local changes and retry.", file=sys.stderr)
         return 1
 
+    before = _head_sha(repo_root)
+
     print("Pulling latest changes (git pull --ff-only)...", flush=True)
     pull_rc = _invoke_runner(runner, ["git", "pull", "--ff-only"], repo_root)
     if pull_rc != 0:
@@ -583,6 +593,11 @@ def do_update(*, repo_root: Path, runner: Runner) -> int:
             file=sys.stderr,
         )
         return pull_rc
+
+    after = _head_sha(repo_root)
+    if not force and before and after and before == after:
+        print(f"Already up to date ({after[:7]}); skipping rebuild.", flush=True)
+        return 0
 
     cli_script = _resolve_cli_script(repo_root)
     print("Rebuilding and restarting Switch Lab...", flush=True)
@@ -1034,7 +1049,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--build", action="store_true", help="Rebuild image before starting")
 
     sub.add_parser("rebuild", help="Rebuild and start (docker compose up --build -d)")
-    sub.add_parser("update", help="Pull latest changes and rebuild (git pull --ff-only, then rebuild)")
+    p_update = sub.add_parser("update", help="Pull latest changes and rebuild if updated (git pull --ff-only)")
+    p_update.add_argument("--force", action="store_true", help="Rebuild even if already up to date")
     sub.add_parser("down", help="Stop and remove containers (docker compose down)")
     sub.add_parser("stop", help="Stop containers (docker compose stop)")
     sub.add_parser("restart", help="Restart containers (docker compose restart)")
@@ -1123,7 +1139,7 @@ def main(
         if args.command == "rebuild":
             return run_compose(repo_root, ["up", "--build", "-d"], runner)
         if args.command == "update":
-            return do_update(repo_root=repo_root, runner=runner)
+            return do_update(repo_root=repo_root, runner=runner, force=args.force)
         if args.command == "down":
             return run_compose(repo_root, ["down"], runner)
         if args.command == "stop":

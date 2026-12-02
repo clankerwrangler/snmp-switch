@@ -50,7 +50,7 @@ def test_a_fixed_container_port_wins_over_the_saved_port_and_is_reported(store, 
         state = c.get("/api/v1/state").json()
         assert state["snmp"]["port"] == 1161, "the saved port is kept for native use"
         assert state["snmp_status"]["listener_ready"]
-        assert c.app.state.adapter.binding == ("127.0.0.1", fixed)
+        assert c.app.state.topology.get_adapter().binding == ("127.0.0.1", fixed)
 
 
 def test_natively_the_saved_port_is_the_listener(store, monkeypatch):

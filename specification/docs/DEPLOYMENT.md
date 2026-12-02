@@ -4,7 +4,7 @@ This guide covers Docker configuration, host storage, multi-switch topologies, n
 
 ## Docker configuration
 
-Run `./switchlab.sh` (`.\switchlab.ps1` on Windows PowerShell) to configure and manage the container without editing Compose files. `./switchlab.sh setup` writes `.env` (including `COMPOSE_FILE`) and any bridge port override so both `./switchlab.sh up` and `docker compose up -d` use the active profile. Run `./switchlab.sh update` (`.\switchlab.ps1 update` on Windows) to fast-forward a clean Git checkout (`git pull --ff-only`) and rebuild the container with the updated launcher.
+Run `./switchlab.sh` (`.\switchlab.ps1` on Windows PowerShell) to configure and manage the container without editing Compose files. `./switchlab.sh setup` writes `.env` (including `COMPOSE_FILE`) and any bridge port override so both `./switchlab.sh up` and `docker compose up -d` use the active profile. Run `./switchlab.sh update` (`.\switchlab.ps1 update` on Windows) to fast-forward a clean Git checkout (`git pull --ff-only`) and rebuild the container with the updated launcher when new commits are pulled (pass `--force` to rebuild even when already up to date).
 
 To configure environment variables manually, copy [`.env.example`](../../.env.example) to `.env`:
 
@@ -25,7 +25,7 @@ On Linux, `./switchlab.sh` automatically creates `./data` and `./secrets` (`0700
 
 ## Multi-switch topologies
 
-Switch Lab runs multiple virtual switches and inter-switch links inside one container. Each switch has its own ports, VLANs, FDB, SNMP listener, and RADIUS policy; endpoints, supplicant templates, and certificates/CSRs live in one shared lab library, and SNMP access or RADIUS settings can be copied between switches.
+Switch Lab runs 0 or more peer virtual switches and inter-switch links inside one container (fresh installations seed one switch, and any switch can be added or deleted). Each switch has its own ports, VLANs, FDB, SNMP listener, and RADIUS policy; endpoints, supplicant templates, certificates/CSRs, and the simulation clock live at the shared lab layer, and SNMP access, VLANs, or RADIUS settings can be copied between switches.
 
 Run `./switchlab.sh setup` and choose one of the two multi-switch profiles:
 

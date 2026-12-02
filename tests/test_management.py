@@ -221,8 +221,9 @@ def test_queued_write_rechecks_logout_at_actual_io_boundary(store):
                     waiting.set()
                     return await super().__aenter__()
             waiting = asyncio.Event()
-            gate = app.state.adapter.io_lock = Gate()
-            before = app.state.engine.state.configuration_revision
+            gate = app.state.topology.io_lock = Gate()
+            eng = app.state.topology.get_engine()
+            before = eng.state.configuration_revision
             await gate.acquire()
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver", cookies=admin[0], headers={"X-CSRF-Token": admin[1]}) as remote:
                 pending = asyncio.create_task(remote.patch("/api/v1/switch", json={"expected_configuration_revision": before, "name": "must-not-apply"}))
@@ -232,8 +233,8 @@ def test_queued_write_rechecks_logout_at_actual_io_boundary(store):
                 finally:
                     gate.release()
                 assert (await asyncio.wait_for(pending, 3)).status_code == 401
-                assert app.state.engine.state.configuration_revision == before
-                assert app.state.engine.state.cfg.switch.name != "must-not-apply"
+                assert eng.state.configuration_revision == before
+                assert eng.state.cfg.switch.name != "must-not-apply"
         client.portal.call(exercise)
 
 

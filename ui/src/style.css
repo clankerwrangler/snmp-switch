@@ -132,9 +132,9 @@ header.sticky-bar .configuration-actions button{padding:7px 11px;font-size:11px}
 .port:not(.up) .port-ep-icon{color:#7c8a74}
 .ep-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;border-radius:6px;background:#eff5e6;border:1px solid #d5e3c2;color:#3d5d2b}
 .ep-icon-md{width:28px;height:28px}
-.ep-icon-md .ep-icon-svg{width:15px;height:15px;display:block}
+.ep-icon-md .ep-icon-svg{width:16px;height:16px;display:block}
 .ep-icon-sm{width:24px;height:24px;border-radius:5px}
-.ep-icon-sm .ep-icon-svg{width:13px;height:13px;display:block}
+.ep-icon-sm .ep-icon-svg{width:16px;height:16px;display:block}
 .ep-icon.muted-icon{background:#f3f5ef;border-color:#dfe4d9;color:#7e8b76}
 .ep-identity{display:flex;align-items:center;gap:10px;min-width:0}
 .ep-identity-text{min-width:0;overflow-wrap:anywhere}
@@ -230,15 +230,15 @@ footer .footer-danger{margin-right:auto}
 #toast{opacity:0;pointer-events:none;transition:transform .2s,opacity .2s}
 #toast.show{opacity:1;pointer-events:auto;transform:translateX(-50%)}
 
-.ui-icon{width:15px;height:15px;display:block;flex-shrink:0}
-.ui-icon-sm{width:14px;height:14px}
+.ui-icon{width:16px;height:16px;display:block;flex-shrink:0}
+.ui-icon-sm{width:16px;height:16px}
 .brand-icon{width:22px;height:22px;flex-shrink:0;color:#d3ed83}
 .nav-icon{width:16px;height:16px;display:block}
 nav button>span{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex-shrink:0}
 .notice>span{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex-shrink:0;color:#6f8642}
-.notice-icon{width:18px;height:18px;display:block}
-.empty-svg{width:26px;height:26px;display:block}
-.summary-icon{width:14px;height:14px;display:inline-block;vertical-align:-2px;margin-right:5px;color:#6b7a68}
+.notice-icon{width:16px;height:16px;display:block}
+.empty-svg{width:32px;height:32px;display:block}
+.summary-icon{width:16px;height:16px;display:inline-block;vertical-align:-3px;margin-right:5px;color:#6b7a68}
 #simulation summary{display:inline-flex;align-items:center;gap:2px}
 #simulation summary::-webkit-details-marker{margin-right:4px}
 .simulation-panel{width:228px}
@@ -246,11 +246,11 @@ nav button>span{display:inline-flex;align-items:center;justify-content:center;wi
 .simulation-panel .sim-step-btn{height:32px;padding:0 11px;font-size:11px;font-weight:600;color:#344638}
 
 .btn-with-icon{display:inline-flex;align-items:center;justify-content:center;gap:6px}
-.btn-with-icon .ui-icon{width:14px;height:14px}
+.btn-with-icon .ui-icon{width:16px;height:16px}
 .auth-form button[type=submit]{align-items:center}
 .dialog-head .close{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;border-radius:6px;right:18px;top:16px;color:#78896a}
 .dialog-head .close:hover{background:#eef3e8;color:#273a1f;box-shadow:none}
-.dialog-head .close .ui-icon{width:17px;height:17px}
+.dialog-head .close .ui-icon{width:16px;height:16px}
 
 button.icon-btn{
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
@@ -262,9 +262,9 @@ button.icon-btn{
 button.icon-btn:hover{background:#eef3e8;border-color:#c6d3bc;color:#23371e;box-shadow:0 1px 3px #1c342112}
 button.icon-btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
 button.icon-btn.icon-btn-sm{width:28px;height:28px;border-radius:5px}
-button.icon-btn.icon-btn-sm .ui-icon{width:14px;height:14px}
-button.icon-btn.icon-btn-xs{width:22px;height:22px;border-radius:4px;border-color:#d8e2cf;background:#f7faf3;color:#4c633c}
-button.icon-btn.icon-btn-xs .ui-icon{width:12px;height:12px}
+button.icon-btn.icon-btn-sm .ui-icon{width:16px;height:16px}
+button.icon-btn.icon-btn-xs{width:24px;height:24px;border-radius:4px;border-color:#d8e2cf;background:#f7faf3;color:#4c633c}
+button.icon-btn.icon-btn-xs .ui-icon{width:16px;height:16px}
 button.icon-btn.icon-btn-xs:hover{background:#e7f1dc;border-color:#bfd2ad;color:#23371e}
 button.icon-btn.icon-btn-quiet{background:transparent;border-color:#d8dfd0;color:#62735b}
 button.icon-btn.icon-btn-quiet:hover{background:#edf2e6;border-color:#c4d1ba;color:#273b20}
@@ -372,11 +372,44 @@ header.sticky-bar .configuration-actions button.icon-btn,
   .source-row-meta{grid-template-columns:1fr}
 }
 
-/* Dark sidebar footer compact icon toolbar */
+/* Dark sidebar footer compact icon toolbar & 0-switch workspace box */
+.workspace-empty{justify-content:space-between;gap:8px}
+.workspace-empty>div{min-width:0;flex:1}
+.empty-dot{display:inline-block;background:#687668;width:6px;height:6px;border-radius:50%;flex-shrink:0}
 .sidebar-actions{display:flex;align-items:center;gap:6px}
 button.icon-btn.icon-btn-dark{width:32px;height:30px;background:#232a25;border-color:#343e35;color:#aebca9}
+button.icon-btn.icon-btn-dark.icon-btn-sm{width:28px;height:28px}
 button.icon-btn.icon-btn-dark:hover{background:#2f3931;border-color:#4b5a4b;color:#e3f0d3;box-shadow:none}
 button.icon-btn.icon-btn-dark.icon-btn-danger:hover{background:#3a2725;border-color:#6e433d;color:#f0aba1}
+
+/* Inline toggle row (e.g. RADIUS attribute policy VSA toggle) */
+.inline-toggle-row{
+  display:flex;align-items:center;justify-content:space-between;gap:14px;
+  padding:11px 0 13px;border-bottom:1px solid #edf1e7;margin-bottom:4px;
+}
+.inline-toggle-text{min-width:0;flex:1}
+.inline-toggle-text label{display:block;font-size:12px;font-weight:600;color:#2c3e2a;cursor:pointer;line-height:1.35}
+.inline-toggle-text small{display:block;font-size:10px;color:var(--muted);margin-top:3px;line-height:1.45}
+input.toggle-switch{
+  appearance:none;-webkit-appearance:none;
+  position:relative;flex-shrink:0;
+  width:36px;height:20px;margin:0;padding:0;
+  border-radius:999px;border:1px solid #c6d0bf;background:#dde4d7;
+  cursor:pointer;transition:background .15s,border-color .15s;
+}
+input.toggle-switch::after{
+  content:'';position:absolute;top:2px;left:2px;
+  width:14px;height:14px;border-radius:50%;
+  background:#fff;box-shadow:0 1px 2px #1c342129;
+  transition:transform .15s ease;
+}
+input.toggle-switch:checked{background:#6d9942;border-color:#5a8433}
+input.toggle-switch:checked::after{transform:translateX(16px)}
+input.toggle-switch:disabled{opacity:.5;cursor:not-allowed}
+
+/* Calm 0-switch notice strip on hybrid lab/switch pages (e.g. RADIUS) */
+.empty-lab-card .empty{padding:52px 28px 56px}
+.radius-empty-notice{margin-bottom:20px}
 
 /* Floating viewport-clamped tooltip */
 #ui-tooltip{

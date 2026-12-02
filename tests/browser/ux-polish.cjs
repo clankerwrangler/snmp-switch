@@ -123,8 +123,10 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     return route.fulfill({json: {configuration_revision: cur.configuration_revision}});
   };
   const statusRoute = route => route.fulfill({json: {ready: true, listener_ready: true, reason: 'ready'}});
-  await page.route(url('/snmp/settings'), settingsRoute);
-  await page.route(url('/snmp/status'), statusRoute);
+  const snmpSettingsM = u => u.pathname === '/api/v1/snmp/settings';
+  const snmpStatusM = u => u.pathname === '/api/v1/snmp/status';
+  await page.route(snmpSettingsM, settingsRoute);
+  await page.route(snmpStatusM, statusRoute);
   try {
     await page.locator('#snmp-quick-setup').getByRole('button', {name: 'Set up SNMP', exact: true}).click();
     await dialog.locator('select[name=quick_version]').selectOption('3');
@@ -138,8 +140,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     const qUser = Object.values(quickState.credentials).find(c => c.username === 'quickv3');
     assert.ok(qUser && qUser.group_id && quickState.groups[qUser.group_id].polling.enabled);
   } finally {
-    await page.unroute(url('/snmp/settings'), settingsRoute);
-    await page.unroute(url('/snmp/status'), statusRoute);
+    await page.unroute(snmpSettingsM, settingsRoute);
+    await page.unroute(snmpStatusM, statusRoute);
   }
 
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
@@ -153,7 +155,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   const beforeReboot = await state();
   await page.locator('#reboot-switch').click();
   await dialog.getByText(/Discard unsaved switch settings/).waitFor();
-  const rebootResp = page.waitForResponse(r => r.url().endsWith('/api/v1/switch/reboot') && r.request().method() === 'POST');
+  const rebootResp = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/switch/reboot' && r.request().method() === 'POST');
   await dialog.getByRole('button', {name: 'Reboot switch', exact: true}).click();
   assert.equal((await rebootResp).status(), 200);
   await dialog.waitFor({state: 'hidden'});
@@ -212,7 +214,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
 
   // Inline quick Admin down / Admin up and Force link fault / Clear link fault toggles.
   const patchPort = async (selector, nextLabel) => {
-    const resp = page.waitForResponse(r => r.url().endsWith(`/api/v1/ports/${targetPort.id}`) && r.request().method() === 'PATCH');
+    const resp = page.waitForResponse(r => new URL(r.url()).pathname === `/api/v1/ports/${targetPort.id}` && r.request().method() === 'PATCH');
     await page.locator(selector).click();
     assert.equal((await resp).status(), 200);
     await page.locator(`${selector}[aria-label="${nextLabel}"]`).waitFor();
@@ -264,11 +266,11 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));
   await screenshot('ux-overview-multiselect-desktop.png');
   // Quick bulk Admin down -> Admin up from multi-port panel.
-  const bulkDown = page.waitForResponse(r => r.url().endsWith('/api/v1/ports/bulk') && r.request().method() === 'POST');
+  const bulkDown = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/ports/bulk' && r.request().method() === 'POST');
   await page.locator('.multi-port-detail').getByRole('button', {name: 'Admin down', exact: true}).click();
   assert.equal((await bulkDown).status(), 200);
   for (const p of ports.slice(1, 4)) assert.equal((await state()).ports[p.id].admin_up, false);
-  const bulkUp = page.waitForResponse(r => r.url().endsWith('/api/v1/ports/bulk') && r.request().method() === 'POST');
+  const bulkUp = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/ports/bulk' && r.request().method() === 'POST');
   await page.locator('.multi-port-detail').getByRole('button', {name: 'Admin up', exact: true}).click();
   assert.equal((await bulkUp).status(), 200);
   for (const p of ports.slice(1, 4)) assert.equal((await state()).ports[p.id].admin_up, true);
@@ -401,7 +403,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     }
     return route.fulfill({response: actual, json: body});
   };
-  await page.route(url('/state'), authMockRoute);
+  const authStateM = u => u.pathname === '/api/v1/state';
+  await page.route(authStateM, authMockRoute);
   try {
     await page.locator('nav button[data-id=endpoints]').click();
     await page.locator('table .ep-icon[data-icon-kind="laptop"] svg').waitFor();
@@ -593,7 +596,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     await authHistoryDetails.locator(':scope > summary').click();
     assert.equal(await authHistoryDetails.evaluate(el => el.open), false);
   } finally {
-    await page.unroute(url('/state'), authMockRoute);
+    await page.unroute(authStateM, authMockRoute);
   }
 
   // Test explicit Device icon override persists via metadata.icon.
@@ -730,6 +733,18 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator('nav button[data-id=radius]').click();
   await page.locator('#radius-ca-materials').waitFor();
   await page.locator('#radius-client-materials').waitFor();
+  // Verify inline RADIUS attribute policy VSA toggle updates immediately via PATCH /radius/settings.
+  const vsaToggle = page.locator('#radius-accept-non-rfc');
+  await vsaToggle.waitFor();
+  assert.equal(await vsaToggle.isChecked(), true);
+  const vsaOff = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/radius/settings' && r.request().method() === 'PATCH');
+  await vsaToggle.uncheck();
+  assert.equal((await vsaOff).status(), 200);
+  assert.equal((await state()).radius.accept_non_rfc_attributes, false);
+  const vsaOn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/radius/settings' && r.request().method() === 'PATCH');
+  await vsaToggle.check();
+  assert.equal((await vsaOn).status(), 200);
+  assert.equal((await state()).radius.accept_non_rfc_attributes, true);
   assert.equal((await page.locator('#radius-accounting h2').textContent()).trim(), 'Accounting');
   assert.equal((await page.locator('#radius-accounting .card-title-row .pill').textContent()).trim(), 'Disabled');
   assert.equal((await page.locator('#radius-dynamic h2').textContent()).trim(), 'Dynamic authorization clients (CoA / Disconnect)');
@@ -740,6 +755,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
 
   await page.locator('nav button[data-id=topology]').click();
   assert.equal(await page.locator('#topology-map button').count(), 0, 'Topology map header must not duplicate Add/Connect buttons');
+  const firstSwitchId = (await state()).switch_id;
   await page.locator('#topology-switches').getByRole('button', {name: 'Add switch', exact: true}).click();
   await dialog.getByLabel('Switch name', {exact: true}).fill('Edge-SW-2');
   await dialog.getByLabel('Switch ID', {exact: true}).fill('ux-sw-2');
@@ -747,13 +763,13 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await dialog.getByLabel('Management IP', {exact: true}).fill('10.10.0.12');
   await dialog.getByRole('button', {name: 'Create switch', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
-  // Connect default and Edge-SW-2 for a clean Topology screenshot with live LLDP neighbors.
-  const freeOnDefault = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
-  if (freeOnDefault) {
+  // Connect first switch and Edge-SW-2 for a clean Topology screenshot with live LLDP neighbors.
+  const freeOnFirst = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
+  if (freeOnFirst) {
     await page.getByRole('button', {name: 'Connect switches', exact: true}).first().click();
     await dialog.getByRole('button', {name: 'Connect link', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
-    await page.locator('#active-switch').selectOption('default');
+    await page.locator('#active-switch').selectOption(firstSwitchId);
     await page.locator('#topology-lldp').getByText('Edge-SW-2').first().waitFor();
   }
   await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('show'));

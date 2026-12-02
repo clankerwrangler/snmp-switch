@@ -566,6 +566,23 @@
       }
     },
     "/api/v1/radius/materials": {
+      "get": {
+        "tags": [
+          "radius"
+        ],
+        "summary": "Read Radius Materials",
+        "operationId": "read_radius_materials_api_v1_radius_materials_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "radius"
@@ -722,6 +739,23 @@
       }
     },
     "/api/v1/radius/templates": {
+      "get": {
+        "tags": [
+          "radius"
+        ],
+        "summary": "Read Radius Templates",
+        "operationId": "read_radius_templates_api_v1_radius_templates_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "radius"
@@ -1206,22 +1240,12 @@
       }
     },
     "/api/v1/endpoints": {
-      "post": {
+      "get": {
         "tags": [
           "endpoints"
         ],
-        "summary": "Endpoint-Create Post  Endpoints",
-        "operationId": "endpoint_create_POST__endpoints_api_v1_endpoints_post",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EndpointCreate"
-              }
-            }
-          }
-        },
+        "summary": "Read Endpoints",
+        "operationId": "read_endpoints_api_v1_endpoints_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1230,40 +1254,25 @@
                 "schema": {}
               }
             }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
           }
         }
       },
-      "get": {
-        "summary": "Read Endpoints",
-        "operationId": "read_endpoints_api_v1_endpoints_get",
-        "parameters": [
-          {
-            "name": "switch_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Switch Id"
-            }
-          }
+      "post": {
+        "tags": [
+          "endpoints"
         ],
+        "summary": "Endpoint-Create Post  Endpoints",
+        "operationId": "endpoint_create_POST__endpoints_api_v1_endpoints_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EndpointCreate"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1362,8 +1371,11 @@
         }
       },
       "get": {
-        "summary": "Read One Endpoints",
-        "operationId": "read_one_endpoints_api_v1_endpoints__id__get",
+        "tags": [
+          "endpoints"
+        ],
+        "summary": "Read One Endpoint",
+        "operationId": "read_one_endpoint_api_v1_endpoints__id__get",
         "parameters": [
           {
             "name": "id",
@@ -1372,22 +1384,6 @@
             "schema": {
               "type": "string",
               "title": "Id"
-            }
-          },
-          {
-            "name": "switch_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Switch Id"
             }
           }
         ],

@@ -6,9 +6,13 @@ An SNMP switch simulator with a web UI for single-switch and multi-switch topolo
 
 ## Quick start
 
-Launch the interactive menu from this directory (`.\switchlab.ps1` on Windows PowerShell):
+**Requirements:** [Docker](https://docs.docker.com/get-docker/) (with Docker Compose), [Git](https://git-scm.com/), and **Python 3** (for the `./switchlab.sh` / `.\switchlab.ps1` launcher scripts; `docker compose up -d --build` works directly without Python).
+
+Clone the repository and launch the interactive menu (`.\switchlab.ps1` on Windows PowerShell):
 
 ```sh
+git clone https://github.com/clankerwrangler/snmp-switch.git
+cd snmp-switch
 ./switchlab.sh
 ```
 
@@ -18,7 +22,7 @@ Or run the short commands directly:
 ./switchlab.sh setup     # guided first-time or multi-switch setup
 ./switchlab.sh up        # start with the active .env profile
 ./switchlab.sh rebuild   # rebuild image and start
-./switchlab.sh update    # pull latest changes and rebuild
+./switchlab.sh update    # pull latest changes and rebuild if updated
 ./switchlab.sh stop      # stop Switch Lab
 ```
 

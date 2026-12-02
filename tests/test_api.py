@@ -10,6 +10,38 @@ def session(store):
     return TestClient(create_app(store,cfg))
 
 
+def _eng(client):
+    return client.app.state.topology.get_engine()
+
+
+def _seed_v2(store, cfg, *, switch_id='sw-1', engine_identity=None, engine_boots=None):
+    endpoints = cfg.get('endpoints', {}) if isinstance(cfg, dict) else {}
+    radius = cfg.get('radius', {}) if isinstance(cfg, dict) else {}
+    materials = radius.get('materials', {}) if isinstance(radius, dict) else {}
+    templates = radius.get('templates', {}) if isinstance(radius, dict) else {}
+    with store.transaction():
+        store.put('topology', {
+            'schema_version': 2,
+            'initialized': True,
+            'switches': [switch_id],
+            'links': {},
+            'paused': bool(cfg.get('paused', False)) if isinstance(cfg, dict) else False,
+            'revision': 1,
+            'configuration_revision': 1,
+        })
+        store.put('lab_catalog', {
+            'endpoints': endpoints,
+            'materials': materials,
+            'templates': templates,
+        })
+        scoped = store.scoped(switch_id)
+        scoped.put('configuration', cfg)
+        if engine_identity is not None:
+            scoped.put('engine_identity', engine_identity)
+        if engine_boots is not None:
+            scoped.put('engine_boots', engine_boots)
+
+
 def sign_in(client,store):
     result=client.post('/api/v1/auth/setup',json={'password':'fixture-password-123'})
     assert result.status_code==200,result.text
@@ -67,10 +99,10 @@ def test_secrets_redacted_encrypted_and_scenario_preserved(store):
         assert 'fixture-secret-value' not in state
         assert 'fixture-secret-value' not in c.get('/api/v1/snmp/credentials').text
         assert change(c,f'/snmp/credentials/{cid}',{'enabled':False},'PUT').status_code==200
-        assert c.app.state.engine.state.cfg.credentials[cid].community=='fixture-secret-value'
-        assert cid not in store.load().credentials
+        assert _eng(c).state.cfg.credentials[cid].community=='fixture-secret-value'
+        assert cid not in store.scoped('sw-1').load().credentials
         assert change(c,'/switch/save').status_code==200
-        assert store.load().credentials[cid].community=='fixture-secret-value'
+        assert store.scoped('sw-1').load().credentials[cid].community=='fixture-secret-value'
         assert b'fixture-secret-value' not in b''.join(bytes(x[0]) for x in store.db.execute('SELECT value FROM kv'))
         scenario=c.get('/api/v1/scenarios/export').json()
         assert 'credentials' not in scenario and 'identity' not in json.dumps(scenario)
@@ -86,7 +118,7 @@ def test_new_snmp_port_and_validation(store):
         assert c.get('/api/v1/state').json()['snmp']['port']==161
         for port in (1,161,1161,65535):
             assert change(c,'/snmp/settings',{'port':port},'PATCH').status_code==200
-            assert c.app.state.engine.state.cfg.snmp.port==port
+            assert _eng(c).state.cfg.snmp.port==port
         before=revision(c)
         for port in (0,65536):
             assert change(c,'/snmp/settings',{'port':port},'PATCH').status_code==422
@@ -98,7 +130,7 @@ def test_new_snmp_port_and_validation(store):
 def test_saved_snmp_port_and_explicit_standard_port_upgrade(store,saved_port):
     cfg=initial_configuration(4).model_dump(mode='json')
     cfg['snmp']['port']=saved_port
-    with store.db:store.put('configuration',cfg)
+    _seed_v2(store,cfg)
     with session(store) as c:
         sign_in(c,store)
         assert c.get('/api/v1/state').json()['snmp']['port']==saved_port
@@ -108,9 +140,9 @@ def test_saved_snmp_port_and_explicit_standard_port_upgrade(store,saved_port):
         c.headers['X-CSRF-Token']=login.json()['csrf_token']
         assert c.get('/api/v1/state').json()['snmp']['port']==saved_port
         assert change(c,'/snmp/settings',{'port':161},'PATCH').status_code==200
-        assert store.load().snmp.port==saved_port
+        assert store.scoped('sw-1').load().snmp.port==saved_port
         assert change(c,'/switch/save').status_code==200
-        assert store.load().snmp.port==161
+        assert store.scoped('sw-1').load().snmp.port==161
     with session(store) as c:
         assert c.post('/api/v1/auth/login',json={'password':'fixture-password-123'}).status_code==200
         snmp=c.get('/api/v1/state').json()['snmp']
@@ -128,7 +160,7 @@ def test_notification_target_default_and_configurable_port(store):
         assert c.get('/api/v1/state').json()['targets'][tid]['port']==162
         assert change(c,f'/notifications/targets/{tid}',{'address':'127.0.0.1','credential_id':credential.json()['id'],'port':2162},'PUT').status_code==200
         assert c.get('/api/v1/state').json()['targets'][tid]['port']==2162
-        assert c.app.state.engine.state.cfg.targets[tid].port==2162
+        assert _eng(c).state.cfg.targets[tid].port==2162
 
 
 def test_rejected_request_no_effect_and_body_limits(store):
@@ -174,7 +206,7 @@ def test_explicit_development_overlay_and_persistence(store,tmp_path,monkeypatch
 def test_malformed_saved_identity_keeps_setup_available(store):
     cfg=initial_configuration(4).model_dump(mode='json')
     cfg['switch']['identity']['sys_object_id']='malformed'
-    with store.db:store.put('configuration',cfg)
+    _seed_v2(store,cfg)
     with session(store) as c:
         sign_in(c,store)
         result=c.get('/api/v1/state').json()
@@ -318,13 +350,13 @@ def test_legacy_setup_token_cleanup_preserves_active_data(tmp_path):
         store.put('setup_token', 'obsolete-fixture-token')
         store.put('unrelated', {'preserved': True})
     saved_hash = store.db.execute("SELECT value FROM kv WHERE key='admin_hash'").fetchone()[0]
-    saved_config = store.load()
+    saved_config = store.scoped('sw-1').load()
     store.close()
     store = Store(path, key)
     try:
         assert store.db.execute("SELECT value FROM kv WHERE key='setup_token'").fetchone() is None
         assert store.db.execute("SELECT value FROM kv WHERE key='admin_hash'").fetchone()[0] == saved_hash
-        assert store.load() == saved_config
+        assert store.scoped('sw-1').load() == saved_config
         assert store.get('unrelated') == {'preserved': True}
         with session(store) as c:
             assert c.post('/api/v1/auth/login', json={'password': 'fixture-password-123'}).status_code == 200
@@ -339,16 +371,16 @@ def test_optional_networks_and_saved_filters(store):
         created = change(c, '/snmp/credentials', {'label': 'unrestricted', 'community': 'networks-fixture'})
         assert created.status_code == 200
         cid = created.json()['id']
-        assert c.app.state.engine.state.cfg.credentials[cid].polling.networks == []
+        assert _eng(c).state.cfg.credentials[cid].polling.networks == []
         explicit = ['127.0.0.0/8', '::1/128']
         assert change(c, f'/snmp/credentials/{cid}', {'polling': {'networks': explicit}}, 'PUT').status_code == 200
         assert change(c, f'/snmp/credentials/{cid}', {'label': 'renamed'}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].polling.networks == explicit
+        assert _eng(c).state.cfg.credentials[cid].polling.networks == explicit
         before = revision(c)
         assert change(c, f'/snmp/credentials/{cid}', {'polling': {'networks': ['']}}, 'PUT').status_code == 422
-        assert revision(c) == before and c.app.state.engine.state.cfg.credentials[cid].polling.networks == explicit
+        assert revision(c) == before and _eng(c).state.cfg.credentials[cid].polling.networks == explicit
         assert change(c, f'/snmp/credentials/{cid}', {'polling': {'networks': []}}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].polling.networks == []
+        assert _eng(c).state.cfg.credentials[cid].polling.networks == []
 
 
 def test_protocol_fields_redaction_and_explicit_version_change(store):
@@ -365,10 +397,10 @@ def test_protocol_fields_redaction_and_explicit_version_change(store):
             return state
         assert public()['has_community']
         assert not {'username', 'security_level', 'has_auth_key', 'has_priv_key'} & public().keys()
-        saved = c.app.state.engine.state.cfg.credentials[cid]
+        saved = _eng(c).state.cfg.credentials[cid]
         assert saved.username == '' and saved.auth_key is None and saved.priv_key is None
         assert change(c, f'/snmp/credentials/{cid}', {'community': '', 'label': 'same version'}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].community == 'v2-fixture'
+        assert _eng(c).state.cfg.credentials[cid].community == 'v2-fixture'
         before = revision(c)
         assert change(c, f'/snmp/credentials/{cid}', {'version': '3'}, 'PUT').status_code == 422
         assert revision(c) == before
@@ -376,15 +408,15 @@ def test_protocol_fields_redaction_and_explicit_version_change(store):
               'auth_key': 'auth-fixture', 'priv_key': 'priv-fixture', 'access_transfer': 'none'}
         assert change(c, f'/snmp/credentials/{cid}', v3, 'PUT').status_code == 200
         assert 'has_community' not in public() and public()['has_auth_key'] and public()['has_priv_key']
-        assert c.app.state.engine.state.cfg.credentials[cid].community is None
+        assert _eng(c).state.cfg.credentials[cid].community is None
         assert change(c, f'/snmp/credentials/{cid}', {'auth_key': '', 'priv_key': '', 'label': 'v3 edit'}, 'PUT').status_code == 200
-        saved = c.app.state.engine.state.cfg.credentials[cid]
+        saved = _eng(c).state.cfg.credentials[cid]
         assert saved.auth_key == 'auth-fixture' and saved.priv_key == 'priv-fixture'
         before = revision(c)
         assert change(c, f'/snmp/credentials/{cid}', {'version': '2c'}, 'PUT').status_code == 422
         assert revision(c) == before
         assert change(c, f'/snmp/credentials/{cid}', {'version': '2c', 'community': 'new-v2-fixture', 'access_transfer': 'none'}, 'PUT').status_code == 200
-        saved = c.app.state.engine.state.cfg.credentials[cid]
+        saved = _eng(c).state.cfg.credentials[cid]
         assert saved.username == '' and saved.security_level == 'noAuthNoPriv'
         assert saved.auth_key is None and saved.priv_key is None
         assert not {'username', 'security_level', 'has_auth_key', 'has_priv_key'} & public().keys()
@@ -405,17 +437,16 @@ def test_legacy_inactive_fields_stay_inert_until_version_change(store):
     cfg['credentials']['legacy'] = {'id': 'legacy', 'label': 'legacy', 'community': 'legacy-v2',
         'username': 'hidden-old-user', 'auth_key': 'hidden-old-auth', 'priv_key': 'hidden-old-priv',
         'networks': ['127.0.0.0/8', '::1/128']}
-    with store.db:
-        store.put('configuration', cfg)
+    _seed_v2(store, cfg)
     with session(store) as c:
         sign_in(c, store)
         public = c.get('/api/v1/state').json()['credentials']['legacy']
         assert 'username' not in public and 'has_auth_key' not in public
         assert change(c, '/snmp/credentials/legacy', {'label': 'renamed'}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials['legacy'].polling.networks == ['127.0.0.0/8', '::1/128']
-        assert c.app.state.engine.state.cfg.credentials['legacy'].auth_key == 'hidden-old-auth'
+        assert _eng(c).state.cfg.credentials['legacy'].polling.networks == ['127.0.0.0/8', '::1/128']
+        assert _eng(c).state.cfg.credentials['legacy'].auth_key == 'hidden-old-auth'
         assert change(c, '/snmp/credentials/legacy', {'version': '3', 'security_level': 'authPriv'}, 'PUT').status_code == 422
-        assert c.app.state.engine.state.cfg.credentials['legacy'].community == 'legacy-v2'
+        assert _eng(c).state.cfg.credentials['legacy'].community == 'legacy-v2'
 
 
 @pytest.mark.parametrize("default_host,expected", [
@@ -480,8 +511,7 @@ def test_fresh_listener_overlay_precedence(store, tmp_path, monkeypatch, supplie
 def test_saved_listener_binding_overrides_startup_inputs(store, tmp_path, monkeypatch, host, port):
     cfg = initial_configuration(4)
     cfg.snmp.host, cfg.snmp.port = host, port
-    with store.db:
-        store.put('configuration', cfg.model_dump(mode='json'))
+    _seed_v2(store, cfg.model_dump(mode='json'))
     path = tmp_path / 'startup.json'
     path.write_text(json.dumps({'snmp': {'host': '127.0.0.3', 'port': 3161}}))
     monkeypatch.setenv('SWITCHLAB_CONFIG', str(path))
@@ -543,10 +573,7 @@ def test_legacy_credential_access_migration(store, purpose, enabled):
     original = copy.deepcopy(raw)
     cfg = Configuration.model_validate(raw)
     assert raw == original and cfg.schema_version == 5
-    with store.db:
-        store.put("configuration", raw)
-        store.put("engine_identity", "40000102030405060708090a0b")
-        store.put("engine_boots", 9)
+    _seed_v2(store, raw, engine_identity="40000102030405060708090a0b", engine_boots=9)
     with TestClient(create_app(store)) as c:
         sign_in(c, store)
         state = c.get('/api/v1/state').json()
@@ -558,20 +585,21 @@ def test_legacy_credential_access_migration(store, purpose, enabled):
         assert migrated["enabled"] == enabled and "purpose" not in migrated
         assert group["writing"] == {"enabled": False, "view_id": None, "networks": []}
         assert not {"view_id", "networks", "community", "auth_key", "priv_key"} & migrated.keys()
-        saved = store.load()
+        scoped = store.scoped("sw-1")
+        saved = scoped.load()
         credential = saved.credentials["legacy"]
         assert credential.auth_key == legacy["auth_key"] and credential.priv_key == legacy["priv_key"]
         assert credential.community == legacy["community"]
         assert saved.targets == cfg.targets
         scenario = c.get('/api/v1/scenarios/export').json()
-        assert scenario["schema_version"] == 1
+        assert scenario["schema_version"] == 2
         before = saved.model_dump()
         assert change(c, '/scenarios/import', {"scenario": scenario}).status_code == 200
-        assert store.load().model_dump() == before
-        assert store.get("startup_configuration")["schema_version"] == 5 and store.get("configuration") is None
-        assert store.get("engine_identity") == "40000102030405060708090a0b" and store.get("engine_boots") == 9
+        assert scoped.load().model_dump() == before
+        assert scoped.get("startup_configuration")["schema_version"] == 5 and scoped.get("configuration") is None
+        assert scoped.get("engine_identity") == "40000102030405060708090a0b" and scoped.get("engine_boots") == 9
         assert state["snmp"]["enabled"] is False and state["switch"]["identity"]["sys_object_id"] is None
-    assert store.load().groups[credential.group_id].polling == saved.groups[credential.group_id].polling
+    assert store.scoped("sw-1").load().groups[credential.group_id].polling == saved.groups[credential.group_id].polling
 
 
 @pytest.mark.parametrize("version,credential", [
@@ -600,24 +628,24 @@ def test_shared_credentials_and_partial_polling_access(store):
         created = change(c, '/snmp/credentials', {"label": "Shared", "community": "synthetic-shared"})
         assert created.status_code == 200
         cid = created.json()["id"]
-        assert c.app.state.engine.state.cfg.credentials[cid].polling.enabled is False
+        assert _eng(c).state.cfg.credentials[cid].polling.enabled is False
         access = {"enabled": True, "view_id": "interfaces", "networks": ["127.0.0.0/8"]}
         assert change(c, f'/snmp/credentials/{cid}', {"polling": access}, 'PUT').status_code == 200
         target = change(c, '/notifications/targets', {"address": "127.0.0.1", "credential_id": cid})
         assert target.status_code == 200
         tid = target.json()["id"]
         assert change(c, f'/snmp/credentials/{cid}', {"label": "Renamed", "community": ""}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].polling.model_dump() == access
+        assert _eng(c).state.cfg.credentials[cid].polling.model_dump() == access
         assert change(c, f'/snmp/credentials/{cid}', {"polling": {"enabled": False}}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].polling.model_dump() == {**access, "enabled": False}
-        assert c.app.state.engine.state.cfg.targets[tid].enabled and c.app.state.engine.state.cfg.credentials[cid].enabled
+        assert _eng(c).state.cfg.credentials[cid].polling.model_dump() == {**access, "enabled": False}
+        assert _eng(c).state.cfg.targets[tid].enabled and _eng(c).state.cfg.credentials[cid].enabled
         assert change(c, f'/snmp/credentials/{cid}', {"polling": {"networks": []}}, 'PUT').status_code == 200
-        saved = c.app.state.engine.state.cfg.credentials[cid]
+        saved = _eng(c).state.cfg.credentials[cid]
         assert saved.polling.networks == [] and saved.polling.view_id == 'interfaces' and saved.polling.enabled is False
         assert saved.community == 'synthetic-shared'
         assert change(c, f'/snmp/credentials/{cid}', method='DELETE').status_code == 422
         assert change(c, f'/notifications/targets/{tid}', method='DELETE').status_code == 200
-        assert cid in c.app.state.engine.state.cfg.credentials
+        assert cid in _eng(c).state.cfg.credentials
         assert change(c, f'/snmp/credentials/{cid}', method='DELETE').status_code == 200
 
 
@@ -626,11 +654,11 @@ def test_shared_credentials_and_partial_polling_access(store):
 def test_inline_target_rejects_privilege_fields(store, extra):
     with session(store) as c:
         sign_in(c, store)
-        before = c.app.state.engine.state.cfg.model_dump(mode='json')
+        before = _eng(c).state.cfg.model_dump(mode='json')
         result = change(c, '/notifications/targets', {"address": "127.0.0.1",
                         "new_credential": {"label": "Inline", "community": "synthetic-inline", **extra}})
         assert result.status_code == 422
-        assert c.app.state.engine.state.cfg.model_dump(mode='json') == before
+        assert _eng(c).state.cfg.model_dump(mode='json') == before
         assert 'synthetic-inline' not in result.text
 
 
@@ -644,20 +672,20 @@ def test_inline_target_atomic_creation_and_replacement(store):
         result = response.json(); cid, tid = result['credential_id'], result['id']
         replay = c.post('/api/v1/notifications/targets', json=payload, headers={"Idempotency-Key": "inline-once"})
         assert replay.status_code == 200 and replay.json() == result
-        cfg = c.app.state.engine.state.cfg
+        cfg = _eng(c).state.cfg
         assert len(cfg.credentials) == len(cfg.targets) == 1 and cfg.targets[tid].credential_id == cid
         assert cfg.credentials[cid].enabled and not cfg.credentials[cid].polling.enabled
         assert change(c, f'/snmp/credentials/{cid}', {"enabled": False}, 'PUT').status_code == 200
         assert change(c, f'/notifications/targets/{tid}', {"address": "127.0.0.2", "credential_id": cid}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].enabled is False
+        assert _eng(c).state.cfg.credentials[cid].enabled is False
         replacement = change(c, f'/notifications/targets/{tid}', {"address": "127.0.0.2", "new_credential": {
             "label": "Replacement", "version": "3", "username": "inline-v3", "security_level": "authPriv",
             "auth_key": "synthetic-auth", "priv_key": "synthetic-priv"}}, 'PUT')
         assert replacement.status_code == 200
         new_cid = replacement.json()['credential_id']
-        assert new_cid != cid and len(c.app.state.engine.state.cfg.credentials) == 2
-        assert c.app.state.engine.state.cfg.targets[tid].credential_id == new_cid
-        assert c.app.state.engine.state.cfg.credentials[new_cid].group_id is None
+        assert new_cid != cid and len(_eng(c).state.cfg.credentials) == 2
+        assert _eng(c).state.cfg.targets[tid].credential_id == new_cid
+        assert _eng(c).state.cfg.credentials[new_cid].group_id is None
         assert 'synthetic-' not in c.get('/api/v1/state').text
         assert 'synthetic-' not in c.get('/api/v1/events').text
 
@@ -666,7 +694,8 @@ def test_inline_target_failure_has_no_partial_records(store):
     with session(store) as c:
         sign_in(c, store)
         existing = change(c, '/snmp/credentials', {"label": "Existing", "community": "synthetic-duplicate"}).json()['id']
-        before, events, idem = c.app.state.engine.state.cfg.model_dump(mode='json'), store.events(), store.get('idempotency')
+        scoped = store.scoped('sw-1')
+        before, events, idem = _eng(c).state.cfg.model_dump(mode='json'), scoped.events(), (scoped.get('idempotency'), store.get('lab_idempotency'))
         attempts = [
             {"address": "127.0.0.1"},
             {"address": "127.0.0.1", "credential_id": existing, "new_credential": {"label": "Both", "community": "synthetic-new"}},
@@ -677,10 +706,10 @@ def test_inline_target_failure_has_no_partial_records(store):
         for payload in attempts:
             result = change(c, '/notifications/targets', payload, headers={"Idempotency-Key": "rejected"})
             assert result.status_code == 422
-            assert c.app.state.engine.state.cfg.model_dump(mode='json') == before and store.events() == events and store.get('idempotency') == idem
+            assert _eng(c).state.cfg.model_dump(mode='json') == before and scoped.events() == events and (scoped.get('idempotency'), store.get('lab_idempotency')) == idem
         stale = c.post('/api/v1/notifications/targets', json={"address": "127.0.0.1",
             "new_credential": {"label": "Stale", "community": "synthetic-new"}, "expected_configuration_revision": 0})
-        assert stale.status_code == 409 and c.app.state.engine.state.cfg.model_dump(mode='json') == before
+        assert stale.status_code == 409 and _eng(c).state.cfg.model_dump(mode='json') == before
 
 
 @pytest.mark.parametrize("auth", [
@@ -698,7 +727,7 @@ def test_shared_identity_uniqueness_and_disabled_references(store, auth):
         created = change(c, '/notifications/targets', {"address": "127.0.0.1", "credential_id": second, "enabled": False})
         assert created.status_code == 200
         tid = created.json()['id']
-        before = c.app.state.engine.state.cfg.model_dump()
+        before = _eng(c).state.cfg.model_dump()
         assert Configuration.model_validate(before).model_dump() == before
         duplicate = Configuration.model_validate(before).model_dump()
         duplicate["credentials"][second]["enabled"] = True
@@ -707,12 +736,12 @@ def test_shared_identity_uniqueness_and_disabled_references(store, auth):
         rejected = change(c, f'/snmp/credentials/{second}', {"enabled": True}, 'PUT')
         assert rejected.status_code == 422
         assert rejected.json()["detail"][0]["message"] == "Value error, Enabled communities and usernames must be unique"
-        assert c.app.state.engine.state.cfg.model_dump() == before
+        assert _eng(c).state.cfg.model_dump() == before
         assert change(c, f'/snmp/credentials/{second}', method='DELETE').status_code == 422
         assert change(c, f'/snmp/credentials/{first}', {"enabled": False}, 'PUT').status_code == 200
         assert change(c, f'/snmp/credentials/{second}', {"enabled": True}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.targets[tid].enabled is False
-        credential = c.app.state.engine.state.cfg.credentials[second]
+        assert _eng(c).state.cfg.targets[tid].enabled is False
+        credential = _eng(c).state.cfg.credentials[second]
         assert credential.group_id is None if credential.version == "3" else not credential.polling.enabled
 
 
@@ -738,9 +767,9 @@ def test_legacy_target_cannot_change_polling_privileges(reference):
 def test_trap_credentials_do_not_require_inactive_read_views(store, globally_enabled):
     with session(store) as c:
         sign_in(c, store)
-        for vid in list(c.app.state.engine.state.cfg.views):
+        for vid in list(_eng(c).state.cfg.views):
             assert change(c, f'/snmp/views/{vid}', method='DELETE').status_code == 200
-        assert c.app.state.engine.state.cfg.views == {}
+        assert _eng(c).state.cfg.views == {}
         response = change(c, '/notifications/targets', {"address": "127.0.0.1", "new_credential": {
             "label": "No polling view", "community": "synthetic-no-view"}})
         assert response.status_code == 200
@@ -748,27 +777,28 @@ def test_trap_credentials_do_not_require_inactive_read_views(store, globally_ena
         access = {"enabled": False, "view_id": "all", "networks": ["127.0.0.0/8", "::1/128"]}
         assert change(c, f'/snmp/credentials/{cid}', {
             "enabled": globally_enabled, "polling": {"networks": access['networks']}}, 'PUT').status_code == 200
-        cfg = c.app.state.engine.state.cfg
+        cfg = _eng(c).state.cfg
         assert cfg.credentials[cid].polling.model_dump() == access
         target = cfg.targets[tid].model_dump()
         assert target['enabled'] and target['credential_id'] == cid
-        before, events, idem, rev = c.app.state.engine.state.cfg.model_dump(mode='json'), store.events(), store.get('idempotency'), revision(c)
+        scoped = store.scoped('sw-1')
+        before, events, idem, rev = _eng(c).state.cfg.model_dump(mode='json'), scoped.events(), (scoped.get('idempotency'), store.get('lab_idempotency')), revision(c)
         response = change(c, f'/snmp/credentials/{cid}', {"polling": {"enabled": True}}, 'PUT',
                           headers={"Idempotency-Key": "missing-view"})
         assert response.status_code == 422 and 'Unknown read view' in response.text
-        assert c.app.state.engine.state.cfg.model_dump(mode='json') == before and store.events() == events
-        assert store.get('idempotency') == idem and revision(c) == rev
+        assert _eng(c).state.cfg.model_dump(mode='json') == before and scoped.events() == events
+        assert (scoped.get('idempotency'), store.get('lab_idempotency')) == idem and revision(c) == rev
         response = change(c, '/snmp/views', {"name": "New read view", "includes": ["1.3.6.1.2.1.2"]})
         assert response.status_code == 200
         vid = response.json()['id']
         assert change(c, f'/snmp/credentials/{cid}', {
             "polling": {"enabled": True, "view_id": vid}}, 'PUT').status_code == 200
-        before = c.app.state.engine.state.cfg.model_dump(mode='json')
+        before = _eng(c).state.cfg.model_dump(mode='json')
         assert change(c, f'/snmp/views/{vid}', method='DELETE').status_code == 422
-        assert c.app.state.engine.state.cfg.model_dump(mode='json') == before
+        assert _eng(c).state.cfg.model_dump(mode='json') == before
         assert change(c, f'/snmp/credentials/{cid}', {"polling": {"enabled": False}}, 'PUT').status_code == 200
         assert change(c, f'/snmp/views/{vid}', method='DELETE').status_code == 200
-        cfg = c.app.state.engine.state.cfg
+        cfg = _eng(c).state.cfg
         assert cfg.views == {} and cfg.credentials[cid].polling.model_dump() == {**access, "view_id": vid}
         assert cfg.credentials[cid].enabled == globally_enabled and cfg.targets[tid].model_dump() == target
         assert cfg.credentials[cid].community == 'synthetic-no-view'
@@ -785,27 +815,27 @@ def test_set_access_independent_sparse_permissions_and_reference_guards(store, e
         assert result.status_code == 200
         cid = result.json()['id']
         default = {"enabled": False, "view_id": None, "networks": []}
-        assert c.app.state.engine.state.cfg.credentials[cid].writing.model_dump() == default
-        before, rev = c.app.state.engine.state.cfg.model_dump(mode='json'), revision(c)
+        assert _eng(c).state.cfg.credentials[cid].writing.model_dump() == default
+        before, rev = _eng(c).state.cfg.model_dump(mode='json'), revision(c)
         for write in ({"enabled": True}, {"enabled": True, "view_id": "missing"}):
             denied = change(c, f'/snmp/credentials/{cid}', {"writing": write}, 'PUT')
-            assert denied.status_code == 422 and c.app.state.engine.state.cfg.model_dump(mode='json') == before and revision(c) == rev
+            assert denied.status_code == 422 and _eng(c).state.cfg.model_dump(mode='json') == before and revision(c) == rev
         response = change(c, '/snmp/views', {"id": "set-only", "name": "SET only", "includes": ["1.3.6.1.2.1.17"]})
         assert response.status_code == 200
         access = {"enabled": True, "view_id": "set-only", "networks": ["192.0.2.0/24", "2001:db8::/32"]}
         assert change(c, f'/snmp/credentials/{cid}', {"writing": access}, 'PUT').status_code == 200
         assert change(c, '/snmp/views/set-only', method='DELETE').status_code == 422
         assert change(c, f'/snmp/credentials/{cid}', {"polling": {"enabled": False}, "community": ""}, 'PUT').status_code == 200
-        saved = c.app.state.engine.state.cfg.credentials[cid]
+        saved = _eng(c).state.cfg.credentials[cid]
         assert saved.writing.model_dump() == access and saved.community == 'synthetic-writer'
         assert saved.enabled == enabled and not saved.polling.enabled
         assert change(c, f'/snmp/credentials/{cid}', {"writing": {"networks": []}}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].writing.model_dump() == {**access, "networks": []}
+        assert _eng(c).state.cfg.credentials[cid].writing.model_dump() == {**access, "networks": []}
         assert change(c, f'/snmp/credentials/{cid}', {"writing": {"enabled": False}}, 'PUT').status_code == 200
         assert change(c, '/snmp/views/set-only', method='DELETE').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].writing.model_dump() == {**access, "enabled": False, "networks": []}
+        assert _eng(c).state.cfg.credentials[cid].writing.model_dump() == {**access, "enabled": False, "networks": []}
         assert change(c, f'/snmp/credentials/{cid}', {"writing": {"view_id": None}}, 'PUT').status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].writing.model_dump() == default
+        assert _eng(c).state.cfg.credentials[cid].writing.model_dump() == default
         assert 'synthetic-writer' not in c.get('/api/v1/state').text
         assert 'synthetic-writer' not in c.get('/api/v1/events').text
         assert c.get('/api/v1/state').json()['switch']['identity']['sys_object_id'] is None
@@ -817,7 +847,7 @@ def test_set_access_api_auth_revision_origin_and_invalid_cidrs(store):
         sign_in(c, store)
         cid = change(c, '/snmp/credentials', {"label": "Restricted", "community": "synthetic-restricted"}).json()['id']
         path = f'/api/v1/snmp/credentials/{cid}'
-        before = c.app.state.engine.state.cfg.model_dump(mode='json')
+        before = _eng(c).state.cfg.model_dump(mode='json')
         payload = {"expected_configuration_revision": revision(c), "writing": {"enabled": True, "view_id": "all"}}
         assert c.put(path, json={**payload, "expected_configuration_revision": 0}).status_code == 409
         assert c.put(path, json=payload, headers={"Origin": "https://other.invalid"}).status_code == 403
@@ -825,9 +855,9 @@ def test_set_access_api_auth_revision_origin_and_invalid_cidrs(store):
         assert c.put(path, json=payload).status_code == 403
         c.headers['X-CSRF-Token'] = csrf
         assert c.put(path, json={**payload, "writing": {"networks": ["not-a-cidr"]}}).status_code == 422
-        assert c.app.state.engine.state.cfg.model_dump(mode='json') == before
+        assert _eng(c).state.cfg.model_dump(mode='json') == before
         assert c.put(path, json=payload).status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].writing.enabled and not c.app.state.engine.state.cfg.credentials[cid].polling.enabled
+        assert _eng(c).state.cfg.credentials[cid].writing.enabled and not _eng(c).state.cfg.credentials[cid].polling.enabled
 
 
 def test_inline_trap_does_not_grant_set_access(store):
@@ -836,32 +866,32 @@ def test_inline_trap_does_not_grant_set_access(store):
         payload = {"address": "127.0.0.1", "new_credential": {"label": "Inline", "community": "synthetic-inline"}}
         denied = change(c, '/notifications/targets', {**payload, "new_credential": {
             **payload['new_credential'], "writing": {"enabled": True, "view_id": "all"}}})
-        assert denied.status_code == 422 and not c.app.state.engine.state.cfg.credentials and not c.app.state.engine.state.cfg.targets
+        assert denied.status_code == 422 and not _eng(c).state.cfg.credentials and not _eng(c).state.cfg.targets
         created = change(c, '/notifications/targets', payload)
         assert created.status_code == 200
-        credential = c.app.state.engine.state.cfg.credentials[created.json()['credential_id']]
+        credential = _eng(c).state.cfg.credentials[created.json()['credential_id']]
         assert not credential.polling.enabled and not credential.writing.enabled and credential.writing.view_id is None
 
 
 def test_api_port_independent_vlan_fields_preserve_empty_and_native_defaults(store):
     with session(store) as c:
         sign_in(c, store)
-        pid = next(iter(c.app.state.engine.state.cfg.ports))
+        pid = next(iter(_eng(c).state.cfg.ports))
         for vid in (10, 20):
             assert change(c, '/vlans', {"vid": vid}).status_code == 200
         path = f'/ports/{pid}'
         assert change(c, path, {"admitted": [1, 10], "untagged": [], "forbidden": [20]}, 'PATCH').status_code == 200
         assert change(c, path, {"alias": "Unrelated", "pvid": 1}, 'PATCH').status_code == 200
-        port = c.app.state.engine.state.cfg.ports[pid]
+        port = _eng(c).state.cfg.ports[pid]
         assert not port.untagged and port.forbidden == [20]
         assert change(c, path, {"pvid": 10}, 'PATCH').status_code == 200
-        assert c.app.state.engine.state.cfg.ports[pid].untagged == [10]
+        assert _eng(c).state.cfg.ports[pid].untagged == [10]
         assert change(c, path, {"pvid": 1, "untagged": [1, 10]}, 'PATCH').status_code == 200
-        assert c.app.state.engine.state.cfg.ports[pid].untagged == [1, 10]
-        before = c.app.state.engine.state.cfg.model_dump(mode='json')
+        assert _eng(c).state.cfg.ports[pid].untagged == [1, 10]
+        before = _eng(c).state.cfg.model_dump(mode='json')
         for patch in ({"forbidden": [1]}, {"untagged": [20]}, {"forbidden": [30]}, {"untagged": [1, 1]}):
             assert change(c, path, patch, 'PATCH').status_code == 422
-            assert c.app.state.engine.state.cfg.model_dump(mode='json') == before
+            assert _eng(c).state.cfg.model_dump(mode='json') == before
 
 
 @pytest.mark.parametrize("stage", ["rollback", "commit-after", "commit-rolled-back"])
@@ -877,23 +907,23 @@ def test_storage_fault_api_background_auth_and_existing_restart(tmp_path, monkey
         app = create_app(store, cfg)
         with TestClient(app) as c:
             sign_in(c, store)
-            identity, boots = store.engine_boot()
+            e = app.state.topology.get_engine()
+            identity, boots = e.store.engine_boot()
             assert change(c, '/clock/resume').status_code == 200
-            e = app.state.engine
-            original_commit, connection = store.commit, store.db
+            original_commit, connection = e.store.commit, store.db
             proxy = TransactionFault(connection, stage)
             # Fault the requested durable API mutation, not a concurrent normal
             # non-durable clock tick that precedes it.
-            def commit(state, idempotency, durable=True):
+            def commit(state, idempotency, durable=True, **kwargs):
                 if not durable:
-                    return original_commit(state, idempotency, durable)
+                    return original_commit(state, idempotency, durable, **kwargs)
                 store.db = proxy
                 try:
-                    return original_commit(state, idempotency, durable)
+                    return original_commit(state, idempotency, durable, **kwargs)
                 finally:
                     store.db = connection
             with monkeypatch.context() as patcher:
-                patcher.setattr(store, "commit", commit)
+                patcher.setattr(e.store, "commit", commit)
                 response = change(c, '/switch', {"contact": "Unconfirmed primary"}, 'PATCH')
             assert response.status_code == 503
             reason = "storage_rollback_failed" if stage == "rollback" else "storage_commit_unknown"
@@ -907,8 +937,8 @@ def test_storage_fault_api_background_auth_and_existing_restart(tmp_path, monkey
                     ('/switch/reboot', {}, 'POST'), ('/endpoints', {"name": "Blocked"}, 'POST')]:
                 assert change(c, route, body, method).status_code == 503
                 assert e.state is confirmed
-            for operation in (lambda: store.put("blocked", True), store.engine_boot,
-                              lambda: store.create_administrator("unconfirmed"), store.load):
+            for operation in (lambda: store.put("blocked", True), e.store.engine_boot,
+                              lambda: store.create_administrator("unconfirmed"), e.store.load):
                 with pytest.raises(StorageFault):
                     operation()
             time.sleep(.25)
@@ -937,12 +967,13 @@ def test_storage_fault_api_background_auth_and_existing_restart(tmp_path, monkey
             assert len(state['ports']) == 4
             assert state['switch']['contact'] == ""  # The failed logical apply never saved startup.
             assert state['switch']['location'] == "" and state['storage_status']['healthy'] is True
-            assert store.get('engine_identity') == identity.hex() and store.get('engine_boots') == boots
+            scoped = store.scoped('sw-1')
+            assert scoped.get('engine_identity') == identity.hex() and scoped.get('engine_boots') == boots
             assert change(c, '/switch', {"location": "Fresh secondary"}, 'PATCH').status_code == 200
-            assert store.load().switch.contact == state['switch']['contact']
-            assert store.load().switch.location == ""
+            assert scoped.load().switch.contact == state['switch']['contact']
+            assert scoped.load().switch.location == ""
             assert change(c, '/switch/save').status_code == 200
-            assert store.load().switch.location == "Fresh secondary"
+            assert scoped.load().switch.location == "Fresh secondary"
     finally:
         if not store.closed:
             store.close()
@@ -990,9 +1021,8 @@ def test_failed_owned_startup_closes_without_replacing_durable_configuration(tmp
     if failure == "invalid":
         saved['schema_version'] = 999
     store = Store(path, key)
-    with store.transaction():
-        store.put('configuration', saved)
-    encrypted = store.db.execute("SELECT value FROM kv WHERE key='configuration'").fetchone()[0]
+    _seed_v2(store, saved)
+    encrypted = store.db.execute("SELECT value FROM kv WHERE key='sw:sw-1:configuration'").fetchone()[0]
     store.close()
     key_path = tmp_path / 'key'
     key_path.write_bytes(Fernet.generate_key() if failure == 'wrong-key' else key)
@@ -1001,10 +1031,10 @@ def test_failed_owned_startup_closes_without_replacing_durable_configuration(tmp
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             instances.append(self)
-        def load(self):
-            if failure == 'unavailable':
+        def get(self, key, default=None):
+            if failure == 'unavailable' and key == 'topology':
                 raise OSError("Synthetic unavailable storage")
-            return super().load()
+            return super().get(key, default)
     monkeypatch.setattr(api_module, 'Store', ObservedStore)
     monkeypatch.setenv('SWITCHLAB_DB', path)
     monkeypatch.setenv('SWITCHLAB_KEY_FILE', str(key_path))
@@ -1014,7 +1044,7 @@ def test_failed_owned_startup_closes_without_replacing_durable_configuration(tmp
     assert len(instances) == 1 and instances[0].closed
     db = sqlite3.connect(path)
     try:
-        assert db.execute("SELECT value FROM kv WHERE key='configuration'").fetchone()[0] == encrypted
+        assert db.execute("SELECT value FROM kv WHERE key='sw:sw-1:configuration'").fetchone()[0] == encrypted
     finally:
         db.close()
 
@@ -1078,13 +1108,14 @@ def test_shutdown_cleanup_continues_after_the_background_loop_died(tmp_path, mon
 
 def test_startup_failure_stays_the_reported_error(tmp_path, monkeypatch):
     from switchlab.dynamic_authorization import DynamicAuthorization
+    from switchlab.snmp import SnmpAdapter
     api_module, stores, closed = observed_shutdown(tmp_path, monkeypatch)
     async def failing_reconcile(self):
         raise ValueError('Synthetic startup failure')
     async def failing_close(self):
         closed.append('dynamic')
         raise OSError('Synthetic retirement failure')
-    monkeypatch.setattr(api_module.SnmpAdapter, 'reconcile', failing_reconcile)
+    monkeypatch.setattr(SnmpAdapter, 'reconcile', failing_reconcile)
     monkeypatch.setattr(DynamicAuthorization, 'close', failing_close)
     with pytest.raises(ValueError, match='Synthetic startup failure'):
         with TestClient(api_module.create_app()):
@@ -1098,7 +1129,7 @@ def test_api_conversion_missing_profile_is_atomic(store, intent):
         sign_in(c, store)
         cid = change(c, "/snmp/credentials", {"label": "Before", "community": "synthetic-old"}).json()["id"]
         before = c.get("/api/v1/state").json()
-        saved = c.app.state.engine.state.cfg.model_dump(mode="json")
+        saved = _eng(c).state.cfg.model_dump(mode="json")
         result = change(c, f"/snmp/credentials/{cid}", {"label": "After", "version": "3", "username": "new-user",
             "auth_key": "synthetic-new-auth", "priv_key": "synthetic-new-priv", **intent}, "PUT")
         assert result.status_code == 422 and "explicit protection profile" in result.text
@@ -1106,7 +1137,7 @@ def test_api_conversion_missing_profile_is_atomic(store, intent):
         after = c.get("/api/v1/state").json()
         assert after["configuration_revision"] == before["configuration_revision"]
         assert after["credentials"] == before["credentials"] and after["groups"] == before["groups"]
-        assert c.app.state.engine.state.cfg.model_dump(mode="json") == saved
+        assert _eng(c).state.cfg.model_dump(mode="json") == saved
 
 
 def test_api_groups_combined_sparse_auth_and_policy_ownership(store):
@@ -1119,30 +1150,30 @@ def test_api_groups_combined_sparse_auth_and_policy_ownership(store):
         assert initial["minimum_security_level"] == "authPriv" and not initial["polling"]["enabled"] and not initial["writing"]["enabled"]
         cid = change(c, "/snmp/credentials", {"label": "User", "version": "3", "username": "user",
             "auth_key": "synthetic-auth", "priv_key": "synthetic-priv"}).json()["id"]
-        saved = c.app.state.engine.state.cfg.credentials[cid]
+        saved = _eng(c).state.cfg.credentials[cid]
         assert saved.security_level == "authPriv" and saved.group_id is None
         # One credential save can update authentication and group membership atomically.
         assert change(c, f"/snmp/credentials/{cid}", {"group_id": gid, "auth_key": "synthetic-replacement"}, "PUT").status_code == 200
         assert change(c, f"/snmp/credentials/{cid}", {"label": "Renamed", "auth_key": "", "priv_key": ""}, "PUT").status_code == 200
-        assert c.app.state.engine.state.cfg.credentials[cid].auth_key == "synthetic-replacement"
-        before = c.app.state.engine.state.cfg.model_dump(mode="json")
+        assert _eng(c).state.cfg.credentials[cid].auth_key == "synthetic-replacement"
+        before = _eng(c).state.cfg.model_dump(mode="json")
         for fields in ({"polling": {"enabled": True}}, {"writing": {}}, {"group_id": "missing", "auth_key": "unsaved-key"}):
             response = change(c, f"/snmp/credentials/{cid}", fields, "PUT")
             assert response.status_code == 422 and "unsaved-key" not in response.text
-            assert c.app.state.engine.state.cfg.model_dump(mode="json") == before
+            assert _eng(c).state.cfg.model_dump(mode="json") == before
         assert change(c, f"/snmp/groups/{gid}", {"polling": {"view_id": "interfaces", "networks": ["192.0.2.1/24"]},
             "writing": {"view_id": "all", "networks": ["2001:db8::/32"]}}, "PUT").status_code == 200
         assert change(c, f"/snmp/groups/{gid}", {"polling": {"enabled": True}, "writing": {"enabled": True}}, "PUT").status_code == 200
-        group = c.app.state.engine.state.cfg.groups[gid]
+        group = _eng(c).state.cfg.groups[gid]
         assert group.polling.view_id == "interfaces" and group.polling.networks == ["192.0.2.0/24"]
         assert group.writing.view_id == "all" and group.writing.networks == ["2001:db8::/32"]
-        before = c.app.state.engine.state.cfg.model_dump(mode="json")
+        before = _eng(c).state.cfg.model_dump(mode="json")
         assert change(c, f"/snmp/groups/{gid}", {"polling": {"networks": []}, "writing": {"view_id": None}}, "PUT").status_code == 422
-        assert c.app.state.engine.state.cfg.model_dump(mode="json") == before
+        assert _eng(c).state.cfg.model_dump(mode="json") == before
         # A lower-profile member is permitted without changing group minimum or stored keys.
         assert change(c, f"/snmp/credentials/{cid}", {"security_level": "noAuthNoPriv", "enabled": False}, "PUT").status_code == 200
-        assert c.app.state.engine.state.cfg.groups[gid] == group
-        assert c.app.state.engine.state.cfg.credentials[cid].priv_key == "synthetic-priv"
+        assert _eng(c).state.cfg.groups[gid] == group
+        assert _eng(c).state.cfg.credentials[cid].priv_key == "synthetic-priv"
         assert change(c, f"/snmp/groups/{gid}", method="DELETE").status_code == 422
         assert change(c, f"/snmp/credentials/{cid}", {"group_id": None}, "PUT").status_code == 200
         assert change(c, f"/snmp/groups/{gid}", method="DELETE").status_code == 200
@@ -1161,11 +1192,11 @@ def test_api_user_to_community_explicit_choice_and_retained_group_members(store,
             "security_level": "noAuthNoPriv", "group_id": gid}).json()["id"] for n in (1, 2)]
         cid = ids[0]
         tid = change(c, "/notifications/targets", {"address": "127.0.0.1", "credential_id": cid}).json()["id"]
-        before = c.app.state.engine.state.cfg
+        before = _eng(c).state.cfg
         assert change(c, f"/snmp/credentials/{cid}", {"version": "2c", "community": "synthetic-new"}, "PUT").status_code == 422
         assert change(c, f"/snmp/credentials/{cid}", {"version": "2c", "community": "synthetic-new",
             "access_transfer": transfer}, "PUT").status_code == 200
-        cfg = c.app.state.engine.state.cfg
+        cfg = _eng(c).state.cfg
         assert cfg.targets[tid] == before.targets[tid] and cfg.groups == before.groups
         assert cfg.credentials[ids[1]] == before.credentials[ids[1]]
         assert cfg.credentials[cid].polling.enabled == (transfer == "keep")
@@ -1179,12 +1210,12 @@ def test_api_inline_user_defaults_and_selected_target_isolation(store):
         cid = change(c, "/snmp/credentials", {"label": "Existing", "community": "synthetic-old"}).json()["id"]
         ids = [change(c, "/notifications/targets", {"address": "127.0.0.1", "port": 162+n,
             "credential_id": cid, "enabled": bool(n)}).json()["id"] for n in (0, 1)]
-        before = c.app.state.engine.state.cfg
+        before = _eng(c).state.cfg
         fields = {"label": "Inline", "version": "3", "username": "inline-user",
                   "auth_key": "synthetic-auth", "priv_key": "synthetic-priv"}
         result = change(c, f"/notifications/targets/{ids[0]}", {"address": "127.0.0.2", "new_credential": fields}, "PUT")
         assert result.status_code == 200
-        after = c.app.state.engine.state.cfg
+        after = _eng(c).state.cfg
         new_id = result.json()["credential_id"]
         assert after.targets[ids[1]] == before.targets[ids[1]]
         assert after.targets[ids[0]].credential_id == new_id
@@ -1193,7 +1224,7 @@ def test_api_inline_user_defaults_and_selected_target_isolation(store):
         for extra in ({"group_id": None}, {"access_transfer": "keep"}, {"polling": {}}, {"writing": {}}):
             rejected = change(c, "/notifications/targets", {"address": "127.0.0.1", "new_credential": {**fields, **extra}})
             assert rejected.status_code == 422
-            assert c.app.state.engine.state.cfg == after
+            assert _eng(c).state.cfg == after
 
 
 @pytest.mark.parametrize("restore", ["reboot", "process"])
@@ -1201,10 +1232,11 @@ def test_running_startup_api_save_revision_lab_and_idempotency(store, restore):
     with session(store) as c:
         assert c.post('/api/v1/switch/save',json={'expected_configuration_revision':0}).status_code == 401
         sign_in(c,store)
+        scoped = store.scoped('sw-1')
         start=c.get('/api/v1/state').json();assert start['configuration_status']['unsaved'] is False
         pid=next(iter(start['ports']))
         secret=change(c,'/snmp/credentials',{'label':'Saved manager','community':'synthetic-startup-api-secret'}).json()['id']
-        assert secret not in store.load().credentials
+        assert secret not in scoped.load().credentials
         assert change(c,'/vlans',{'vid':20,'name':'Saved policy'}).status_code == 200
         assert change(c,f'/ports/{pid}',{'pvid':20,'admitted':[1,20]},'PATCH').status_code == 200
         dirty=c.get('/api/v1/state').json();assert dirty['configuration_status']['unsaved']
@@ -1215,13 +1247,13 @@ def test_running_startup_api_save_revision_lab_and_idempotency(store, restore):
         assert c.post('/api/v1/switch/save',json={}).status_code == 422
         assert c.post('/api/v1/switch/save',json={'expected_configuration_revision':dirty['configuration_revision']-1}).status_code == 409
         assert c.get('/api/v1/state').json()['configuration_status'] == dirty['configuration_status']
-        assert 20 not in store.load().vlans
-        before=c.app.state.engine.state
+        assert 20 not in scoped.load().vlans
+        before=_eng(c).state
         saved=change(c,'/switch/save',headers={'Idempotency-Key':'save-once'})
         assert saved.status_code == 200
         saved_state=c.get('/api/v1/state').json()
         assert saved_state['epoch'] == before.epoch and saved_state['configuration_status']['unsaved'] is False
-        assert store.load().ports[pid].pvid == 20 and store.load().credentials[secret].community == 'synthetic-startup-api-secret'
+        assert scoped.load().ports[pid].pvid == 20 and scoped.load().credentials[secret].community == 'synthetic-startup-api-secret'
         payload={'name':'Unsaved running','description':'Durable physical description'}
         applied=change(c,'/switch',payload,'PATCH',headers={'Idempotency-Key':'mixed-once'})
         assert applied.status_code == 200
@@ -1229,7 +1261,7 @@ def test_running_startup_api_save_revision_lab_and_idempotency(store, restore):
         assert change(c,f'/endpoints/{endpoint}/attachment',{'port_id':pid},'PUT').status_code == 200
         dirty=c.get('/api/v1/state').json();assert dirty['configuration_status']['unsaved']
         assert dirty['configuration_status']['startup_revision'] == saved_state['configuration_status']['startup_revision']
-        assert store.load().switch.name != 'Unsaved running'
+        assert scoped.load().switch.name != 'Unsaved running'
         if restore == 'reboot':
             body={'expected_configuration_revision':revision(c)}
             assert c.post('/api/v1/switch/reboot',json=body,headers={'Idempotency-Key':'boot-once'}).status_code == 200
@@ -1275,10 +1307,10 @@ def test_event_history_safe_configuration_effects_and_cursor(store):
         unchanged=c.get(f'/api/v1/events?after={first}&limit=1').json()['events'][0]
         assert unchanged['fields']==['admin_up','alias']
         assert unchanged['changes']=={'admin_up':{'before':True,'after':False}}
-        assert unchanged in store.events()
-        before=c.app.state.engine.state
+        assert unchanged in store.scoped('sw-1').events()
+        before=_eng(c).state
         assert c.patch(f'/api/v1/ports/{pid}',json={'expected_configuration_revision':0,'admin_up':True}).status_code==409
-        assert c.app.state.engine.state is before
+        assert _eng(c).state is before
         assert c.get(f'/api/v1/events?after={page["latest"]}').json()['events']==[]
 
 

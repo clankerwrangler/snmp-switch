@@ -27,9 +27,11 @@ module.exports = async ({page}) => {
   const listener = route => route.fulfill({json:{ready:listenerReady, listener_ready:listenerReady,
     reason:listenerReady?'ready':'listener_bind_failed'}});
   const save = route => {saves++;return route.continue();};
-  await page.route(url('/snmp/settings'),settings);
-  await page.route(url('/snmp/status'),listener);
-  await page.route(url('/switch/save'),save);
+  const match = path => u => u.pathname === '/api/v1' + path;
+  const settingsM = match('/snmp/settings'), statusM = match('/snmp/status'), saveM = match('/switch/save');
+  await page.route(settingsM,settings);
+  await page.route(statusM,listener);
+  await page.route(saveM,save);
   try {
     await page.locator('nav button[data-id=snmp]').click();
     const open = () => page.locator('#snmp-quick-setup').getByRole('button',{name:'Set up SNMP',exact:true}).click();
@@ -61,8 +63,8 @@ module.exports = async ({page}) => {
     assert.equal(saved.credentials[id].writing.enabled,false);
     console.log('Quick SNMP setup passed: bind failure avoids Save, correction reuses the community, and ready setup saves.');
   } finally {
-    await page.unroute(url('/snmp/settings'),settings);
-    await page.unroute(url('/snmp/status'),listener);
-    await page.unroute(url('/switch/save'),save);
+    await page.unroute(settingsM,settings);
+    await page.unroute(statusM,listener);
+    await page.unroute(saveM,save);
   }
 };

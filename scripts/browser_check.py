@@ -176,7 +176,10 @@ def main(argv=None):
         for key in ("SWITCHLAB_BROWSER_LIBRARY_PATH", "SWITCHLAB_BROWSER_FONTCONFIG"):
             if key in os.environ:
                 browser_env[key] = os.environ[key]
-        browser_env.update(NODE_PATH=str(ROOT / "tests/browser/node_modules"),
+        node_path = os.pathsep.join(
+            p for p in (str(ROOT / "tests/browser/node_modules"), os.environ.get("NODE_PATH")) if p
+        )
+        browser_env.update(NODE_PATH=node_path,
                            SWITCHLAB_TEST_URL=url, SWITCHLAB_TEST_PASSWORD="synthetic-fixture",
                            SWITCHLAB_TEST_COVERAGE=args.mode, SWITCHLAB_TEST_RADIUS_CA_FILE=str(directory / "ca.pem"),
                            SWITCHLAB_TEST_RADIUS_KEY_FILE=str(directory / "client.key"),

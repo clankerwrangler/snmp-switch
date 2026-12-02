@@ -110,6 +110,6 @@ def test_authenticated_safe_response_summary_and_pending_failed_history(configur
         history=client.get('/api/v1/events').json()
         text=json.dumps([state,history,client.get('/api/v1/scenarios/export').json()])
         assert 'synthetic-shared' not in text and 'BEGIN CERTIFICATE' not in text and 'BEGIN PRIVATE KEY' not in text
-        events=client.app.state.engine.state.events
+        events=client.app.state.topology.get_engine().state.events
         assert {'authentication-started','authentication-authorized','authentication-failed'} <= {event['kind'] for event in events}
         assert next(e for e in reversed(events) if e['kind']=='authentication-failed')['response']['nas_code']==2

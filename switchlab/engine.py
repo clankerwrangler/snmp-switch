@@ -525,6 +525,7 @@ class Engine:
         self.lock = asyncio.Lock()
         self._closed = False
         self._closing = False  # RADIUS shutdown has begun: no new authentication work
+        self._on_commit_extra_kv = None
         self.authentication = Authentication(self)
         self.accounting = Accounting(self)
         self.dynamic = DynamicAuthorization(self, store)
@@ -635,6 +636,19 @@ class Engine:
             if src["supplicant"] is not None:
                 src["supplicant"]["has_password"] = bool(src["supplicant"].pop("password"))
         return e
+
+    @staticmethod
+    def _redact_material(material):
+        for name in ("certificate", "private_key", "key_password"):
+            material["has_" + name] = bool(material.pop(name))
+        material["has_csr"] = bool(material.get("csr"))
+        material["status"] = "pending_csr" if (material["kind"] == "client" and not material["has_certificate"] and material["has_csr"]) else "ready"
+        return material
+
+    @staticmethod
+    def _redact_template(template):
+        template["profile"]["has_password"] = bool(template["profile"].pop("password"))
+        return template
 
     @staticmethod
     def _attachments_by_port(cfg):
@@ -817,13 +831,11 @@ class Engine:
         for target in [*data["radius"]["servers"], *data["radius"]["accounting"]["targets"], *data["radius"]["dynamic_authorization"]["senders"]]:
             target["has_secret"] = bool(target.pop("secret"))
         for material in data["radius"]["materials"].values():
-            for name in ("certificate", "private_key", "key_password"):
-                material["has_" + name] = bool(material.pop(name))
-            material["has_csr"] = bool(material.get("csr"))
-            material["status"] = "pending_csr" if (material["kind"] == "client" and not material["has_certificate"] and material["has_csr"]) else "ready"
-        profiles = [t["profile"] for t in data["radius"]["templates"].values()] + [src["supplicant"] for e in data["endpoints"].values() for src in e["sources"] if src["supplicant"] is not None]
-        for profile in profiles:
-            profile["has_password"] = bool(profile.pop("password"))
+            self._redact_material(material)
+        for template in data["radius"]["templates"].values():
+            self._redact_template(template)
+        for endpoint in data["endpoints"].values():
+            self._redact_endpoint(endpoint)
         for c in data["credentials"].values():
             self._redact_credential(c)
         data.update(revision=s.revision, configuration_revision=s.configuration_revision, simulation_ms=s.sim_ms, uptime=s.uptime(), epoch=s.epoch,
@@ -1106,10 +1118,12 @@ class Engine:
         else:
             idem = self.idempotency
         updates = self.dynamic.transaction_updates(action, s.cfg, radius_updates)
+        extra_kv = self._on_commit_extra_kv(s, durable, action) if self._on_commit_extra_kv else None
         if self.store:
             try:
                 self.store.commit(s, idem, durable=durable, **({"radius_metadata":updates} if updates else {}),
-                                  **({"save_startup":True} if action in ("save-startup", "port-create", "port-delete") else {}))
+                                  **({"save_startup":True} if action in ("save-startup", "port-create", "port-delete") else {}),
+                                  **({"extra_kv":extra_kv} if extra_kv else {}))
             except Exception:
                 if self.storage_fault:
                     self._cancel_inactive_work()
@@ -1823,6 +1837,9 @@ class Engine:
                     del cfg.attachments[eid]
                     es.add(eid)
             es.update(d.get("changed_endpoints", ()))
+            ev = d.get("event")
+            if isinstance(ev, dict) and ev.get("kind"):
+                s.event(ev["kind"], **(ev.get("details") or {}))
             restart_info = d.get("restart_supplicant")
             if restart_info:
                 r_eid, r_sid = restart_info

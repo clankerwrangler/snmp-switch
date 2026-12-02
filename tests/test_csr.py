@@ -323,7 +323,7 @@ def test_complete_csr_pem_chain_and_der_leaf_and_eap_tls_gating(store):
         assert completed2.status_code == 200, completed2.text
         assert completed2.json()["status"] == "ready"
         assert completed2.json()["chain_length"] == 1
-        stored2 = client.app.state.engine.state.cfg.radius.materials[csr2["id"]]
+        stored2 = client.app.state.topology.get_engine().state.cfg.radius.materials[csr2["id"]]
         assert stored2.certificate.startswith("-----BEGIN CERTIFICATE-----")
         assert stored2.csr is None
 
