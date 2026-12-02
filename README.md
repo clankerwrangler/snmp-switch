@@ -18,6 +18,7 @@ Or run the short commands directly:
 ./switchlab.sh setup     # guided first-time or multi-switch setup
 ./switchlab.sh up        # start with the active .env profile
 ./switchlab.sh rebuild   # rebuild image and start
+./switchlab.sh update    # pull latest changes and rebuild
 ./switchlab.sh stop      # stop Switch Lab
 ```
 

@@ -4,7 +4,7 @@ This guide covers Docker configuration, host storage, multi-switch topologies, n
 
 ## Docker configuration
 
-Run `./switchlab.sh` (`.\switchlab.ps1` on Windows PowerShell) to configure and manage the container without editing Compose files. `./switchlab.sh setup` writes `.env` (including `COMPOSE_FILE`) and any bridge port override so both `./switchlab.sh up` and `docker compose up -d` use the active profile.
+Run `./switchlab.sh` (`.\switchlab.ps1` on Windows PowerShell) to configure and manage the container without editing Compose files. `./switchlab.sh setup` writes `.env` (including `COMPOSE_FILE`) and any bridge port override so both `./switchlab.sh up` and `docker compose up -d` use the active profile. Run `./switchlab.sh update` (`.\switchlab.ps1 update` on Windows) to fast-forward a clean Git checkout (`git pull --ff-only`) and rebuild the container with the updated launcher.
 
 To configure environment variables manually, copy [`.env.example`](../../.env.example) to `.env`:
 

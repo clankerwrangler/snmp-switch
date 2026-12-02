@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -434,9 +435,9 @@ def test_interactive_configured_menu_actions(
     menu_checks = [
         ("1", ["docker", "compose", "up", "-d"]),
         ("2", ["docker", "compose", "up", "--build", "-d"]),
-        ("3", ["docker", "compose", "stop"]),
-        ("4", ["docker", "compose", "logs", "-f"]),
-        ("5", ["docker", "compose", "ps"]),
+        ("4", ["docker", "compose", "stop"]),
+        ("5", ["docker", "compose", "logs", "-f"]),
+        ("6", ["docker", "compose", "ps"]),
     ]
     for choice, expected_cmd in menu_checks:
         _feed_inputs(monkeypatch, [choice])
@@ -444,7 +445,10 @@ def test_interactive_configured_menu_actions(
         rc = cli.main([], repo_root=tmp_path, runner=rec, is_tty=True)
         assert rc == 0
         assert rec.calls == [(expected_cmd, tmp_path)]
-        assert "Multi-switch (host)" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "Multi-switch (host)" in out
+        assert "2) Rebuild" in out
+        assert "3) Update (git pull + rebuild)" in out
 
 
 def test_interactive_setup_zero_flag_host_and_bridge_fallthrough(
@@ -716,8 +720,8 @@ def test_reset_password_clears_admin_hash_without_wiping_switch_config(
     finally:
         check_store.close()
 
-    # Interactive menu option 8 declined keeps admin_hash intact
-    _feed_inputs(monkeypatch, ["8", "n"])
+    # Interactive menu option 9 declined keeps admin_hash intact
+    _feed_inputs(monkeypatch, ["9", "n"])
     assert cli.main([], repo_root=tmp_path, runner=rec, is_tty=True) == 0
     check_store = Store(str(db_path), key)
     try:
@@ -740,7 +744,7 @@ def test_reset_password_clears_admin_hash_without_wiping_switch_config(
     finally:
         reopened.close()
 
-    _feed_inputs(monkeypatch, ["8", "y"])
+    _feed_inputs(monkeypatch, ["9", "y"])
     assert cli.main([], repo_root=tmp_path, runner=rec, is_tty=True) == 0
     assert "Cleared administrator password" in capsys.readouterr().out
 
@@ -757,3 +761,280 @@ def test_reset_password_clears_admin_hash_without_wiping_switch_config(
     )
     assert missing_rc == 1
     assert "database not found" in capsys.readouterr().err
+
+
+def _mock_git_subprocess(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    toplevel_rc: int = 0,
+    toplevel_out: str = "",
+    toplevel_err: str = "",
+    status_rc: int = 0,
+    status_out: str = "",
+    status_err: str = "",
+    raise_not_found: bool = False,
+) -> list[tuple[list[str], str | None]]:
+    seen: list[tuple[list[str], str | None]] = []
+
+    def fake_run(cmd: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        cwd = kwargs.get("cwd")
+        seen.append((cmd_list, str(cwd) if cwd is not None else None))
+        if raise_not_found:
+            raise FileNotFoundError(2, "No such file or directory", cmd_list[0])
+        if cmd_list[:2] == ["git", "rev-parse"]:
+            return subprocess.CompletedProcess(cmd_list, toplevel_rc, toplevel_out, toplevel_err)
+        if cmd_list[:2] == ["git", "status"]:
+            return subprocess.CompletedProcess(cmd_list, status_rc, status_out, status_err)
+        raise AssertionError(f"Unexpected subprocess.run command: {cmd_list}")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    return seen
+
+
+def test_update_clean_pulls_and_reinvokes_fresh_cli_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _mock_git_subprocess(monkeypatch, toplevel_out=f"{tmp_path}\n", status_out="")
+    rec = Recorder()
+
+    # Fallback to loaded script path when repo_root has no scripts/switchlab_cli.py copy
+    rc = cli.main(["update"], repo_root=tmp_path, runner=rec, is_tty=False)
+    assert rc == 0
+    assert seen == [
+        (["git", "rev-parse", "--show-toplevel"], str(tmp_path)),
+        (["git", "status", "--porcelain", "--untracked-files=no"], str(tmp_path)),
+    ]
+    assert rec.calls == [
+        (["git", "pull", "--ff-only"], tmp_path),
+        ([sys.executable, str(SCRIPT_PATH.resolve()), "rebuild"], tmp_path),
+    ]
+
+    # When repo_root contains scripts/switchlab_cli.py, invoke that freshly pulled file
+    local_cli = tmp_path / "scripts" / "switchlab_cli.py"
+    local_cli.parent.mkdir(parents=True)
+    local_cli.write_text("# updated cli\n", encoding="utf-8")
+    rec2 = Recorder()
+    rc2 = cli.main(["update"], repo_root=tmp_path, runner=rec2, is_tty=False)
+    assert rc2 == 0
+    assert rec2.calls == [
+        (["git", "pull", "--ff-only"], tmp_path),
+        ([sys.executable, str(local_cli.resolve()), "rebuild"], tmp_path),
+    ]
+
+
+def test_update_refuses_dirty_tracked_working_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_git_subprocess(
+        monkeypatch,
+        toplevel_out=f"{tmp_path}\n",
+        status_out=" M README.md\nA  scripts/extra.py\n",
+    )
+    rec = Recorder()
+    rc = cli.main(["update"], repo_root=tmp_path, runner=rec, is_tty=False)
+    assert rc == 1
+    assert rec.calls == []
+    err = capsys.readouterr().err
+    assert "uncommitted local modifications" in err
+    assert "README.md" in err
+    assert "scripts/extra.py" in err
+
+
+def test_update_fails_when_git_missing_or_not_a_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # git binary missing from PATH
+    _mock_git_subprocess(monkeypatch, raise_not_found=True)
+    rec = Recorder()
+    assert cli.main(["update"], repo_root=tmp_path, runner=rec, is_tty=False) == 1
+    assert rec.calls == []
+    assert "'git' was not found in PATH" in capsys.readouterr().err
+
+    # Directory is not a git repository
+    _mock_git_subprocess(
+        monkeypatch,
+        toplevel_rc=128,
+        toplevel_err="fatal: not a git repository (or any of the parent directories): .git\n",
+    )
+    assert cli.main(["update"], repo_root=tmp_path, runner=rec, is_tty=False) == 1
+    assert rec.calls == []
+    assert "not a Git repository" in capsys.readouterr().err
+
+    # Directory is nested inside an unrelated parent git repository
+    nested = tmp_path / "extracted-tarball"
+    nested.mkdir()
+    _mock_git_subprocess(monkeypatch, toplevel_out=f"{tmp_path}\n")
+    assert cli.main(["update"], repo_root=nested, runner=rec, is_tty=False) == 1
+    assert rec.calls == []
+    assert "not the root of a Git checkout" in capsys.readouterr().err
+
+
+def test_update_stops_on_pull_failure_and_propagates_rebuild_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_git_subprocess(monkeypatch, toplevel_out=f"{tmp_path}\n", status_out="")
+
+    # Non-fast-forward / missing upstream pull failure must NOT run rebuild
+    pull_fail_rec = Recorder(rc=128)
+    rc = cli.main(["update"], repo_root=tmp_path, runner=pull_fail_rec, is_tty=False)
+    assert rc == 128
+    assert pull_fail_rec.calls == [(["git", "pull", "--ff-only"], tmp_path)]
+    err = capsys.readouterr().err
+    assert "git pull --ff-only" in err
+    assert "exit code 128" in err
+
+    # Rebuild failure after a clean pull propagates non-zero exit code
+    calls: list[tuple[list[str], Path]] = []
+
+    def pull_ok_rebuild_fail(cmd: Sequence[str], cwd: Path) -> int:
+        cmd_list = list(cmd)
+        calls.append((cmd_list, cwd))
+        return 0 if cmd_list[:2] == ["git", "pull"] else 3
+
+    rc2 = cli.main(["update"], repo_root=tmp_path, runner=pull_ok_rebuild_fail, is_tty=False)
+    assert rc2 == 3
+    assert calls == [
+        (["git", "pull", "--ff-only"], tmp_path),
+        ([sys.executable, str(SCRIPT_PATH.resolve()), "rebuild"], tmp_path),
+    ]
+
+
+def test_interactive_menu_update_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _mock_git_subprocess(monkeypatch, toplevel_out=f"{tmp_path}\n", status_out="")
+
+    # Unconfigured menu: choice 3 dispatches update; choice 0 quits
+    _feed_inputs(monkeypatch, ["3"])
+    rec_unconf = Recorder()
+    assert cli.main([], repo_root=tmp_path, runner=rec_unconf, is_tty=True) == 0
+    assert rec_unconf.calls == [
+        (["git", "pull", "--ff-only"], tmp_path),
+        ([sys.executable, str(SCRIPT_PATH.resolve()), "rebuild"], tmp_path),
+    ]
+    assert "3) Update (git pull + rebuild)" in capsys.readouterr().out
+
+    _feed_inputs(monkeypatch, ["0"])
+    rec_quit = Recorder()
+    assert cli.main([], repo_root=tmp_path, runner=rec_quit, is_tty=True) == 0
+    assert rec_quit.calls == []
+
+    # Configured menu: choice 3 dispatches update right alongside Rebuild
+    (tmp_path / ".env").write_text("COMPOSE_FILE=compose.yaml\n", encoding="utf-8")
+    _feed_inputs(monkeypatch, ["3"])
+    rec_conf = Recorder()
+    assert cli.main([], repo_root=tmp_path, runner=rec_conf, is_tty=True) == 0
+    assert rec_conf.calls == [
+        (["git", "pull", "--ff-only"], tmp_path),
+        ([sys.executable, str(SCRIPT_PATH.resolve()), "rebuild"], tmp_path),
+    ]
+    out = capsys.readouterr().out
+    assert "2) Rebuild" in out
+    assert "3) Update (git pull + rebuild)" in out
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_update_real_git_checkout_pulls_ignores_untracked_and_runs_updated_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def git(cwd: Path, *args: str) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    remote = tmp_path / "origin.git"
+    upstream = tmp_path / "upstream"
+    clone = tmp_path / "clone"
+    marker = tmp_path / "rebuild-marker.txt"
+
+    git(tmp_path, "init", "--bare", str(remote))
+    git(tmp_path, "clone", str(remote), str(upstream))
+    git(upstream, "config", "user.name", "Switch Lab Test")
+    git(upstream, "config", "user.email", "test@example.invalid")
+
+    (upstream / "scripts").mkdir()
+    (upstream / "README.md").write_text("v1\n", encoding="utf-8")
+    (upstream / "scripts" / "switchlab_cli.py").write_text(
+        "import sys\nraise SystemExit(99)\n",
+        encoding="utf-8",
+    )
+    git(upstream, "add", ".")
+    git(upstream, "commit", "-m", "v1")
+    git(upstream, "push", "-u", "origin", "HEAD")
+
+    git(tmp_path, "clone", str(remote), str(clone))
+    git(clone, "config", "user.name", "Switch Lab Test")
+    git(clone, "config", "user.email", "test@example.invalid")
+
+    # Add untracked runtime files (.env, override, data, secrets) — must NOT block update
+    (clone / ".env").write_text("SWITCHLAB_HTTP_PORT=8080\n", encoding="utf-8")
+    (clone / "compose.multi.override.yaml").write_text("services: {}\n", encoding="utf-8")
+    (clone / "data").mkdir()
+    (clone / "data" / "switch.db").write_text("local-db", encoding="utf-8")
+    (clone / "secrets").mkdir()
+    (clone / "secrets" / "config.key").write_text("local-key", encoding="utf-8")
+
+    # Push v2 upstream where the updated CLI's `rebuild` records proof of execution
+    (upstream / "README.md").write_text("v2\n", encoding="utf-8")
+    (upstream / "scripts" / "switchlab_cli.py").write_text(
+        "import pathlib, sys\n"
+        "assert sys.argv[1:] == ['rebuild'], sys.argv\n"
+        f"pathlib.Path({str(marker)!r}).write_text('rebuilt-by-v2', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    git(upstream, "commit", "-am", "v2")
+    git(upstream, "push")
+
+    rc = cli.main(["update"], repo_root=clone, runner=cli.default_runner, is_tty=False)
+    assert rc == 0
+    assert (clone / "README.md").read_text(encoding="utf-8") == "v2\n"
+    assert marker.read_text(encoding="utf-8") == "rebuilt-by-v2"
+    assert (clone / ".env").read_text(encoding="utf-8") == "SWITCHLAB_HTTP_PORT=8080\n"
+    assert (clone / "data" / "switch.db").read_text(encoding="utf-8") == "local-db"
+    assert (clone / "secrets" / "config.key").read_text(encoding="utf-8") == "local-key"
+
+    # Dirty tracked file must refuse before pulling v3
+    (upstream / "README.md").write_text("v3\n", encoding="utf-8")
+    git(upstream, "commit", "-am", "v3")
+    git(upstream, "push")
+
+    (clone / "README.md").write_text("local-uncommitted-edit\n", encoding="utf-8")
+    marker.unlink()
+    rc_dirty = cli.main(["update"], repo_root=clone, runner=cli.default_runner, is_tty=False)
+    assert rc_dirty == 1
+    assert not marker.exists()
+    assert (clone / "README.md").read_text(encoding="utf-8") == "local-uncommitted-edit\n"
+    assert "README.md" in capsys.readouterr().err
+
+    # Diverged local commit must fail non-fast-forward without invoking rebuild
+    git(clone, "checkout", "--", "README.md")
+    (clone / "README.md").write_text("local-commit\n", encoding="utf-8")
+    git(clone, "commit", "-am", "local diverge")
+    rc_diverge = cli.main(["update"], repo_root=clone, runner=cli.default_runner, is_tty=False)
+    assert rc_diverge != 0
+    assert not marker.exists()
+    assert "git pull --ff-only" in capsys.readouterr().err
+
+    # Plain non-git directory fails cleanly
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    assert cli.main(["update"], repo_root=plain_dir, runner=cli.default_runner, is_tty=False) == 1
+    assert "not a Git repository" in capsys.readouterr().err
+
+    # Local git repo with no upstream branch fails cleanly with guidance
+    no_upstream = tmp_path / "no-upstream"
+    no_upstream.mkdir()
+    git(no_upstream, "init")
+    git(no_upstream, "config", "user.name", "Switch Lab Test")
+    git(no_upstream, "config", "user.email", "test@example.invalid")
+    (no_upstream / "README.md").write_text("init\n", encoding="utf-8")
+    git(no_upstream, "add", "README.md")
+    git(no_upstream, "commit", "-m", "init")
+    assert cli.main(["update"], repo_root=no_upstream, runner=cli.default_runner, is_tty=False) != 0
+    assert "git pull --ff-only" in capsys.readouterr().err

@@ -503,6 +503,92 @@ def run_compose(repo_root: Path, compose_args: Sequence[str], runner: Runner) ->
     return _invoke_runner(runner, ["docker", "compose", *compose_args], repo_root, env=extra_env)
 
 
+def _is_same_path(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return first.resolve() == second.resolve()
+
+
+def _resolve_cli_script(repo_root: Path) -> Path:
+    candidate = repo_root / "scripts" / "switchlab_cli.py"
+    if candidate.is_file():
+        return candidate.resolve()
+    return Path(__file__).resolve()
+
+
+def _run_git_capture(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+def do_update(*, repo_root: Path, runner: Runner) -> int:
+    if not repo_root.is_dir():
+        print(f"Error: repository directory not found: {repo_root}.", file=sys.stderr)
+        return 1
+
+    try:
+        top = _run_git_capture(["rev-parse", "--show-toplevel"], repo_root)
+    except FileNotFoundError:
+        print("Error: 'git' was not found in PATH. Install Git to use update.", file=sys.stderr)
+        return 1
+
+    if top.returncode != 0 or not top.stdout.strip():
+        detail = top.stderr.strip()
+        suffix = f" ({detail})" if detail else ""
+        print(f"Error: {repo_root} is not a Git repository{suffix}.", file=sys.stderr)
+        return 1
+
+    toplevel = Path(top.stdout.strip())
+    if not _is_same_path(toplevel, repo_root):
+        print(
+            f"Error: {repo_root} is not the root of a Git checkout (found {toplevel}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        status = _run_git_capture(["status", "--porcelain", "--untracked-files=no"], repo_root)
+    except FileNotFoundError:
+        print("Error: 'git' was not found in PATH. Install Git to use update.", file=sys.stderr)
+        return 1
+
+    if status.returncode != 0:
+        detail = status.stderr.strip()
+        suffix = f": {detail}" if detail else ""
+        print(f"Error: could not check Git working tree status{suffix}.", file=sys.stderr)
+        return 1
+
+    dirty_lines = [line for line in status.stdout.splitlines() if line.strip()]
+    if dirty_lines:
+        print("Error: tracked files have uncommitted local modifications; refusing to update:", file=sys.stderr)
+        for line in dirty_lines:
+            print(f"  {line}", file=sys.stderr)
+        print("Commit, stash (`git stash`), or discard your local changes and retry.", file=sys.stderr)
+        return 1
+
+    print("Pulling latest changes (git pull --ff-only)...", flush=True)
+    pull_rc = _invoke_runner(runner, ["git", "pull", "--ff-only"], repo_root)
+    if pull_rc != 0:
+        print(
+            f"Error: 'git pull --ff-only' failed (exit code {pull_rc}). "
+            "Check your branch's upstream tracking, network access, or reconcile diverged local commits manually.",
+            file=sys.stderr,
+        )
+        return pull_rc
+
+    cli_script = _resolve_cli_script(repo_root)
+    print("Rebuilding and restarting Switch Lab...", flush=True)
+    return _invoke_runner(runner, [sys.executable, str(cli_script), "rebuild"], repo_root)
+
+
 def prompt_line(prompt: str, default: str = "") -> str:
     suffix = f" [{default}]" if default != "" else ""
     raw = input(f"{prompt}{suffix}: ").strip()
@@ -881,13 +967,16 @@ def interactive_menu(repo_root: Path, runner: Runner) -> int:
         print("Switch Lab (not configured)")
         print("  1) Setup")
         print("  2) Start (defaults: 127.0.0.1:8000)")
-        print("  3) Quit")
+        print("  3) Update (git pull + rebuild)")
+        print("  0) Quit")
         choice = prompt_line("Choice", "1")
         if choice == "1":
             return interactive_setup(repo_root, runner)
         if choice == "2":
             return run_compose(repo_root, ["up", "--build", "-d"], runner)
-        if choice in ("3", "q", "quit"):
+        if choice == "3":
+            return do_update(repo_root=repo_root, runner=runner)
+        if choice in ("0", "q", "quit"):
             return 0
         raise ValueError(f"Unknown choice: {choice!r}")
 
@@ -898,12 +987,13 @@ def interactive_menu(repo_root: Path, runner: Runner) -> int:
     print(f"Switch Lab — {mode} (http://{bind}:{http_port})")
     print("  1) Start")
     print("  2) Rebuild")
-    print("  3) Stop")
-    print("  4) Logs")
-    print("  5) Status")
-    print("  6) Setup / change mode")
-    print("  7) Reset")
-    print("  8) Reset admin password")
+    print("  3) Update (git pull + rebuild)")
+    print("  4) Stop")
+    print("  5) Logs")
+    print("  6) Status")
+    print("  7) Setup / change mode")
+    print("  8) Reset")
+    print("  9) Reset admin password")
     print("  0) Quit")
     choice = prompt_line("Choice", "1")
     if choice == "1":
@@ -911,16 +1001,18 @@ def interactive_menu(repo_root: Path, runner: Runner) -> int:
     if choice == "2":
         return run_compose(repo_root, ["up", "--build", "-d"], runner)
     if choice == "3":
-        return run_compose(repo_root, ["stop"], runner)
+        return do_update(repo_root=repo_root, runner=runner)
     if choice == "4":
-        return run_compose(repo_root, ["logs", "-f"], runner)
+        return run_compose(repo_root, ["stop"], runner)
     if choice == "5":
-        return run_compose(repo_root, ["ps"], runner)
+        return run_compose(repo_root, ["logs", "-f"], runner)
     if choice == "6":
-        return interactive_setup(repo_root, runner)
+        return run_compose(repo_root, ["ps"], runner)
     if choice == "7":
-        return do_reset(repo_root=repo_root)
+        return interactive_setup(repo_root, runner)
     if choice == "8":
+        return do_reset(repo_root=repo_root)
+    if choice == "9":
         if not prompt_yes_no("Reset administrator password? (Switch configuration is kept)", default=False):
             return 0
         return do_reset_password(repo_root=repo_root)
@@ -942,6 +1034,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--build", action="store_true", help="Rebuild image before starting")
 
     sub.add_parser("rebuild", help="Rebuild and start (docker compose up --build -d)")
+    sub.add_parser("update", help="Pull latest changes and rebuild (git pull --ff-only, then rebuild)")
     sub.add_parser("down", help="Stop and remove containers (docker compose down)")
     sub.add_parser("stop", help="Stop containers (docker compose stop)")
     sub.add_parser("restart", help="Restart containers (docker compose restart)")
@@ -1029,6 +1122,8 @@ def main(
             return run_compose(repo_root, cmd, runner)
         if args.command == "rebuild":
             return run_compose(repo_root, ["up", "--build", "-d"], runner)
+        if args.command == "update":
+            return do_update(repo_root=repo_root, runner=runner)
         if args.command == "down":
             return run_compose(repo_root, ["down"], runner)
         if args.command == "stop":
