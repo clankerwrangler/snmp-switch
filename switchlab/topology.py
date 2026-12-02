@@ -382,9 +382,138 @@ class Topology:
         self._sync_revisions_from(eng)
         return self.reconcile_topology()
 
+    _V1_ROOT_SWITCH_KV_KEYS = (
+        "configuration_format",
+        "lab_configuration",
+        "startup_configuration",
+        "startup_revision",
+        "configuration",
+        "configuration_revision",
+        "revision",
+        "idempotency",
+        "outbox",
+        "radius_accounting_outbox",
+        "radius_accounting_sequence",
+        "radius_accounting_drops",
+        "radius_sender_generations",
+        "radius_replay_high_water",
+        "engine_identity",
+        "engine_boots",
+    )
+
+    def _migrate_v1_store_if_needed(self, saved):
+        """Migrate an existing v1 SQLite database (single- or multi-switch) in-place to v2 peer storage."""
+        if saved is not None:
+            if not isinstance(saved, dict) or saved.get("schema_version") != 1:
+                return saved
+            raw_switches = saved.get("switches", ["default"])
+            if (not isinstance(raw_switches, list) or not raw_switches or raw_switches[0] != "default"
+                    or len(set(raw_switches)) != len(raw_switches)
+                    or any(not isinstance(sid, str) or not SWITCH_ID_RE.fullmatch(sid) for sid in raw_switches)):
+                raise ValueError("Invalid stored topology metadata")
+            raw_links = saved.get("links", {})
+            if not isinstance(raw_links, dict):
+                raise ValueError("Invalid stored topology metadata")
+        else:
+            if self.store.configuration_format() is None and self.store.get("configuration") is None:
+                return None
+            raw_switches = ["default"]
+            raw_links = {}
+
+        default_cfg = self.store.load()
+        if default_cfg is None:
+            raise ValueError("Invalid stored topology metadata")
+        if getattr(self.store, "startup_warning", None) and not self.startup_warning:
+            self.startup_warning = self.store.startup_warning
+
+        secondary_ids = [sid for sid in raw_switches[1:]]
+        occupied = set(secondary_ids)
+        target_default_id = "sw-1"
+        idx = 2
+        while target_default_id in occupied:
+            target_default_id = f"sw-{idx}"
+            idx += 1
+
+        loaded_cfgs: list[tuple[str, Configuration]] = [(target_default_id, default_cfg)]
+        for sid in secondary_ids:
+            scoped = self.store.scoped(sid)
+            cfg = scoped.load()
+            if cfg is None:
+                continue
+            if getattr(scoped, "startup_warning", None) and not self.startup_warning:
+                self.startup_warning = scoped.startup_warning
+            loaded_cfgs.append((sid, cfg))
+
+        merged_materials: dict[str, RadiusMaterial] = {}
+        merged_templates: dict[str, SupplicantTemplate] = {}
+        merged_endpoints: dict[str, Endpoint] = {}
+        for _, cfg in loaded_cfgs:
+            for mid, mat in cfg.radius.materials.items():
+                merged_materials.setdefault(mid, copy.deepcopy(mat))
+            for tid, tpl in cfg.radius.templates.items():
+                merged_templates.setdefault(tid, copy.deepcopy(tpl))
+            for eid, ep in cfg.endpoints.items():
+                merged_endpoints.setdefault(eid, copy.deepcopy(ep))
+
+        migrated_links = {}
+        for lid, raw_link in raw_links.items():
+            if not isinstance(raw_link, dict):
+                continue
+            link_copy = dict(raw_link)
+            if link_copy.get("a_switch_id") == "default":
+                link_copy["a_switch_id"] = target_default_id
+            if link_copy.get("b_switch_id") == "default":
+                link_copy["b_switch_id"] = target_default_id
+            migrated_links[lid] = link_copy
+
+        present_switches = [sid for sid, _ in loaded_cfgs]
+        migrated_topology = {
+            "schema_version": 2,
+            "initialized": True,
+            "switches": present_switches,
+            "links": migrated_links,
+            "paused": bool(default_cfg.paused),
+            "revision": max(1, int(self.store.get("revision") or 1)),
+            "configuration_revision": max(1, int(self.store.get("configuration_revision") or 1)),
+        }
+        migrated_catalog = {
+            "endpoints": {k: v.model_dump(mode="json") for k, v in merged_endpoints.items()},
+            "materials": {k: v.model_dump(mode="json") for k, v in merged_materials.items()},
+            "templates": {k: v.model_dump(mode="json") for k, v in merged_templates.items()},
+        }
+
+        with self.store.transaction():
+            for key in self._V1_ROOT_SWITCH_KV_KEYS:
+                row = self.store.db.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+                if row is not None:
+                    self.store.db.execute(
+                        "INSERT OR REPLACE INTO kv VALUES (?, ?)",
+                        (f"sw:{target_default_id}:{key}", row[0]),
+                    )
+                    self.store.db.execute("DELETE FROM kv WHERE key = ?", (key,))
+            self.store.db.execute(
+                "INSERT OR IGNORE INTO switch_events (switch_id, id, data) SELECT ?, id, data FROM events",
+                (target_default_id,),
+            )
+            self.store.db.execute("DELETE FROM events")
+            self.store.db.execute(
+                "INSERT OR IGNORE INTO switch_radius_das (switch_id, fingerprint, value) "
+                "SELECT ?, fingerprint, value FROM radius_das",
+                (target_default_id,),
+            )
+            self.store.db.execute("DELETE FROM radius_das")
+            self.store.put("lab_catalog", migrated_catalog)
+            self.store.put("lab_idempotency", {})
+            self.store.put("topology", migrated_topology)
+
+        self.store._format_v2 = False
+        self.store._committed_kv.clear()
+        self.store.last_event = 0
+        return migrated_topology
+
     def _load_or_seed(self, *, initial_config: Configuration | None, seed_initial_switch: bool,
                       default_port_count: int | None):
-        saved = self.store.get("topology")
+        saved = self._migrate_v1_store_if_needed(self.store.get("topology"))
         if saved is not None:
             if not isinstance(saved, dict) or saved.get("schema_version") != 2 or saved.get("initialized") is not True:
                 raise ValueError("Invalid stored topology metadata")

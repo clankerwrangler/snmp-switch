@@ -1476,3 +1476,185 @@ def test_add_switch_from_zero_inherits_lab_clock_and_catalog(store):
         st_after = c.get(f"/api/v1/switches/{new_sid}").json()
         assert st_after["simulation_ms"] == 6000
         assert [r["mac"] for r in st_after["fdb"]] == ["02:90:00:00:00:01"]
+
+
+def test_v1_multi_switch_database_migrates_automatically_to_v2(tmp_path):
+    """Existing v1 multi-switch SQLite DBs must auto-migrate cleanly without bricking startup."""
+    from switchlab.management import Management
+    from switchlab.models import Endpoint, RadiusMaterial, SupplicantTemplate
+    from switchlab.storage import split_configuration
+
+    db_path = str(tmp_path / "v1_multi.db")
+    key = Fernet.generate_key()
+    ca_pem, _, _ = _make_test_ca_and_sign_csr()
+
+    # Build a genuine pre-v2 multi-switch database:
+    # - root kv holds 'default' switch config (configuration_format=2), engine_identity, engine_boots, admin_hash
+    # - root events & radius_das tables hold 'default' rows
+    # - sw:sw-2:* holds secondary switch config
+    # - root kv 'topology' has schema_version=1 and switches=['default', 'sw-2'] with a link between them
+    s1 = Store(db_path, key)
+    try:
+        cfg_default = initial_configuration(4)
+        cfg_default.switch.name = "Legacy-Core"
+        cfg_default.switch.base_mac = "02:a1:00:00:00:01"
+        cfg_default.paused = True
+        p_def = next(iter(cfg_default.ports))
+        cfg_default.endpoints["ep-legacy"] = Endpoint.model_validate({
+            "id": "ep-legacy",
+            "name": "Legacy-PC",
+            "sources": [{"id": "src-1", "mac": "02:a1:00:00:00:99", "initial_delay_ms": 1000, "interval_ms": 5000}],
+        })
+        cfg_default.attachments["ep-legacy"] = p_def
+        cfg_default.radius.materials["ca-legacy"] = RadiusMaterial.model_validate({
+            "id": "ca-legacy", "kind": "ca", "label": "Legacy-CA", "certificate": ca_pem,
+        })
+        cfg_default.radius.templates["tpl-legacy"] = SupplicantTemplate.model_validate({
+            "id": "tpl-legacy",
+            "label": "Legacy-Tpl",
+            "profile": {"method": "tls", "identity": "host/legacy.example", "trust_id": "ca-legacy"},
+        })
+
+        cfg_sw2 = initial_configuration(4)
+        cfg_sw2.switch.name = "Legacy-Edge"
+        cfg_sw2.switch.base_mac = "02:a2:00:00:00:02"
+        p_sw2 = next(iter(cfg_sw2.ports))
+
+        lab_def, start_def = split_configuration(cfg_default)
+        lab_sw2, start_sw2 = split_configuration(cfg_sw2)
+        with s1.transaction():
+            s1.put("configuration_format", 2)
+            s1.put("lab_configuration", lab_def)
+            s1.put("startup_configuration", start_def)
+            s1.put("startup_revision", 7)
+            s1.put("revision", 12)
+            s1.put("configuration_revision", 7)
+            s1.put("engine_identity", "40112233445566778899aabb")
+            s1.put("engine_boots", 4)
+            s1.db.execute("INSERT INTO events VALUES (1, ?)", ('{"id": 1, "kind": "boot", "simulation_ms": 0, "summary": "Legacy boot"}',))
+            das_fp = "a" * 64
+            das_rec = json.dumps({
+                "generation": "gen-1",
+                "sender_id": "srv-1",
+                "expires_wall": 2000000000.0,
+                "expires_elapsed": 100.0,
+                "clock_origin": "boot-1",
+            }).encode()
+            s1.db.execute("INSERT INTO radius_das VALUES (?, ?)", (das_fp, s1.cipher.encrypt(das_rec)))
+
+            sc2 = s1.scoped("sw-2")
+            sc2.put("configuration_format", 2)
+            sc2.put("lab_configuration", lab_sw2)
+            sc2.put("startup_configuration", start_sw2)
+            sc2.put("startup_revision", 3)
+
+            s1.put("topology", {
+                "schema_version": 1,
+                "switches": ["default", "sw-2"],
+                "links": {
+                    "link-1": {
+                        "id": "link-1",
+                        "a_switch_id": "default", "a_port_id": p_def,
+                        "b_switch_id": "sw-2", "b_port_id": p_sw2,
+                        "speed_mbps": 1000, "admin_up": True, "stp_blocked": False, "label": "uplink",
+                    }
+                },
+            })
+        s1.create_administrator(asyncio.run(Management(s1).hash_password("legacy-admin-pass-123")))
+    finally:
+        s1.close()
+
+    # Boot current v2 app against the v1 DB: must migrate cleanly without error!
+    s2 = Store(db_path, key)
+    try:
+        with TestClient(create_app(s2)) as c:
+            login = c.post("/api/v1/auth/login", json={"password": "legacy-admin-pass-123"})
+            assert login.status_code == 200, login.text
+            c.headers["X-CSRF-Token"] = login.json()["csrf_token"]
+
+            topo = c.get("/api/v1/topology").json()
+            assert [sw["id"] for sw in topo["switches"]] == ["sw-1", "sw-2"]
+            assert all("primary" not in sw for sw in topo["switches"])
+            assert topo["switches"][0]["name"] == "Legacy-Core"
+            assert topo["switches"][1]["name"] == "Legacy-Edge"
+            assert topo["paused"] is True
+            assert len(topo["links"]) == 1
+            assert topo["links"][0]["a_switch_id"] == "sw-1"
+            assert topo["links"][0]["b_switch_id"] == "sw-2"
+            assert topo["links"][0]["operational_up"] is True
+            assert "ep-legacy" in topo["endpoints"]
+            assert "ca-legacy" in topo["radius"]["materials"]
+            assert "tpl-legacy" in topo["radius"]["templates"]
+
+            # Migrated engine_identity, engine_boots, events, and radius_das preserved on scoped('sw-1').
+            assert s2.scoped("sw-1").get("engine_identity") == "40112233445566778899aabb"
+            assert s2.scoped("sw-1").get("engine_boots") >= 4
+            assert any(e.get("summary") == "Legacy boot" for e in s2.scoped("sw-1").events())
+            assert ("a" * 64) in s2.scoped("sw-1").radius_decisions()
+            assert s2.get("topology")["schema_version"] == 2
+            assert s2.get("topology")["initialized"] is True
+
+            # Migrated switch is now an equal peer and can be deleted cleanly!
+            del_res = lab_change(c, "/switches/sw-1", method="DELETE")
+            assert del_res.status_code == 200, del_res.text
+            assert [sw["id"] for sw in c.get("/api/v1/topology").json()["switches"]] == ["sw-2"]
+    finally:
+        s2.close()
+
+    # Restart after migration persists v2 cleanly.
+    s3 = Store(db_path, key)
+    try:
+        with TestClient(create_app(s3)) as c3:
+            login = c3.post("/api/v1/auth/login", json={"password": "legacy-admin-pass-123"})
+            assert login.status_code == 200
+            c3.headers["X-CSRF-Token"] = login.json()["csrf_token"]
+            assert [sw["id"] for sw in c3.get("/api/v1/topology").json()["switches"]] == ["sw-2"]
+    finally:
+        s3.close()
+
+
+def test_v1_single_switch_database_without_topology_key_migrates_to_v2(tmp_path):
+    """An older single-switch DB with no 'topology' key must migrate its switch rather than overwrite it."""
+    from switchlab.management import Management
+    from switchlab.storage import split_configuration
+
+    db_path = str(tmp_path / "v1_single.db")
+    key = Fernet.generate_key()
+    s1 = Store(db_path, key)
+    try:
+        cfg = initial_configuration(4)
+        cfg.switch.name = "Solo-Legacy-Switch"
+        lab, start = split_configuration(cfg)
+        with s1.transaction():
+            s1.put("configuration_format", 2)
+            s1.put("lab_configuration", lab)
+            s1.put("startup_configuration", start)
+            s1.put("startup_revision", 2)
+        s1.create_administrator(asyncio.run(Management(s1).hash_password("solo-admin-pass-123")))
+    finally:
+        s1.close()
+
+    s2 = Store(db_path, key)
+    try:
+        with TestClient(create_app(s2)) as c:
+            login = c.post("/api/v1/auth/login", json={"password": "solo-admin-pass-123"})
+            assert login.status_code == 200
+            c.headers["X-CSRF-Token"] = login.json()["csrf_token"]
+            topo = c.get("/api/v1/topology").json()
+            assert [sw["id"] for sw in topo["switches"]] == ["sw-1"]
+            assert topo["switches"][0]["name"] == "Solo-Legacy-Switch"
+    finally:
+        s2.close()
+
+
+def test_corrupt_topology_metadata_still_rejected(tmp_path):
+    db_path = str(tmp_path / "corrupt.db")
+    key = Fernet.generate_key()
+    s = Store(db_path, key)
+    try:
+        with s.transaction():
+            s.put("topology", {"schema_version": 99, "switches": []})
+        with pytest.raises(ValueError, match="Invalid stored topology metadata"):
+            Topology(s)
+    finally:
+        s.close()
