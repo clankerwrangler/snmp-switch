@@ -96,8 +96,9 @@ class DynamicAuthorization:
     # -- Listener lifecycle ---------------------------------------------------
 
     def binding(self):
-        settings = self.engine.state.cfg.radius.dynamic_authorization
-        return settings.enabled, settings.host, listen_port("coa", settings.port)
+        cfg = self.engine.state.cfg
+        settings = cfg.radius.dynamic_authorization
+        return bool(settings.enabled and cfg.switch.powered_on), settings.host, listen_port("coa", settings.port)
 
     def _stopped(self):
         return self.engine.closed or self.closing or self.engine.storage_fault

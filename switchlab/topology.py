@@ -17,10 +17,12 @@ from .models import (
     SnmpSettings,
     Switch,
     copy_radius_settings,
+    copy_vlans,
     effective_management_ip,
     initial_configuration,
     port_mac,
     random_switch_base_mac,
+    switch_l3_interfaces,
 )
 from .snmp import SnmpAdapter
 from .storage import Store
@@ -244,8 +246,24 @@ class Topology:
         self.links: dict[str, Link] = {}
         self._last_stp: dict[str, str] = {}
         self._last_transit: dict[tuple[str, str], set[int]] = {}
+        self._endpoint_arp_cache: dict[tuple, dict] = {}
         primary_adapter._on_set_commit = self._on_snmp_set_commit
         self._load_persisted()
+
+    def _powered_off_switches(self) -> frozenset[str]:
+        return frozenset(sid for sid, eng in self.engines.items() if not eng.state.cfg.switch.powered_on)
+
+    def _all_occupied_ips(self) -> set[str]:
+        used: set[str] = set()
+        for eng in self.engines.values():
+            cfg = eng.state.cfg
+            for iface in switch_l3_interfaces(cfg):
+                used.add(iface["ip_address"])
+            for ep in cfg.endpoints.values():
+                for src in ep.sources:
+                    if src.ip_address:
+                        used.add(src.ip_address)
+        return used
 
     @property
     def io_lock(self) -> asyncio.Lock:
@@ -410,7 +428,8 @@ class Topology:
                 del self.links[lid]
             self._persist_topology()
 
-        op_up, stp_state, _, switch_stp, link_stp = compute_stp_details(self.engines, self.links, down_switches=down_switches)
+        effective_down = self._powered_off_switches() | set(down_switches)
+        op_up, stp_state, _, switch_stp, link_stp = compute_stp_details(self.engines, self.links, down_switches=effective_down)
         desired_by_switch: dict[str, dict[str, dict]] = {sid: {} for sid in self.switch_order}
         flush_ports_by_switch: dict[str, set[str]] = defaultdict(set)
         flush_vlans_by_switch: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
@@ -459,7 +478,7 @@ class Topology:
                     "link_admin_up": link.admin_up,
                     "peer_admin_up": peer_port.admin_up,
                     "peer_forced_down": peer_port.forced_down,
-                    "peer_switch_up": peer_sid not in down_switches,
+                    "peer_switch_up": peer_sid not in effective_down,
                     "speed_mbps": link.speed_mbps,
                     "stp_state": st,
                     "stp_blocked": st == "blocking",
@@ -484,10 +503,14 @@ class Topology:
                         if tv - old_tv:
                             expanded_transit = True
 
+        topology_changed = (stp_state != self._last_stp) or (new_transit != self._last_transit)
+        if topology_changed:
+            self._endpoint_arp_cache.clear()
+
         for sid in self.switch_order:
             eng = self.engines[sid]
             desired = desired_by_switch[sid]
-            desired_stp = switch_stp[sid]
+            desired_stp = switch_stp[sid] if sid not in effective_down else {}
             f_ports = sorted(flush_ports_by_switch.get(sid, ()))
             f_vlans = {pid: sorted(vids) for pid, vids in flush_vlans_by_switch.get(sid, {}).items() if vids}
             stp_same = _stp_summary_equal(desired_stp, eng.state.stp_state) if (desired or eng.state.stp_state) else True
@@ -506,18 +529,29 @@ class Topology:
         self._last_stp = stp_state
         self._last_transit = new_transit
 
-        # Propagate active local (non-link) FDB entries immediately when a link
+        # Propagate active local (non-link) legacy broadcast FDB entries immediately when a link
         # becomes forwarding (without a simultaneous failover flush) or trunk VLANs expand.
         if propagate_existing and not boot and not flush_ports_by_switch and (newly_forwarding or expanded_transit) and self.links:
-            local_entries: list[tuple[int, str, str, str, int, int]] = []
+            local_entries = []
             for sid in self.switch_order:
                 st = self.engines[sid].state
+                if not st.cfg.switch.powered_on:
+                    continue
+                targeted_macs = {
+                    (st.cfg.attachments[eid], src.mac)
+                    for eid, ep in st.cfg.endpoints.items()
+                    if eid in st.cfg.attachments
+                    for src in ep.sources
+                    if src.target_ip
+                }
                 for row in st.fdb.values():
                     if row["port_id"] in st.link_peers or row["expires_at_ms"] <= st.sim_ms:
                         continue
-                    local_entries.append((row["last_seen_ms"], sid, row["port_id"], row["mac"], row["vid"], 0))
+                    if (row["port_id"], row["mac"]) in targeted_macs:
+                        continue
+                    local_entries.append((row["last_seen_ms"], sid, row["port_id"], row["mac"], row["vid"], 0, None, None, None, None))
             if local_entries:
-                await self._propagate_emitted(local_entries, count_traffic=False)
+                await self._process_emitted(local_entries, count_traffic=False)
 
     def _shared_library_payload(self, src_cfg: Configuration, *, changed_endpoints=(), restart_supplicant=None) -> dict:
         return {
@@ -577,7 +611,14 @@ class Topology:
                         await self.adapters[other_sid]._reconcile()
                         await other_eng.dynamic.reconcile()
 
-        result = await eng.execute(action, payload, expected, key, expected_config)
+        occupied_ips = self._all_occupied_ips() if action in ("endpoint-create", "endpoint-edit", "endpoint-clone") else None
+        result = await eng.execute(action, payload, expected, key, expected_config, _occupied_ips=occupied_ips)
+        if not is_replay and action in (
+            "endpoint-edit", "endpoint-delete", "attach", "detach",
+            "port-edit", "port-bulk-edit", "port-delete",
+            "vlan-edit", "vlan-delete", "switch-edit", "arp-clear",
+        ):
+            self._endpoint_arp_cache.clear()
 
         if not is_replay and action in ("detach", "source-authentication") and len(self.switch_order) > 1:
             eid = payload["id"]
@@ -630,17 +671,23 @@ class Topology:
         *,
         snmp: bool = False,
         radius: bool = False,
+        vlans: bool = False,
         expected=None,
         key=None,
         expected_config=None,
     ) -> dict:
-        require(snmp or radius, "Choose SNMP access, RADIUS settings, or both to copy", 422)
+        require(snmp or radius or vlans, "Choose SNMP access, RADIUS settings, VLANs, or a combination to copy", 422)
         require(target_switch_id != source_switch_id, "Source and destination switches must be different", 422)
         src_eng = self.get_engine(source_switch_id)
         dst_eng = self.get_engine(target_switch_id)
         src_cfg = src_eng.state.cfg
         dst_cfg = dst_eng.state.cfg
-        payload: dict = {"source_switch_id": source_switch_id, "snmp": bool(snmp), "radius": bool(radius)}
+        payload: dict = {
+            "source_switch_id": source_switch_id,
+            "snmp": bool(snmp),
+            "radius": bool(radius),
+            "vlans": bool(vlans),
+        }
         if snmp:
             payload["snmp_data"] = {
                 "views": {k: v.model_dump(mode="json") for k, v in src_cfg.views.items()},
@@ -651,7 +698,14 @@ class Topology:
             }
         if radius:
             payload["radius_data"] = copy_radius_settings(src_cfg, dst_cfg).model_dump(mode="json")
+        if vlans:
+            payload["vlans_data"] = {
+                str(vid): v.model_dump(mode="json") for vid, v in copy_vlans(src_cfg, dst_cfg).items()
+            }
         result = await dst_eng.execute("switch-copy-settings", payload, expected, key, expected_config)
+        self._endpoint_arp_cache.clear()
+        if vlans:
+            await self.reconcile_topology()
         await self.adapters[target_switch_id]._reconcile()
         await dst_eng.dynamic.reconcile()
         return result
@@ -725,6 +779,11 @@ class Topology:
             src_cfg = self.get_engine(copy_radius_from).state.cfg
             cfg.radius = copy_radius_settings(src_cfg, cfg)
 
+        copy_vlans_from = payload.get("copy_vlans_from")
+        if copy_vlans_from is not None:
+            src_cfg = self.get_engine(copy_vlans_from).state.cfg
+            cfg.vlans = copy_vlans(src_cfg, cfg)
+
         # Re-validate complete Configuration before persisting anything.
         cfg = Configuration.model_validate(cfg.model_dump(mode="json"))
 
@@ -766,6 +825,7 @@ class Topology:
         self.switch_order.remove(switch_id)
         del self.engines[switch_id]
         del self.adapters[switch_id]
+        self._endpoint_arp_cache.clear()
 
         with self.store.transaction():
             self.store.delete_switch_data(switch_id)
@@ -781,6 +841,7 @@ class Topology:
     async def reboot_switch(self, switch_id: str, expected=None, key=None, expected_config=None) -> dict:
         eng = self.get_engine(switch_id)
         adapter = self.get_adapter(switch_id)
+        require(eng.state.cfg.switch.powered_on, "Switch is powered off; power it on instead of rebooting", 409)
         has_links = any(l.a_switch_id == switch_id or l.b_switch_id == switch_id for l in self.links.values())
 
         # Check revisions/idempotency inside engine.execute first; only bounce peers
@@ -797,11 +858,51 @@ class Topology:
 
         result = await eng.execute("reboot", {}, expected, key, expected_config)
         if eng.state is not previous:
+            self._endpoint_arp_cache.clear()
             await adapter._close_async()
             adapter.configured = {}
             adapter.cold_sent = False
             if has_links:
                 await self.reconcile_topology(propagate_existing=False)
+        await adapter._reconcile()
+        await eng.dynamic.reconcile()
+        return result
+
+    async def shutdown_switch(self, switch_id: str, expected=None, key=None, expected_config=None) -> dict:
+        eng = self.get_engine(switch_id)
+        adapter = self.get_adapter(switch_id)
+        previous = eng.state
+        result = await eng.execute("shutdown", {}, expected, key, expected_config)
+        if eng.state is not previous:
+            self._endpoint_arp_cache.clear()
+            await adapter._close_async()
+            await eng.dynamic.close()
+            await self.reconcile_topology()
+        return result
+
+    async def power_on_switch(self, switch_id: str, expected=None, key=None, expected_config=None) -> dict:
+        eng = self.get_engine(switch_id)
+        adapter = self.get_adapter(switch_id)
+        previous = eng.state
+        if len(self.switch_order) > 1:
+            sim_ms = max((self.engines[k].state.sim_ms for k in self.switch_order if k != switch_id), default=0)
+            lab_paused = next((self.engines[k].state.cfg.paused for k in self.switch_order if k != switch_id), None)
+        else:
+            sim_ms = 0
+            lab_paused = None
+        result = await eng.execute(
+            "power-on",
+            {"sim_ms": sim_ms, **({"paused": lab_paused} if lab_paused is not None else {})},
+            expected,
+            key,
+            expected_config,
+        )
+        if eng.state is not previous:
+            self._endpoint_arp_cache.clear()
+            await adapter._close_async()
+            adapter.configured = {}
+            adapter.cold_sent = False
+            await self.reconcile_topology(propagate_existing=False)
         await adapter._reconcile()
         await eng.dynamic.reconcile()
         return result
@@ -870,8 +971,112 @@ class Topology:
         await self.reconcile_topology()
         return {"id": link_id}
 
+    def _switch_active_vlans(self, sid: str) -> set[int]:
+        eng = self.engines.get(sid)
+        if eng is None or not eng.state.cfg.switch.powered_on:
+            return set()
+        s = eng.state
+        cfg = s.cfg
+        vids: set[int] = set()
+        for eid, pid in cfg.attachments.items():
+            ep = cfg.endpoints.get(eid)
+            port = cfg.ports.get(pid)
+            if ep is None or not ep.active or port is None or not s.up(pid):
+                continue
+            for src in ep.sources:
+                vid = port.pvid if src.tag == "untagged" else src.tag
+                if port.authentication.control == "auto":
+                    sess = s.session(pid, src.mac)
+                    if sess is None:
+                        continue
+                    vid = s.session_vid(sess)
+                elif port.authentication.control == "force-unauthorized":
+                    continue
+                if vid in cfg.vlans and vid in port.admitted and vid not in port.forbidden:
+                    vids.add(vid)
+        for row in s.fdb.values():
+            if row["expires_at_ms"] > s.sim_ms and row["vid"] in cfg.vlans:
+                vids.add(row["vid"])
+        return vids
+
+    def _link_vlan_warning(self, link: Link, op_up: dict, stp_state: dict) -> dict | None:
+        if not op_up.get(link.id):
+            return None
+        eng_a = self.engines.get(link.a_switch_id)
+        eng_b = self.engines.get(link.b_switch_id)
+        if eng_a is None or eng_b is None:
+            return None
+        cfg_a, cfg_b = eng_a.state.cfg, eng_b.state.cfg
+        pa = cfg_a.ports.get(link.a_port_id)
+        pb = cfg_b.ports.get(link.b_port_id)
+        if pa is None or pb is None:
+            return None
+        a_admitted = {v for v in pa.admitted if v in cfg_a.vlans and v not in pa.forbidden}
+        b_admitted = {v for v in pb.admitted if v in cfg_b.vlans and v not in pb.forbidden}
+        common = a_admitted & b_admitted
+        only_a = sorted(a_admitted - b_admitted)
+        only_b = sorted(b_admitted - a_admitted)
+        native_mismatch = None
+        if pa.pvid in pa.untagged and pb.pvid in pb.untagged and pa.pvid != pb.pvid:
+            native_mismatch = [pa.pvid, pb.pvid]
+
+        active_a = self._switch_active_vlans(link.a_switch_id)
+        active_b = self._switch_active_vlans(link.b_switch_id)
+        untrunked_active = sorted((active_a | active_b) - common)
+
+        if not only_a and not only_b and native_mismatch is None and not untrunked_active:
+            return None
+
+        details: list[str] = []
+        if untrunked_active:
+            vlist = ", ".join(str(v) for v in untrunked_active)
+            details.append(
+                f"Active VLAN{'s' if len(untrunked_active) > 1 else ''} {vlist} not admitted on both ends "
+                f"({cfg_a.switch.name} {pa.name}: {sorted(a_admitted) or ['none']}; "
+                f"{cfg_b.switch.name} {pb.name}: {sorted(b_admitted) or ['none']})."
+            )
+        if only_a:
+            details.append(
+                f"{cfg_a.switch.name} {pa.name} admits VLAN{'s' if len(only_a) > 1 else ''} "
+                f"{', '.join(str(v) for v in only_a)} not admitted on {cfg_b.switch.name} {pb.name}."
+            )
+        if only_b:
+            details.append(
+                f"{cfg_b.switch.name} {pb.name} admits VLAN{'s' if len(only_b) > 1 else ''} "
+                f"{', '.join(str(v) for v in only_b)} not admitted on {cfg_a.switch.name} {pa.name}."
+            )
+        if native_mismatch is not None:
+            details.append(
+                f"Native (untagged) PVID mismatch: {cfg_a.switch.name} {pa.name} uses VLAN {native_mismatch[0]} "
+                f"while {cfg_b.switch.name} {pb.name} uses VLAN {native_mismatch[1]}."
+            )
+
+        mismatched = sorted(set(only_a) | set(only_b))
+        if untrunked_active:
+            vshort = ", ".join(str(v) for v in untrunked_active[:3])
+            if len(untrunked_active) > 3:
+                vshort += ", ..."
+            summary = f"VLAN {vshort} not trunked"
+        elif mismatched:
+            vshort = ", ".join(str(v) for v in mismatched[:3])
+            if len(mismatched) > 3:
+                vshort += ", ..."
+            summary = f"VLAN mismatch ({vshort})"
+        else:
+            summary = f"Native VLAN mismatch ({native_mismatch[0]} / {native_mismatch[1]})"
+
+        return {
+            "summary": summary,
+            "details": details,
+            "mismatched_vlans": mismatched,
+            "untrunked_active_vlans": untrunked_active,
+            "only_a_vlans": only_a,
+            "only_b_vlans": only_b,
+            "native_mismatch": native_mismatch,
+        }
+
     def link_snapshot(self, link_id: str) -> dict:
-        op_up, stp_state, _ = compute_stp(self.engines, self.links)
+        op_up, stp_state, _ = compute_stp(self.engines, self.links, down_switches=self._powered_off_switches())
         return self._format_link(self.links[link_id], op_up, stp_state)
 
     def _format_link(self, link: Link, op_up: dict, stp_state: dict) -> dict:
@@ -892,12 +1097,14 @@ class Topology:
             "auto_stp_blocked": bool(op_up.get(link.id) and not link.stp_blocked and stp_state.get(link.id) == "blocking"),
             "lldp_a_sees_b": a_sees_b,
             "lldp_b_sees_a": b_sees_a,
+            "vlan_warning": self._link_vlan_warning(link, op_up, stp_state),
         }
 
     def topology_snapshot(self) -> dict:
-        op_up, stp_state, roots = compute_stp(self.engines, self.links)
+        op_up, stp_state, roots = compute_stp(self.engines, self.links, down_switches=self._powered_off_switches())
         switches = []
         endpoint_attachments = {}
+        endpoint_communications = {}
         for sid in self.switch_order:
             eng = self.engines[sid]
             s = eng.state
@@ -912,6 +1119,8 @@ class Topology:
                         "port_id": pid,
                         "port_name": cfg.ports[pid].name,
                     }
+            for (ceid, csid), cstat in s.comm_status.items():
+                endpoint_communications[f"{ceid}:{csid}"] = dict(cstat)
             r = cfg.radius
             has_radius = bool(
                 r.servers
@@ -925,23 +1134,27 @@ class Topology:
                 "primary": sid == self.PRIMARY,
                 "name": cfg.switch.name,
                 "description": cfg.switch.description,
+                "powered_on": cfg.switch.powered_on,
                 "base_mac": cfg.switch.base_mac,
                 "management_ip": cfg.switch.management_ip,
                 "effective_management_ip": effective_management_ip(cfg),
+                "l3_interfaces": switch_l3_interfaces(cfg),
                 "lldp_enabled": cfg.switch.lldp_enabled,
                 "sys_object_id": cfg.switch.identity.sys_object_id,
                 "snmp": cfg.snmp.model_dump(mode="json"),
                 "snmp_status": status,
                 "has_snmp_access": bool(cfg.credentials or cfg.switch.identity.sys_object_id),
                 "has_radius_settings": has_radius,
+                "has_custom_vlans": any(vid != 1 for vid in cfg.vlans),
                 "port_count": len(cfg.ports),
                 "ports_up": up_ports,
                 "vlan_count": len(cfg.vlans),
                 "endpoint_count": len(cfg.endpoints),
                 "fdb_count": len(s.fdb),
+                "arp_count": len(eng.arp_snapshot()),
                 "lldp_neighbor_count": len(eng.lldp_snapshot()),
-                "stp_root_switch_id": roots.get(sid, sid),
-                "is_stp_root": roots.get(sid, sid) == sid,
+                "stp_root_switch_id": roots.get(sid, sid) if cfg.switch.powered_on else None,
+                "is_stp_root": cfg.switch.powered_on and roots.get(sid, sid) == sid,
                 "revision": s.revision,
                 "configuration_revision": s.configuration_revision,
                 "unsaved": s.configuration_dirty,
@@ -952,6 +1165,7 @@ class Topology:
             "switches": switches,
             "links": [self._format_link(link, op_up, stp_state) for link in self.links.values()],
             "endpoint_attachments": endpoint_attachments,
+            "endpoint_communications": endpoint_communications,
             "paused": primary.cfg.paused,
             "simulation_ms": primary.sim_ms,
         }
@@ -961,10 +1175,7 @@ class Topology:
         return bool(st.radius_attempts or (st.advance_operation and st.advance_operation["status"] == "waiting"))
 
     async def execute_clock(self, switch_id: str, action: str, payload: dict, expected=None, key=None, expected_config=None) -> dict:
-        """Synchronize pause/resume/advance across all switches and propagate FDB over links."""
-        if len(self.switch_order) == 1 and not self.links:
-            return await self.engines[self.PRIMARY].execute(action, payload, expected, key, expected_config)
-
+        """Synchronize pause/resume/advance across all switches and run L2/L3 forwarding + ARP."""
         target_sid = switch_id or self.PRIMARY
         if action in ("pause", "resume"):
             res = await self.engines[target_sid].execute(action, payload, expected, key, expected_config)
@@ -975,93 +1186,618 @@ class Topology:
 
         if action == "advance":
             is_auto = bool(payload.get("automatic"))
-            emitted: list[tuple[int, str, str, str, int, int]] = []
+            emitted = []
             res = None
             if not (is_auto and self._is_waiting_advance(target_sid)):
                 local_emitted = []
                 res = await self.engines[target_sid].execute(action, payload, expected, key, expected_config, _emitted=local_emitted)
-                for frame_ms, pid, addr, vid, octets in local_emitted:
-                    emitted.append((frame_ms, target_sid, pid, addr, vid, octets))
+                for item in local_emitted:
+                    emitted.append((item[0], target_sid, *item[1:]))
             for sid in self.switch_order:
                 if sid == target_sid or self._is_waiting_advance(sid):
                     continue
                 peer_emitted = []
                 peer_payload = {"duration_ms": payload["duration_ms"], **({"automatic": True} if is_auto else {})}
                 await self.engines[sid].execute("advance", peer_payload, _emitted=peer_emitted)
-                for frame_ms, pid, addr, vid, octets in peer_emitted:
-                    emitted.append((frame_ms, sid, pid, addr, vid, octets))
-            if emitted and self.links:
-                await self._propagate_emitted(emitted)
+                for item in peer_emitted:
+                    emitted.append((item[0], sid, *item[1:]))
+            if emitted:
+                await self._process_emitted(emitted)
+            st = self.engines[target_sid].state
             if res is None:
-                st = self.engines[target_sid].state
                 res = dict(revision=st.revision, configuration_revision=st.configuration_revision,
                            simulation_ms=st.sim_ms, advance=self.engines[target_sid].advance_status())
+            else:
+                res["revision"] = st.revision
+                res["configuration_revision"] = st.configuration_revision
+                res["simulation_ms"] = st.sim_ms
             return res
 
         return await self.engines[target_sid].execute(action, payload, expected, key, expected_config)
 
-    async def _propagate_emitted(self, emitted: list[tuple[int, str, str, str, int, int]], *, count_traffic: bool = True):
-        """Loop-free BFS propagation of admitted endpoint frames across forwarding links."""
-        _, stp_state, _ = compute_stp(self.engines, self.links)
+    def _vlan_bfs(self, fwd_adj, origin_sid: str, origin_pid: str | None, origin_vid: int):
+        """Loop-free BFS across forwarding links for a VLAN broadcast domain."""
+        vid_at: dict[str, int] = {origin_sid: origin_vid}
+        in_port_at: dict[str, str | None] = {origin_sid: origin_pid}
+        parent: dict[str, tuple[str, str, str, int, int]] = {}
+        flood_hops: list[tuple[str, str, str, str, int, int]] = []
+        discard_hops: list[tuple[str, str, str, str]] = []
+        queue = deque([(origin_sid, origin_pid, origin_vid)])
+        while queue:
+            cur_sid, in_pid, cur_vid = queue.popleft()
+            cur_cfg = self.engines[cur_sid].state.cfg
+            if not cur_cfg.switch.powered_on:
+                continue
+            for out_pid, nxt_sid, nxt_in_pid in fwd_adj.get(cur_sid, ()):
+                if out_pid == in_pid or nxt_sid in vid_at:
+                    continue
+                out_port = cur_cfg.ports.get(out_pid)
+                if out_port is None:
+                    continue
+                if cur_vid not in cur_cfg.vlans or cur_vid not in out_port.admitted or cur_vid in out_port.forbidden:
+                    continue
+                is_untagged = cur_vid in out_port.untagged
+                nxt_eng = self.engines[nxt_sid]
+                nxt_cfg = nxt_eng.state.cfg
+                if not nxt_cfg.switch.powered_on:
+                    continue
+                nxt_port = nxt_cfg.ports.get(nxt_in_pid)
+                if nxt_port is None:
+                    continue
+                nxt_vid = nxt_port.pvid if is_untagged else cur_vid
+                if (nxt_port.authentication.control == "force-unauthorized"
+                        or nxt_vid not in nxt_cfg.vlans
+                        or nxt_vid not in nxt_port.admitted
+                        or nxt_vid in nxt_port.forbidden):
+                    discard_hops.append((cur_sid, out_pid, nxt_sid, nxt_in_pid))
+                    continue
+                vid_at[nxt_sid] = nxt_vid
+                in_port_at[nxt_sid] = nxt_in_pid
+                parent[nxt_sid] = (cur_sid, out_pid, nxt_in_pid, cur_vid, nxt_vid)
+                flood_hops.append((cur_sid, out_pid, nxt_sid, nxt_in_pid, cur_vid, nxt_vid))
+                queue.append((nxt_sid, nxt_in_pid, nxt_vid))
+        return vid_at, in_port_at, parent, flood_hops, discard_hops
+
+    def _path_hops(self, parent: dict, origin_sid: str, dest_sid: str) -> list[tuple[str, str, str, str, int, int]]:
+        hops = []
+        cur = dest_sid
+        while cur != origin_sid:
+            prev_sid, out_pid, in_pid, prev_vid, cur_vid = parent[cur]
+            hops.append((prev_sid, out_pid, cur, in_pid, prev_vid, cur_vid))
+            cur = prev_sid
+        hops.reverse()
+        return hops
+
+    def _reverse_hops_admitted(self, hops: list[tuple[str, str, str, str, int, int]]) -> list[tuple[str, str, str, str, int, int]] | None:
+        rev: list[tuple[str, str, str, str, int, int]] = []
+        for s_from, out_pid, s_to, in_pid, v_from, v_to in reversed(hops):
+            cfg_to = self.engines[s_to].state.cfg
+            cfg_from = self.engines[s_from].state.cfg
+            p_out = cfg_to.ports.get(in_pid)
+            p_in = cfg_from.ports.get(out_pid)
+            if p_out is None or p_in is None:
+                return None
+            if v_to not in cfg_to.vlans or v_to not in p_out.admitted or v_to in p_out.forbidden:
+                return None
+            is_untagged = v_to in p_out.untagged
+            arr_vid = p_in.pvid if is_untagged else v_to
+            if (p_in.authentication.control == "force-unauthorized"
+                    or arr_vid not in cfg_from.vlans
+                    or arr_vid not in p_in.admitted
+                    or arr_vid in p_in.forbidden):
+                return None
+            rev.append((s_to, in_pid, s_from, out_pid, v_to, arr_vid))
+        return rev
+
+    def _find_same_vlan_target(self, vid_at: dict[str, int], target_ip: str, exclude_source: tuple[str, str] | None):
+        """Find a reachable switch L3 interface or active endpoint owning target_ip on the VLAN domain."""
+        # 1. Switch L3 interfaces (management IP or VLAN SVI)
+        for sw_id in self.switch_order:
+            if sw_id not in vid_at:
+                continue
+            sw_vid = vid_at[sw_id]
+            cfg = self.engines[sw_id].state.cfg
+            if not cfg.switch.powered_on:
+                continue
+            for iface in switch_l3_interfaces(cfg):
+                if iface["vid"] == sw_vid and iface["ip_address"] == target_ip:
+                    return {
+                        "kind": "switch",
+                        "switch_id": sw_id,
+                        "vid": sw_vid,
+                        "mac": cfg.switch.base_mac,
+                        "port_id": None,
+                        "label": iface["label"],
+                    }
+        # 2. Active attached endpoints on reachable switches in this VLAN domain
+        for sw_id in self.switch_order:
+            if sw_id not in vid_at:
+                continue
+            sw_vid = vid_at[sw_id]
+            eng = self.engines[sw_id]
+            st = eng.state
+            cfg = st.cfg
+            if not cfg.switch.powered_on:
+                continue
+            for eid, pid in cfg.attachments.items():
+                ep = cfg.endpoints.get(eid)
+                port = cfg.ports.get(pid)
+                if ep is None or not ep.active or port is None or not st.up(pid):
+                    continue
+                for src in ep.sources:
+                    if exclude_source is not None and (eid, src.id) == exclude_source:
+                        continue
+                    if src.ip_address != target_ip:
+                        continue
+                    if port.authentication.control == "force-unauthorized":
+                        continue
+                    if port.authentication.control == "auto":
+                        sess = st.session(pid, src.mac)
+                        if sess is None:
+                            continue
+                        src_vid = st.session_vid(sess)
+                        allowed = src.tag == "untagged" or src.tag == src_vid
+                    else:
+                        src_vid = port.pvid if src.tag == "untagged" else src.tag
+                        allowed = src_vid in port.admitted
+                    if allowed and src_vid == sw_vid and src_vid in cfg.vlans and src_vid not in port.forbidden:
+                        return {
+                            "kind": "endpoint",
+                            "switch_id": sw_id,
+                            "vid": sw_vid,
+                            "mac": src.mac,
+                            "port_id": pid,
+                            "endpoint_id": eid,
+                            "source_id": src.id,
+                            "label": ep.name,
+                        }
+        return None
+
+    def _diagnose_unreachable(self, fwd_adj, origin_sid: str, origin_vid: int, target_ip: str, exclude_source) -> tuple[str, str]:
+        """Explain clearly why target_ip could not be reached via ARP."""
+        # Compute physical forwarding component ignoring VLAN filters.
+        phys_reached = {origin_sid}
+        q = deque([origin_sid])
+        while q:
+            cur = q.popleft()
+            for _, nxt, _ in fwd_adj.get(cur, ()):
+                if nxt not in phys_reached:
+                    phys_reached.add(nxt)
+                    q.append(nxt)
+
+        # Check switches (including powered-off switches)
+        for sw_id in self.switch_order:
+            cfg = self.engines[sw_id].state.cfg
+            for iface in switch_l3_interfaces(cfg):
+                if iface["ip_address"] == target_ip:
+                    if not cfg.switch.powered_on:
+                        return ("switch-powered-off", f"Target {target_ip} belongs to {cfg.switch.name}, which is powered off.")
+                    if iface["vid"] != origin_vid:
+                        return (
+                            "vlan-mismatch-no-gateway",
+                            f"Target {target_ip} ({cfg.switch.name} {iface['label']}) is on VLAN {iface['vid']}; "
+                            f"no L3 SVI gateway bridges VLAN {origin_vid} and VLAN {iface['vid']}.",
+                        )
+                    if sw_id in phys_reached:
+                        return (
+                            "vlan-blocked-on-link",
+                            f"Target {target_ip} ({cfg.switch.name}) is on VLAN {origin_vid}, "
+                            f"but VLAN {origin_vid} is not admitted across the inter-switch link path.",
+                        )
+                    return (
+                        "link-down-or-disconnected",
+                        f"Target {target_ip} ({cfg.switch.name}) is unreachable (no forwarding link path).",
+                    )
+
+        # Check attached endpoints across switches
+        for sw_id in self.switch_order:
+            eng = self.engines[sw_id]
+            st = eng.state
+            cfg = st.cfg
+            for eid, pid in cfg.attachments.items():
+                ep = cfg.endpoints.get(eid)
+                port = cfg.ports.get(pid)
+                if ep is None or port is None:
+                    continue
+                for src in ep.sources:
+                    if exclude_source is not None and (eid, src.id) == exclude_source:
+                        continue
+                    if src.ip_address != target_ip:
+                        continue
+                    if not cfg.switch.powered_on:
+                        return ("switch-powered-off", f"Target endpoint {ep.name} ({target_ip}) is on {cfg.switch.name}, which is powered off.")
+                    if not ep.active or not st.up(pid):
+                        return ("target-inactive", f"Target endpoint {ep.name} ({target_ip}) is inactive or on a down port.")
+                    dst_vid = port.pvid if src.tag == "untagged" else src.tag
+                    if dst_vid != origin_vid:
+                        return (
+                            "vlan-mismatch-no-gateway",
+                            f"Target endpoint {ep.name} ({target_ip}) is on VLAN {dst_vid}; "
+                            f"no L3 SVI gateway bridges VLAN {origin_vid} and VLAN {dst_vid}.",
+                        )
+                    if sw_id in phys_reached:
+                        return (
+                            "vlan-blocked-on-link",
+                            f"Target endpoint {ep.name} ({target_ip}) is on {cfg.switch.name} VLAN {origin_vid}, "
+                            f"but VLAN {origin_vid} is not admitted across the inter-switch link path.",
+                        )
+                    return (
+                        "link-down-or-disconnected",
+                        f"Target endpoint {ep.name} ({target_ip}) on {cfg.switch.name} has no forwarding link path.",
+                    )
+
+        # Check unattached endpoints in shared catalog
+        primary_cfg = self.engines[self.PRIMARY].state.cfg
+        for eid, ep in primary_cfg.endpoints.items():
+            for src in ep.sources:
+                if exclude_source is not None and (eid, src.id) == exclude_source:
+                    continue
+                if src.ip_address == target_ip:
+                    return ("target-inactive", f"Target endpoint {ep.name} ({target_ip}) is not attached to any switch port.")
+
+        return ("unknown-ip", f"No reachable host or switch owns {target_ip} on VLAN {origin_vid} (ARP unanswered).")
+
+    async def _propagate_emitted(self, emitted, *, count_traffic: bool = True):
+        """Backward-compatible alias for _process_emitted."""
+        normalized = []
+        for item in emitted:
+            if len(item) == 6:
+                normalized.append((*item, None, None, None, None))
+            else:
+                normalized.append(item)
+        return await self._process_emitted(normalized, count_traffic=count_traffic)
+
+    async def _process_emitted(self, emitted, *, count_traffic: bool = True):
+        """Realistic L2 broadcast/unicast forwarding, ARP resolution, and L3 SVI gateway routing."""
+        _, stp_state, _ = compute_stp(self.engines, self.links, down_switches=self._powered_off_switches())
         fwd_adj: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
         for lid, link in self.links.items():
             if stp_state.get(lid) != "forwarding":
                 continue
             fwd_adj[link.a_switch_id].append((link.a_port_id, link.b_switch_id, link.b_port_id))
             fwd_adj[link.b_switch_id].append((link.b_port_id, link.a_switch_id, link.a_port_id))
-        if not fwd_adj:
+
+        has_targets = any(len(item) >= 10 and item[9] for item in emitted)
+        if not fwd_adj and not has_targets:
             return
 
         arrivals: dict[str, list[tuple[int, str, str, int, int]]] = defaultdict(list)
         discards: dict[str, list[tuple[str, int]]] = defaultdict(list)
         egress: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        arp_updates: dict[str, list[tuple[int, str, str, str, int]]] = defaultdict(list)
+        comm_statuses: dict[str, list[tuple[str, str, dict | None]]] = defaultdict(list)
+
+        # Track ARP entries populated within this batch so later frames in the same tick see them.
+        batch_arp: set[tuple[str, int, str]] = set()
+
+        def has_switch_arp(sw_id: str, vid: int, ip_addr: str) -> bool:
+            if (sw_id, vid, ip_addr) in batch_arp:
+                return True
+            st = self.engines[sw_id].state
+            if (vid, ip_addr) in st.arp:
+                return True
+            return any(e.vid == vid and e.ip_address == ip_addr for e in st.cfg.static_arp.values())
+
+        def record_arp(sw_id: str, sw_ms: int, pid: str, ip_addr: str, mac_addr: str, vid: int):
+            arp_updates[sw_id].append((sw_ms, pid, ip_addr, mac_addr, vid))
+            batch_arp.add((sw_id, vid, ip_addr))
+
+        def peer_ms(sw_id: str, offset_from_end: int) -> int:
+            return max(0, self.engines[sw_id].state.sim_ms - offset_from_end)
+
+        def emit_hops(hops, mac_addr: str, frame_octets: int, offset_from_end: int):
+            for s_from, out_pid, s_to, in_pid, _, arr_vid in hops:
+                if count_traffic:
+                    egress[s_from].append((out_pid, frame_octets))
+                arrivals[s_to].append((peer_ms(s_to, offset_from_end), in_pid, mac_addr, arr_vid, frame_octets))
+
+        def emit_flood(flood_hops, discard_hops, mac_addr: str, frame_octets: int, offset_from_end: int):
+            for s_from, out_pid, s_to, in_pid, _, arr_vid in flood_hops:
+                if count_traffic:
+                    egress[s_from].append((out_pid, frame_octets))
+                arrivals[s_to].append((peer_ms(s_to, offset_from_end), in_pid, mac_addr, arr_vid, frame_octets))
+            if count_traffic:
+                for s_from, out_pid, s_to, in_pid in discard_hops:
+                    egress[s_from].append((out_pid, frame_octets))
+                    discards[s_to].append((in_pid, frame_octets))
 
         # Process chronologically by age-from-step-end so independent switch reboots
         # (different local sim_ms origins) still map accurately onto each peer's clock.
         emitted.sort(key=lambda item: self.engines[item[1]].state.sim_ms - item[0], reverse=True)
-        for frame_ms, origin_sid, origin_pid, mac_addr, origin_vid, octets in emitted:
+        for item in emitted:
+            frame_ms, origin_sid, origin_pid, src_mac, origin_vid, octets, eid, sid, src_ip, target_ip = item
+            if not self.engines[origin_sid].state.cfg.switch.powered_on:
+                continue
             offset_from_end = max(0, self.engines[origin_sid].state.sim_ms - frame_ms)
-            visited = {origin_sid}
-            queue = deque([(origin_sid, origin_pid, origin_vid)])
-            while queue:
-                cur_sid, in_pid, cur_vid = queue.popleft()
-                cur_cfg = self.engines[cur_sid].state.cfg
-                for out_pid, nxt_sid, nxt_in_pid in fwd_adj.get(cur_sid, ()):
-                    if out_pid == in_pid or nxt_sid in visited:
-                        continue
-                    out_port = cur_cfg.ports.get(out_pid)
-                    if out_port is None:
-                        continue
-                    if cur_vid not in cur_cfg.vlans or cur_vid not in out_port.admitted or cur_vid in out_port.forbidden:
-                        continue
-                    if count_traffic:
-                        egress[cur_sid].append((out_pid, octets))
-                    is_untagged = cur_vid in out_port.untagged
-                    nxt_eng = self.engines[nxt_sid]
-                    nxt_cfg = nxt_eng.state.cfg
-                    nxt_port = nxt_cfg.ports.get(nxt_in_pid)
-                    if nxt_port is None:
-                        continue
-                    nxt_vid = nxt_port.pvid if is_untagged else cur_vid
-                    if (nxt_port.authentication.control == "force-unauthorized"
-                            or nxt_vid not in nxt_cfg.vlans
-                            or nxt_vid not in nxt_port.admitted
-                            or nxt_vid in nxt_port.forbidden):
-                        if count_traffic:
-                            discards[nxt_sid].append((nxt_in_pid, octets))
-                        continue
-                    peer_frame_ms = max(0, nxt_eng.state.sim_ms - offset_from_end)
-                    arrivals[nxt_sid].append((peer_frame_ms, nxt_in_pid, mac_addr, nxt_vid, octets))
-                    visited.add(nxt_sid)
-                    queue.append((nxt_sid, nxt_in_pid, nxt_vid))
+            vid_at, in_port_at, parent, flood_hops, discard_hops = self._vlan_bfs(fwd_adj, origin_sid, origin_pid, origin_vid)
 
-        for sid in set(arrivals) | set(discards) | set(egress):
+            # Mode 1: Legacy broadcast/L2 flood (no target_ip configured)
+            if not target_ip:
+                emit_flood(flood_hops, discard_hops, src_mac, octets, offset_from_end)
+                continue
+
+            if not src_ip:
+                if eid and sid:
+                    comm_statuses[origin_sid].append((eid, sid, {
+                        "state": "unresolved",
+                        "target_ip": target_ip,
+                        "reason": "missing-source-ip",
+                        "detail": "Configure a source IPv4 address on this traffic source to communicate with a target IP.",
+                        "last_attempt_ms": frame_ms,
+                    }))
+                continue
+
+            if target_ip == src_ip:
+                if eid and sid:
+                    comm_statuses[origin_sid].append((eid, sid, {
+                        "state": "unresolved",
+                        "target_ip": target_ip,
+                        "reason": "self-target",
+                        "detail": f"Target IP {target_ip} matches this source's own IP address.",
+                        "last_attempt_ms": frame_ms,
+                    }))
+                continue
+
+            exclude_src = (eid, sid) if (eid and sid) else None
+            cache_key = (origin_sid, origin_pid, origin_vid, src_ip, target_ip)
+            arp_octets = 64
+
+            # Case 1: Same-VLAN target (switch L3 IP or another active endpoint on the VLAN domain)
+            target = self._find_same_vlan_target(vid_at, target_ip, exclude_src)
+            if target is not None:
+                dest_sid = target["switch_id"]
+                dest_vid = target["vid"]
+                fwd_hops = self._path_hops(parent, origin_sid, dest_sid)
+                rev_hops = self._reverse_hops_admitted(fwd_hops)
+                if rev_hops is not None:
+                    cached = self._endpoint_arp_cache.get(cache_key)
+                    arp_valid = (
+                        cached is not None
+                        and cached["learned_ms"] <= frame_ms < cached["expires_at_ms"]
+                        and cached["dest_sid"] == dest_sid
+                        and cached["target_mac"] == target["mac"]
+                        and (target["kind"] != "switch" or has_switch_arp(dest_sid, dest_vid, src_ip))
+                    )
+                    if not arp_valid:
+                        # Initial / expired ARP: flood ARP request on VLAN broadcast tree
+                        emit_flood(flood_hops, discard_hops, src_mac, arp_octets, offset_from_end)
+                        if count_traffic and target["kind"] == "endpoint" and target["port_id"]:
+                            egress[dest_sid].append((target["port_id"], arp_octets))
+                        # Unicast ARP reply back along the exact L2 path
+                        if target["kind"] == "endpoint" and target["port_id"]:
+                            arrivals[dest_sid].append((peer_ms(dest_sid, offset_from_end), target["port_id"], target["mac"], dest_vid, arp_octets))
+                        emit_hops(rev_hops, target["mac"], arp_octets, offset_from_end)
+                        if count_traffic:
+                            egress[origin_sid].append((origin_pid, arp_octets))
+                        arp_ttl = self.engines[dest_sid if target["kind"] == "switch" else origin_sid].state.cfg.switch.arp_aging_seconds * 1000
+                        self._endpoint_arp_cache[cache_key] = {
+                            "dest_sid": dest_sid,
+                            "target_mac": target["mac"],
+                            "learned_ms": frame_ms,
+                            "expires_at_ms": frame_ms + arp_ttl,
+                        }
+
+                    # Unicast data frame along ONLY the exact L2 path (local stays local!)
+                    emit_hops(fwd_hops, src_mac, octets, offset_from_end)
+                    if target["kind"] == "endpoint" and target["port_id"]:
+                        if count_traffic:
+                            egress[dest_sid].append((target["port_id"], octets))
+                        # Realistic bidirectional echo reply along exact reverse path (no switch ARP!)
+                        arrivals[dest_sid].append((peer_ms(dest_sid, offset_from_end), target["port_id"], target["mac"], dest_vid, octets))
+                        emit_hops(rev_hops, target["mac"], octets, offset_from_end)
+                        if count_traffic:
+                            egress[origin_sid].append((origin_pid, octets))
+                    else:
+                        # Target is a switch L3 IP: populate/refresh ONLY that switch's ARP table!
+                        dest_in_pid = in_port_at[dest_sid]
+                        if dest_in_pid is not None:
+                            record_arp(dest_sid, peer_ms(dest_sid, offset_from_end), dest_in_pid, src_ip, src_mac, dest_vid)
+                        # Unicast reply from switch L3 interface back along exact reverse path
+                        emit_hops(rev_hops, target["mac"], octets, offset_from_end)
+                        if count_traffic:
+                            egress[origin_sid].append((origin_pid, octets))
+
+                    if eid and sid:
+                        dst_name = self.engines[dest_sid].state.cfg.switch.name
+                        detail = (
+                            f"Resolved to {dst_name} ({target['label']}) on VLAN {dest_vid}"
+                            if target["kind"] == "switch"
+                            else f"Resolved to {target['label']} ({target_ip}) on {dst_name} VLAN {dest_vid}"
+                        )
+                        comm_statuses[origin_sid].append((eid, sid, {
+                            "state": "resolved",
+                            "target_ip": target_ip,
+                            "target_kind": target["kind"],
+                            "target_switch_id": dest_sid,
+                            "target_switch_name": dst_name,
+                            "target_mac": target["mac"],
+                            "routed": False,
+                            "hops": len(fwd_hops),
+                            "detail": detail,
+                            "last_attempt_ms": frame_ms,
+                        }))
+                    continue
+
+            # Case 2: Inter-VLAN L3 SVI Gateway routing (switch owning SVIs on both source & dest VLANs)
+            routed_done = False
+            for gw_sid in self.switch_order:
+                if gw_sid not in vid_at:
+                    continue
+                gw_cfg = self.engines[gw_sid].state.cfg
+                if not gw_cfg.switch.powered_on:
+                    continue
+                gw_src_vid = vid_at[gw_sid]
+                gw_ifaces = switch_l3_interfaces(gw_cfg)
+                src_iface = next((i for i in gw_ifaces if i["vid"] == gw_src_vid), None)
+                if src_iface is None:
+                    continue
+                other_ifaces = [i for i in gw_ifaces if i["vid"] != gw_src_vid]
+                if not other_ifaces:
+                    continue
+
+                leg1_fwd = self._path_hops(parent, origin_sid, gw_sid)
+                leg1_rev = self._reverse_hops_admitted(leg1_fwd)
+                if leg1_rev is None:
+                    continue
+                gw_in_pid = in_port_at[gw_sid]
+                if gw_in_pid is None:
+                    continue
+
+                # 2a. Target is one of the gateway's own SVIs on another VLAN
+                own_target_iface = next((i for i in other_ifaces if i["ip_address"] == target_ip), None)
+                if own_target_iface is not None:
+                    gw_mac = gw_cfg.switch.base_mac
+                    cached = self._endpoint_arp_cache.get(cache_key)
+                    arp_valid = (
+                        cached is not None
+                        and cached["learned_ms"] <= frame_ms < cached["expires_at_ms"]
+                        and cached["dest_sid"] == gw_sid
+                        and has_switch_arp(gw_sid, gw_src_vid, src_ip)
+                    )
+                    if not arp_valid:
+                        emit_flood(flood_hops, discard_hops, src_mac, arp_octets, offset_from_end)
+                        emit_hops(leg1_rev, gw_mac, arp_octets, offset_from_end)
+                        if count_traffic:
+                            egress[origin_sid].append((origin_pid, arp_octets))
+                        self._endpoint_arp_cache[cache_key] = {
+                            "dest_sid": gw_sid,
+                            "target_mac": gw_mac,
+                            "learned_ms": frame_ms,
+                            "expires_at_ms": frame_ms + gw_cfg.switch.arp_aging_seconds * 1000,
+                        }
+                    emit_hops(leg1_fwd, src_mac, octets, offset_from_end)
+                    record_arp(gw_sid, peer_ms(gw_sid, offset_from_end), gw_in_pid, src_ip, src_mac, gw_src_vid)
+                    emit_hops(leg1_rev, gw_mac, octets, offset_from_end)
+                    if count_traffic:
+                        egress[origin_sid].append((origin_pid, octets))
+                    if eid and sid:
+                        comm_statuses[origin_sid].append((eid, sid, {
+                            "state": "resolved",
+                            "target_ip": target_ip,
+                            "target_kind": "switch",
+                            "target_switch_id": gw_sid,
+                            "target_switch_name": gw_cfg.switch.name,
+                            "target_mac": gw_mac,
+                            "routed": True,
+                            "gateway_switch_id": gw_sid,
+                            "gateway_switch_name": gw_cfg.switch.name,
+                            "hops": len(leg1_fwd),
+                            "detail": f"Routed via {gw_cfg.switch.name} (VLAN {gw_src_vid} -> VLAN {own_target_iface['vid']} {own_target_iface['label']})",
+                            "last_attempt_ms": frame_ms,
+                        }))
+                    routed_done = True
+                    break
+
+                # 2b. Target is reachable from gateway on another VLAN where gateway has an SVI
+                for dst_iface in other_ifaces:
+                    gw_dst_vid = dst_iface["vid"]
+                    d_vid_at, d_in_port_at, d_parent, d_flood_hops, d_discard_hops = self._vlan_bfs(fwd_adj, gw_sid, None, gw_dst_vid)
+                    r_target = self._find_same_vlan_target(d_vid_at, target_ip, exclude_src)
+                    if r_target is None:
+                        continue
+                    dst_sid = r_target["switch_id"]
+                    dst_vid = r_target["vid"]
+                    leg2_fwd = self._path_hops(d_parent, gw_sid, dst_sid)
+                    leg2_rev = self._reverse_hops_admitted(leg2_fwd)
+                    if leg2_rev is None:
+                        continue
+                    gw_mac = gw_cfg.switch.base_mac
+                    # Port on gw_sid facing destination
+                    gw_dst_pid = leg2_fwd[0][1] if leg2_fwd else r_target["port_id"]
+                    cached = self._endpoint_arp_cache.get(cache_key)
+                    arp_valid = (
+                        cached is not None
+                        and cached["learned_ms"] <= frame_ms < cached["expires_at_ms"]
+                        and cached["dest_sid"] == dst_sid
+                        and cached.get("gw_sid") == gw_sid
+                        and has_switch_arp(gw_sid, gw_src_vid, src_ip)
+                        and has_switch_arp(gw_sid, gw_dst_vid, target_ip)
+                    )
+                    if not arp_valid:
+                        # Leg 1 ARP: source -> gateway SVI
+                        emit_flood(flood_hops, discard_hops, src_mac, arp_octets, offset_from_end)
+                        emit_hops(leg1_rev, gw_mac, arp_octets, offset_from_end)
+                        if count_traffic:
+                            egress[origin_sid].append((origin_pid, arp_octets))
+                        # Leg 2 ARP: gateway -> destination on dest VLAN
+                        emit_flood(d_flood_hops, d_discard_hops, gw_mac, arp_octets, offset_from_end)
+                        if count_traffic and r_target["kind"] == "endpoint" and r_target["port_id"]:
+                            egress[dst_sid].append((r_target["port_id"], arp_octets))
+                        if r_target["kind"] == "endpoint" and r_target["port_id"]:
+                            arrivals[dst_sid].append((peer_ms(dst_sid, offset_from_end), r_target["port_id"], r_target["mac"], dst_vid, arp_octets))
+                        emit_hops(leg2_rev, r_target["mac"], arp_octets, offset_from_end)
+                        self._endpoint_arp_cache[cache_key] = {
+                            "dest_sid": dst_sid,
+                            "gw_sid": gw_sid,
+                            "target_mac": r_target["mac"],
+                            "learned_ms": frame_ms,
+                            "expires_at_ms": frame_ms + gw_cfg.switch.arp_aging_seconds * 1000,
+                        }
+                    # Steady-state unicast Leg 1 + Leg 2
+                    emit_hops(leg1_fwd, src_mac, octets, offset_from_end)
+                    record_arp(gw_sid, peer_ms(gw_sid, offset_from_end), gw_in_pid, src_ip, src_mac, gw_src_vid)
+                    emit_hops(leg2_fwd, gw_mac, octets, offset_from_end)
+                    if r_target["kind"] == "endpoint" and r_target["port_id"]:
+                        if count_traffic:
+                            egress[dst_sid].append((r_target["port_id"], octets))
+                        arrivals[dst_sid].append((peer_ms(dst_sid, offset_from_end), r_target["port_id"], r_target["mac"], dst_vid, octets))
+                    else:
+                        dst_in_pid = d_in_port_at.get(dst_sid)
+                        if dst_in_pid is not None:
+                            record_arp(dst_sid, peer_ms(dst_sid, offset_from_end), dst_in_pid, dst_iface["ip_address"], gw_mac, dst_vid)
+                    emit_hops(leg2_rev, r_target["mac"], octets, offset_from_end)
+                    if gw_dst_pid is not None:
+                        record_arp(gw_sid, peer_ms(gw_sid, offset_from_end), gw_dst_pid, target_ip, r_target["mac"], gw_dst_vid)
+                    emit_hops(leg1_rev, gw_mac, octets, offset_from_end)
+                    if count_traffic:
+                        egress[origin_sid].append((origin_pid, octets))
+                    if eid and sid:
+                        dst_name = self.engines[dst_sid].state.cfg.switch.name
+                        comm_statuses[origin_sid].append((eid, sid, {
+                            "state": "resolved",
+                            "target_ip": target_ip,
+                            "target_kind": r_target["kind"],
+                            "target_switch_id": dst_sid,
+                            "target_switch_name": dst_name,
+                            "target_mac": r_target["mac"],
+                            "routed": True,
+                            "gateway_switch_id": gw_sid,
+                            "gateway_switch_name": gw_cfg.switch.name,
+                            "hops": len(leg1_fwd) + len(leg2_fwd),
+                            "detail": f"Routed via {gw_cfg.switch.name} (VLAN {gw_src_vid} -> VLAN {dst_vid}) to {r_target['label']} ({target_ip})",
+                            "last_attempt_ms": frame_ms,
+                        }))
+                    routed_done = True
+                    break
+                if routed_done:
+                    break
+
+            if routed_done:
+                continue
+
+            # Case 3: Unreachable target — ARP request floods reachable VLAN tree, does not resolve
+            self._endpoint_arp_cache.pop(cache_key, None)
+            emit_flood(flood_hops, discard_hops, src_mac, arp_octets, offset_from_end)
+            if eid and sid:
+                reason, detail = self._diagnose_unreachable(fwd_adj, origin_sid, origin_vid, target_ip, exclude_src)
+                comm_statuses[origin_sid].append((eid, sid, {
+                    "state": "unresolved",
+                    "target_ip": target_ip,
+                    "reason": reason,
+                    "detail": detail,
+                    "last_attempt_ms": frame_ms,
+                }))
+
+        affected_sids = set(arrivals) | set(discards) | set(egress) | set(arp_updates) | set(comm_statuses)
+        for sid in affected_sids:
             await self.engines[sid].execute(
                 "propagate-frames",
                 {
                     "arrivals": arrivals.get(sid, []),
                     "discards": discards.get(sid, []),
                     "egress": egress.get(sid, []),
+                    "arp_updates": arp_updates.get(sid, []),
+                    "comm_statuses": comm_statuses.get(sid, []),
                     "count_traffic": count_traffic,
                 },
             )
@@ -1171,8 +1907,12 @@ class Topology:
             require(isinstance(entry, dict) and set(entry) <= allowed_sw_keys and
                     {"ports", "vlans", "endpoints", "attachments", "lab_settings"} <= set(entry),
                     f"Invalid switch entry for {sid}", 422)
-            require(isinstance(entry["lab_settings"], dict) and set(entry["lab_settings"]) == {"legacy_vlan", "aging_seconds"},
-                    f"Invalid lab settings for {sid}", 422)
+            require(
+                isinstance(entry["lab_settings"], dict)
+                and {"legacy_vlan", "aging_seconds"} <= set(entry["lab_settings"]) <= {"legacy_vlan", "aging_seconds", "arp_aging_seconds"},
+                f"Invalid lab settings for {sid}",
+                422,
+            )
             require(isinstance(entry["ports"], dict) and isinstance(entry["endpoints"], dict) and isinstance(entry["attachments"], dict),
                     f"Invalid ports, endpoints, or attachments for {sid}", 422)
             for eid in entry["attachments"]:
@@ -1296,6 +2036,7 @@ class Topology:
         self.links = parsed_links
         self._last_stp = {}
         self._last_transit = {}
+        self._endpoint_arp_cache.clear()
         self._persist_topology()
         await self.reconcile_topology()
         await self.reconcile_all_adapters()
@@ -1311,7 +2052,7 @@ class Topology:
         """Service all switches on the 10Hz background loop with zero idle commits."""
         retry_due = now - last_bind_retry >= 1.0
         did_retry = False
-        continued_emitted: list[tuple[int, str, str, str, int, int]] = []
+        continued_emitted = []
         for sid in list(self.switch_order):
             eng = self.engines[sid]
             adapter = self.adapters[sid]
@@ -1326,11 +2067,11 @@ class Topology:
                 await adapter.reconcile()
             local_emitted = []
             await eng.continue_advance(_emitted=local_emitted)
-            for frame_ms, pid, addr, vid, octets in local_emitted:
-                continued_emitted.append((frame_ms, sid, pid, addr, vid, octets))
+            for item in local_emitted:
+                continued_emitted.append((item[0], sid, *item[1:]))
 
-        if continued_emitted and self.links:
-            await self._propagate_emitted(continued_emitted)
+        if continued_emitted:
+            await self._process_emitted(continued_emitted)
 
         if not self.engines[self.PRIMARY].storage_fault and not self.engines[self.PRIMARY].state.cfg.paused:
             await self.execute_clock(self.PRIMARY, "advance", {"duration_ms": max(1, min(elapsed_ms, 60000)), "automatic": True})

@@ -16,7 +16,7 @@ from .management import ViewerPolicy, ViewerConflict
 # Physical lab fields remain automatically durable; every other switch/port
 # field belongs to the explicitly saved startup policy. These are simulator
 # hardware choices, not persistence rules inferred from MIB writability.
-LAB_SWITCH_FIELDS = ("id", "port_count", "next_bridge_port", "next_if_index", "base_mac", "description", "fdb_limit", "endpoint_limit", "source_limit")
+LAB_SWITCH_FIELDS = ("id", "port_count", "next_bridge_port", "next_if_index", "base_mac", "description", "fdb_limit", "endpoint_limit", "source_limit", "powered_on")
 LAB_PORT_FIELDS = ("id", "if_index", "bridge_port", "name", "mode", "shared_partner", "forced_down", "speed", "mtu")
 
 
@@ -64,36 +64,44 @@ def _complete_shape(value, normalized):
             _complete_shape(child, expected)
 
 
-_ADDITIVE_SWITCH_FIELDS = {"management_ip": None, "lldp_enabled": True}
+_ADDITIVE_LAB_SWITCH_FIELDS = {"powered_on": True}
+_ADDITIVE_SWITCH_FIELDS = {"management_ip": None, "lldp_enabled": True, "arp_aging_seconds": 300}
 _ADDITIVE_PORT_FIELDS = {"lldp_mode": "txAndRx"}
+_ADDITIVE_RADIUS_FIELDS = {"accept_non_rfc_attributes": True}
+_ADDITIVE_STARTUP_FIELDS = {"static_arp": {}}
 
 
 def compose_configuration(lab, startup, *, legacy=False):
     _shape(lab, ("switch", "ports", "radius", "endpoints", "attachments", "paused"))
-    _shape(startup, ("schema_version", "switch", "ports", "radius", "vlans", "snmp", "views", "credentials", "groups", "targets"))
-    _shape(lab["switch"], set(LAB_SWITCH_FIELDS) - ({"next_bridge_port", "next_if_index"} if legacy else set()))
-    if type(startup["schema_version"]) is not int or startup["schema_version"] != (4 if legacy else 5):
-        raise ValueError("Invalid stored configuration schema")
-    if not isinstance(startup["switch"], dict):
+    if not isinstance(startup, dict) or not isinstance(lab["switch"], dict):
         raise ValueError("Invalid stored configuration fragment")
-    startup_switch = {**_ADDITIVE_SWITCH_FIELDS, **startup["switch"]}
+    startup_norm = {**_ADDITIVE_STARTUP_FIELDS, **startup}
+    _shape(startup_norm, ("schema_version", "switch", "ports", "radius", "vlans", "snmp", "views", "credentials", "groups", "targets", "static_arp"))
+    lab_switch = {**_ADDITIVE_LAB_SWITCH_FIELDS, **lab["switch"]}
+    _shape(lab_switch, set(LAB_SWITCH_FIELDS) - ({"next_bridge_port", "next_if_index"} if legacy else set()))
+    if type(startup_norm["schema_version"]) is not int or startup_norm["schema_version"] != (4 if legacy else 5):
+        raise ValueError("Invalid stored configuration schema")
+    if not isinstance(startup_norm["switch"], dict) or not isinstance(startup_norm["radius"], dict):
+        raise ValueError("Invalid stored configuration fragment")
+    startup_switch = {**_ADDITIVE_SWITCH_FIELDS, **startup_norm["switch"]}
     _shape(startup_switch, set(Switch.model_fields) - set(LAB_SWITCH_FIELDS))
     _shape(lab["radius"], ("materials", "templates"))
-    _shape(startup["radius"], set(RadiusSettings.model_fields) - {"materials", "templates"})
-    if not isinstance(lab["ports"], dict) or not isinstance(startup["ports"], dict):
+    startup_radius = {**_ADDITIVE_RADIUS_FIELDS, **startup_norm["radius"]}
+    _shape(startup_radius, set(RadiusSettings.model_fields) - {"materials", "templates"})
+    if not isinstance(lab["ports"], dict) or not isinstance(startup_norm["ports"], dict):
         raise ValueError("Invalid stored port configuration")
     for port in lab["ports"].values():
         _shape(port, LAB_PORT_FIELDS)
     startup_ports = {}
-    for pid, policy in startup["ports"].items():
+    for pid, policy in startup_norm["ports"].items():
         if not isinstance(policy, dict):
             raise ValueError("Invalid stored configuration fragment")
         normalized_policy = {**_ADDITIVE_PORT_FIELDS, **policy}
         _shape(normalized_policy, set(Port.model_fields) - set(LAB_PORT_FIELDS))
         startup_ports[pid] = normalized_policy
-    logical = reconciled_startup({**startup, "switch": startup_switch, "ports": startup_ports}, lab["ports"])
+    logical = reconciled_startup({**startup_norm, "switch": startup_switch, "radius": startup_radius, "ports": startup_ports}, lab["ports"])
     raw = {**logical, **{key: lab[key] for key in ("endpoints", "attachments", "paused")},
-           "switch": {**lab["switch"], **logical["switch"]},
+           "switch": {**lab_switch, **logical["switch"]},
            "radius": {**lab["radius"], **logical["radius"]},
            "ports": {pid: {**port, **logical["ports"][pid]} for pid, port in lab["ports"].items()}}
     # Validation rejects malformed or missing cross-policy references. No
@@ -115,6 +123,17 @@ def compose_configuration(lab, startup, *, legacy=False):
                 material.setdefault("csr_subject", None)
                 material.setdefault("key_type", None)
                 material.setdefault("endpoint_id", None)
+    if isinstance(raw.get("vlans"), dict):
+        for vlan in raw["vlans"].values():
+            if isinstance(vlan, dict):
+                vlan.setdefault("svi_ip", None)
+    if isinstance(raw.get("endpoints"), dict):
+        for ep in raw["endpoints"].values():
+            if isinstance(ep, dict) and isinstance(ep.get("sources"), list):
+                for src in ep["sources"]:
+                    if isinstance(src, dict):
+                        src.setdefault("ip_address", None)
+                        src.setdefault("target_ip", None)
     cfg = Configuration.model_validate(raw)
     _complete_shape(raw, cfg.model_dump(mode="json"))
     return cfg

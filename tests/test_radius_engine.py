@@ -76,7 +76,7 @@ async def test_invalidated_aba_reply_has_no_publication_or_grant(configured):
 
 @pytest.mark.asyncio
 async def test_unusable_accept_is_local_failure_not_reject(configured):
-    cfg,pid,eid=configured;engine=Engine(cfg);capture=await begin(engine,pid,eid)
+    cfg,pid,eid=configured;cfg.radius.accept_non_rfc_attributes=False;engine=Engine(cfg);capture=await begin(engine,pid,eid)
     result=await engine.execute("radius-result",{**capture,"result":AccessResult(2,((11,b"not-enforced"),),PEER,bytes(16))})
     assert not result["accepted"] and not engine.state.radius_sessions
     status=engine.snapshot()["authentication_clients"][0]

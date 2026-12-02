@@ -301,8 +301,12 @@ header.sticky-bar .configuration-actions button.icon-btn,
 .supplicant-csr-head button.icon-btn.icon-btn-labeled{padding:0 9px}
 .row-actions button.icon-btn{margin-left:5px}
 .setting-row .row-buttons button.icon-btn{margin-left:0}
-.source-row{grid-template-columns:1.6fr 1fr 1fr 1fr .8fr 28px}
+.source-row{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid #e1e6dd;border-radius:8px;background:#fafcf8;margin-bottom:8px}
+.source-row-main{display:grid;grid-template-columns:1.35fr 1fr 1fr 1.25fr 28px;gap:8px;align-items:end}
+.source-row-meta{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:end}
+.source-row-meta label{font-size:11px;color:#5c6c56}
 .source-row button.remove-source{margin-bottom:7px}
+.target-ip-field{display:flex;flex-direction:column;gap:4px}
 .mac-input-row button.gen-mac{width:30px;height:auto;margin-bottom:0;background:#f5f8f0;color:#465d35}
 .secret-input button.secret-toggle{width:36px;height:auto;background:#f6f8f2;color:#4a5d3d}
 .auth-form .secret-input button.secret-toggle{width:42px;height:auto;padding:0;justify-content:center}
@@ -314,6 +318,49 @@ header.sticky-bar .configuration-actions button.icon-btn,
 .chassis-status{display:inline-flex;align-items:center;gap:6px;color:#698c49}
 .chassis-status .status-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#6d9a44;flex-shrink:0}
 .chassis-status .status-dot.paused{background:#c59030}
+.chassis-status .status-dot.off{background:#9aa396}
+.chassis-status.is-off{color:#7a8477}
+
+/* Powered-off badge & subtle link VLAN mismatch hint */
+.pill.off{background:#ecefe9;color:#5d665a;border:1px solid #d5dbd1}
+.ui-icon-xs{width:12px;height:12px;vertical-align:-1px;flex-shrink:0}
+.link-vlan-warn{display:inline-flex;align-items:center;gap:4px;margin-left:4px;cursor:default}
+.topo-edge-warn{fill:#9e6612;font-weight:600}
+
+/* ARP L3 interfaces strip & endpoint source IP badges */
+.l3-strip{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid #e7ece3;background:#f9fbf7;font-size:12px}
+.l3-strip-label{font-weight:600;color:#4e5f48;margin-right:4px}
+.l3-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;background:#eef4e7;border:1px solid #d5e2c6;color:#2e4421}
+.l3-chip code{font-size:11px;background:transparent;padding:0;color:#223518}
+.source-line{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-bottom:3px}
+.source-target{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#4f6148}
+.source-target .ui-icon-xs{color:#74866b}
+
+/* RADIUS non-destructive decoded attributes & secret masking */
+.radius-attrs-wrap{margin-top:6px;display:flex;flex-direction:column;gap:8px}
+.radius-attrs-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.radius-attrs-title{font-size:12px;font-weight:600;color:#2c3d25;margin:0}
+.radius-attrs-section{border:1px solid #e2e8dc;border-radius:6px;background:#fafcf8;padding:8px 10px}
+.radius-attrs-section h4{margin:0 0 6px;font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:.04em;color:#5a6b54}
+.radius-attr-table{width:100%;border-collapse:collapse;font-size:12px}
+.radius-attr-table tr{border-top:1px solid #ebefe6}
+.radius-attr-table tr:first-child{border-top:0}
+.radius-attr-table td{padding:4px 6px;vertical-align:top}
+.radius-attr-type{width:40px;color:#73826d;font-family:var(--mono);font-size:11px;white-space:nowrap}
+.radius-attr-name{width:34%;font-weight:550;color:#2c3d25}
+.radius-attr-val{word-break:break-word;font-family:var(--mono);font-size:11.5px;color:#304129}
+.radius-secret-masked{letter-spacing:.08em;color:#798574}
+.radius-vsa-meta{display:inline-flex;align-items:center;gap:4px;font-family:var(--sans);font-size:11px;color:#55664e;margin-bottom:2px}
+.radius-vsa-sub{margin:3px 0 0;padding-left:10px;border-left:2px solid #d5e0ca;display:flex;flex-direction:column;gap:2px}
+.radius-vsa-sub-row{font-size:11px}
+.radius-tag{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px;font-size:10px;font-family:var(--sans);font-weight:550;background:#edf2e7;color:#55664e;vertical-align:middle}
+.radius-tag.warn{background:#fdf0d5;color:#8a550b}
+.power-actions-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+
+@media(max-width:760px){
+  .source-row-main{grid-template-columns:1fr 1fr}
+  .source-row-meta{grid-template-columns:1fr}
+}
 
 /* Dark sidebar footer compact icon toolbar */
 .sidebar-actions{display:flex;align-items:center;gap:6px}
@@ -329,9 +376,9 @@ button.icon-btn.icon-btn-dark.icon-btn-danger:hover{background:#3a2725;border-co
   background:#1c251d;color:#eef4e6;
   border:1px solid #394839;
   box-shadow:0 6px 18px #0d1a0f38;
-  font-size:11px;font-weight:500;line-height:1.25;
-  white-space:nowrap;max-width:min(280px,calc(100vw - 16px));
-  overflow:hidden;text-overflow:ellipsis;
+  font-size:11px;font-weight:500;line-height:1.35;
+  white-space:normal;max-width:min(340px,calc(100vw - 16px));
+  overflow-wrap:break-word;
   opacity:0;transform:translateY(2px);
   transition:opacity .1s ease,transform .1s ease;
 }

@@ -340,7 +340,9 @@ class SnmpAdapter:
         policies = [incoming_policy(c, x) for x in c.credentials.values() if x.enabled]
         reading = any(p and p.polling.enabled for p in policies)
         writing = any(p and p.writing.enabled for p in policies)
-        if not c.switch.identity.sys_object_id:
+        if not c.switch.powered_on:
+            reason = "powered_off"
+        elif not c.switch.identity.sys_object_id:
             reason = "identity_required"
         elif not c.snmp.enabled:
             reason = "disabled"
@@ -353,7 +355,7 @@ class SnmpAdapter:
         fault = self.engine.storage_fault
         set_ready = bool(self.listening and writing and self.inbound and not self.inbound.error and not fault)
         if not self.engine.state.gate():
-            writing_reason = "identity_required" if not c.switch.identity.sys_object_id else "disabled"
+            writing_reason = "powered_off" if not c.switch.powered_on else ("identity_required" if not c.switch.identity.sys_object_id else "disabled")
         elif fault:
             writing_reason = fault
         elif self.set_error or (self.inbound and self.inbound.error):

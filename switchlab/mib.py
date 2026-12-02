@@ -8,7 +8,7 @@ import uuid
 
 from pysnmp.proto import rfc1902 as a, rfc1905 as exceptions
 
-from .models import Configuration, Vlan, effective_management_ip, port_mac_bytes
+from .models import Configuration, Vlan, effective_management_ip, port_mac_bytes, switch_l3_interfaces
 
 
 def oid(value):
@@ -240,6 +240,7 @@ class Projection:
         T = lambda value, syntax=a.TimeTicks: (syntax, value)
         H = lambda value, syntax=a.Counter64: (syntax, value)
         D = lambda value, syntax=a.ObjectIdentifier: (syntax, value)
+        P = lambda value, syntax=a.IpAddress: (syntax, value)
         sw = s.cfg.switch
         system = [O(sw.identity.sys_descr), D(sw.identity.sys_object_id) if sw.identity.sys_object_id else None,
                   T(None), O(sw.contact), O(sw.name), O(sw.location), I(2)]
@@ -279,6 +280,102 @@ class Projection:
                     17: I(1), 18: O(p.alias), 19: T(c["discontinuity"])}))
             return rows
         self.table("1.3.6.1.2.1.31.1.1.1", [1,6,7,10,11,14,15,17,18,19], extended)
+
+        def ip_addr_rows():
+            rows = []
+            seen_ips = set()
+            all_ports = sorted(s.cfg.ports.values(), key=lambda p: p.if_index)
+            for iface in switch_l3_interfaces(s.cfg):
+                ip_str = iface["ip_address"]
+                if ip_str in seen_ips:
+                    continue
+                seen_ips.add(ip_str)
+                try:
+                    ip_bytes = ipaddress.IPv4Address(ip_str).packed
+                except ValueError:
+                    continue
+                vid = iface["vid"]
+                matching = [p.if_index for p in all_ports if vid in p.admitted and vid not in p.forbidden]
+                if_idx = matching[0] if matching else (all_ports[0].if_index if all_ports else 1)
+                rows.append((tuple(ip_bytes), {
+                    1: P(ip_str),
+                    2: I(if_idx),
+                    3: P("255.255.255.0"),
+                    4: I(1),
+                }))
+            return rows
+        self.table("1.3.6.1.2.1.4.20.1", [1, 2, 3, 4], ip_addr_rows)
+
+        def effective_arp_entries():
+            entries = {}
+            for row in getattr(s, "arp", {}).values():
+                if row["expires_at_ms"] <= s.sim_ms:
+                    continue
+                port = s.cfg.ports.get(row["port_id"])
+                if port is None or row["vid"] not in s.cfg.vlans:
+                    continue
+                key = (port.if_index, row["ip_address"])
+                prev = entries.get(key)
+                if prev is None or row["last_seen_ms"] >= prev["last_seen_ms"]:
+                    entries[key] = {
+                        "if_index": port.if_index,
+                        "ip_address": row["ip_address"],
+                        "mac": row["mac"],
+                        "type": 3,  # dynamic(3)
+                        "last_seen_ms": row["last_seen_ms"],
+                    }
+            for entry in getattr(s.cfg, "static_arp", {}).values():
+                port = s.cfg.ports.get(entry.port_id)
+                if port is None or entry.vid not in s.cfg.vlans:
+                    continue
+                entries[(port.if_index, entry.ip_address)] = {
+                    "if_index": port.if_index,
+                    "ip_address": entry.ip_address,
+                    "mac": entry.mac,
+                    "type": 4,  # static(4)
+                    "last_seen_ms": None,
+                }
+            return entries
+
+        def ip_net_to_media_rows():
+            rows = []
+            for item in effective_arp_entries().values():
+                try:
+                    ip_bytes = ipaddress.IPv4Address(item["ip_address"]).packed
+                except ValueError:
+                    continue
+                mac_bytes = bytes.fromhex(item["mac"].replace(":", ""))
+                rows.append(((item["if_index"], *ip_bytes), {
+                    1: I(item["if_index"]),
+                    2: O(mac_bytes),
+                    3: P(item["ip_address"]),
+                    4: I(item["type"]),
+                }))
+            return rows
+        self.table("1.3.6.1.2.1.4.22.1", [1, 2, 3, 4], ip_net_to_media_rows)
+
+        def ip_net_to_physical_rows():
+            rows = []
+            for item in effective_arp_entries().values():
+                try:
+                    ip_bytes = ipaddress.IPv4Address(item["ip_address"]).packed
+                except ValueError:
+                    continue
+                mac_bytes = bytes.fromhex(item["mac"].replace(":", ""))
+                if item["last_seen_ms"] is None:
+                    last_updated = 0
+                else:
+                    age_cs = max(0, (s.sim_ms - item["last_seen_ms"]) // 10)
+                    last_updated = max(0, self.ticks - age_cs) % 2**32
+                rows.append(((item["if_index"], 1, 4, *ip_bytes), {
+                    4: O(mac_bytes),
+                    5: T(last_updated),
+                    6: I(item["type"]),
+                    7: I(1),  # reachable(1)
+                    8: I(1),  # active(1)
+                }))
+            return rows
+        self.table("1.3.6.1.2.1.4.35.1", [4, 5, 6, 7, 8], ip_net_to_physical_rows)
 
         self.table("1.3.6.1.2.1.17.1.4.1", [1,2], lambda: [
             ((p.bridge_port,), {1:I(p.bridge_port), 2:I(p.if_index)}) for p in s.cfg.ports.values()])

@@ -92,6 +92,7 @@ async def test_only_explicit_reject_flag_allows_new_mab_method(configured,monkey
 @pytest.mark.parametrize('failure',['unusable-accept','helper','certificate'])
 async def test_local_outcomes_never_shop_backup_or_fall_back_to_mab(configured,monkeypatch,failure):
     cfg,pid,eid=configured
+    cfg.radius.accept_non_rfc_attributes=False
     cfg.radius.servers=[RadiusServer(label=str(n),address=f'192.0.2.{n}',secret='synthetic-shared') for n in (1,2)]
     cfg.ports[pid].authentication.fallback_reject=True;engine=Engine(cfg);calls=[]
     async def eap(*args,**kwargs):

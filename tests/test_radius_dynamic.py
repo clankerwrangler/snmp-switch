@@ -86,6 +86,7 @@ async def test_coa_idle_expiry_uses_committed_policy_and_actual_activity(store, 
 @pytest.mark.asyncio
 async def test_nak_preserves_all_runtime_and_valid_or_malformed_state(store):
     engine,protocol,pid,sender,wall,elapsed=configured_engine(store)
+    engine.state.cfg.radius.accept_non_rfc_attributes=False
     for i,fields in enumerate([((24,b'a'),(24,b'b')),((24,b''),),((24,b'valid'),(11,b'unsupported'))]):
         packet=request(fields+((33,b'proxy'),),identifier=20+i)
         before=engine.state;revision=store.get('revision');messages=await send(engine,protocol,packet)

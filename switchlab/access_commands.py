@@ -6,6 +6,7 @@ like the engine's other commands; the engine commits or discards the result.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 
 from .access_state import AccessSession
@@ -55,12 +56,14 @@ def apply_access(engine, s, action, d):
             session = s.radius_sessions.get(change.key)
             require(session is not None and session.id==change.session_id and session.grant_generation==change.grant_generation,
                     "Dynamic session changed before commit", 409)
+        received_attrs = list(getattr(d, "received_attributes", ()))
         for change in d.sessions:
             session = s.radius_sessions[change.key]
             if change.policy is None:
                 s.end_session(change.key,"dynamic-disconnect",cause=6)
                 s.radius_status[change.key] = dict(status="waiting-activity", method="configured", reason="dynamic-disconnect",
                     _context=s.authentication_context(*change.key))
+                s.event("dynamic-disconnect", port_id=session.port_id, mac=session.mac, session_id=session.id, attributes=received_attrs)
             elif session.policy != change.policy or session.lease_deadline_ms != change.lease_deadline_ms:
                 old_vid = s.session_vid(session)
                 s.retire_authentication(change.key)
@@ -70,7 +73,9 @@ def apply_access(engine, s, action, d):
                     shared = cfg.ports[session.port_id].authentication.host_mode=="multi-host"
                     for key,row in list(s.fdb.items()):
                         if row["port_id"]==session.port_id and (shared or row["mac"]==session.mac):del s.fdb[key]
-                s.event("dynamic-coa",port_id=session.port_id,mac=session.mac,session_id=session.id)
+                s.event("dynamic-coa",port_id=session.port_id,mac=session.mac,session_id=session.id,attributes=received_attrs)
+            elif received_attrs:
+                s.event("dynamic-coa",port_id=session.port_id,mac=session.mac,session_id=session.id,attributes=received_attrs)
         s.process_session_deadlines()
         return
     if action == "dynamic-settings":
@@ -326,7 +331,8 @@ def apply_access(engine, s, action, d):
         reason = d.get("failure", "incomplete-exchange") if received is None else "server-reject" if code == 3 else "incomplete-exchange"
         if code == 2:
             try:
-                policy = authorization(received, cfg.ports[key[0]], cfg.vlans)
+                policy = authorization(received, cfg.ports[key[0]], cfg.vlans,
+                                       accept_non_rfc_attributes=cfg.radius.accept_non_rfc_attributes)
             except RadiusError as error:
                 reason = str(error)
         s.pae_finish(attempt, "success" if policy is not None else "reject" if code == 3 else
@@ -372,6 +378,7 @@ def apply_access(engine, s, action, d):
         session.last_auth_ms = s.sim_ms
         session.lease_deadline_ms = s.sim_ms + policy.session_timeout * 1000 if policy.session_timeout is not None else None
         session.renewal_started_ms = None
+        session.response = copy.deepcopy(summary)
         s.radius_sessions[key] = session
         if cfg.ports[key[0]].authentication.host_mode == "multi-auth":s.last_auth_sessions.pop(key[0],None)
         if old_session is None:

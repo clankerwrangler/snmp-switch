@@ -100,6 +100,20 @@ class Identity(Record):
 LldpMode = Literal["txAndRx", "txOnly", "rxOnly", "disabled"]
 
 
+def valid_ipv4_host(value: str | None, *, label: str = "IPv4 address", required: bool = False) -> str | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            raise ValueError(f"{label} is required")
+        return None
+    try:
+        addr = ipaddress.IPv4Address(value.strip())
+    except ValueError:
+        raise ValueError(f"{label} must be a valid IPv4 address") from None
+    if addr.is_unspecified or addr.is_multicast or str(addr) == "255.255.255.255":
+        raise ValueError(f"{label} must be a specific unicast IPv4 address")
+    return str(addr)
+
+
 class Switch(Record):
     id: str = Field(default_factory=uid)
     name: str = Field(default="Switch Lab", max_length=255)
@@ -110,11 +124,13 @@ class Switch(Record):
     base_mac: str = "02:00:00:00:00:01"
     management_ip: str | None = None
     lldp_enabled: bool = True
+    powered_on: bool = True
     port_count: int = Field(default=0, ge=0, le=256)
     next_bridge_port: int = Field(default=1, ge=1, le=65536, strict=True)
     next_if_index: int = Field(default=101, ge=1, le=2147483648, strict=True)
     legacy_vlan: int = Field(default=1, ge=1, le=4094)
     aging_seconds: int = Field(default=300, ge=10, le=1000000)
+    arp_aging_seconds: int = Field(default=300, ge=10, le=1000000)
     fdb_limit: int = Field(default=16384, ge=1, le=100000)
     endpoint_limit: int = Field(default=10000, ge=1, le=10000)
     source_limit: int = Field(default=40000, ge=1, le=40000)
@@ -358,6 +374,7 @@ class RadiusOptions(Record):
     mab_separator: Literal["", ":", "-"] = ""
     station_case: Literal["lower", "upper"] = "upper"
     station_separator: Literal["", ":", "-"] = "-"
+    accept_non_rfc_attributes: bool = True
 
     @field_validator("nas_identifier")
     @classmethod
@@ -425,6 +442,7 @@ class Vlan(Record):
     vid: int = Field(ge=1, le=4094)
     name: str = ""
     fdb_id: int = Field(ge=1, le=4294967295)
+    svi_ip: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -433,11 +451,33 @@ class Vlan(Record):
             raise ValueError("VLAN name is limited to 32 UTF-8 octets")
         return v
 
+    @field_validator("svi_ip")
+    @classmethod
+    def valid_svi_ip(cls, value):
+        return valid_ipv4_host(value, label="VLAN SVI IP")
+
+
+class StaticArpEntry(Record):
+    id: str = Field(default_factory=uid)
+    ip_address: str
+    mac: str
+    vid: int = Field(default=1, ge=1, le=4094)
+    port_id: str = Field(min_length=1, max_length=128)
+
+    _mac = field_validator("mac")(mac)
+
+    @field_validator("ip_address")
+    @classmethod
+    def valid_ip(cls, value):
+        return valid_ipv4_host(value, label="Static ARP IP", required=True)
+
 
 class Source(Record):
     id: str = Field(default_factory=uid)
     mac: str
     tag: int | Literal["untagged"] = "untagged"
+    ip_address: str | None = None
+    target_ip: str | None = None
     initial_delay_ms: int = Field(default=1000, ge=1, le=86400000)
     interval_ms: int = Field(default=30000, ge=1, le=86400000)
     octets: int = Field(default=64, ge=64, le=9216)
@@ -451,6 +491,22 @@ class Source(Record):
         if value != "untagged" and not 1 <= value <= 4094:
             raise ValueError("VID must be 1–4094, or untagged")
         return value
+
+    @field_validator("ip_address")
+    @classmethod
+    def valid_source_ip(cls, value):
+        return valid_ipv4_host(value, label="Source IP")
+
+    @field_validator("target_ip")
+    @classmethod
+    def valid_target_ip(cls, value):
+        return valid_ipv4_host(value, label="Target IP")
+
+    @model_validator(mode="after")
+    def target_requires_source_ip(self):
+        if self.target_ip is not None and self.ip_address is None:
+            raise ValueError("Set a source IPv4 address when configuring a target IP")
+        return self
 
 
 class Endpoint(Record):
@@ -618,6 +674,7 @@ class Configuration(Record):
     credentials: dict[str, Annotated[Community | UsmUser, Field(discriminator="version")]] = Field(default_factory=dict)
     groups: dict[str, AccessGroup] = Field(default_factory=dict)
     targets: dict[str, Target] = Field(default_factory=dict)
+    static_arp: dict[str, StaticArpEntry] = Field(default_factory=dict, max_length=1024)
 
     @staticmethod
     def migrate_port_inventory(value):
@@ -754,7 +811,36 @@ class Configuration(Record):
             self.check_target(t)
         for family in ("credentials", "groups", "targets", "views"):
             self.check_snmp_limit(family)
+        self.check_vlan_ips()
+        if any(key != entry.id for key, entry in self.static_arp.items()):
+            raise ValueError("Static ARP keys must match their IDs")
+        self.check_static_arp_entries()
         return self
+
+    def check_vlan_ips(self):
+        seen_svis: dict[str, int] = {}
+        for vid, v in self.vlans.items():
+            if v.svi_ip is None:
+                continue
+            if v.svi_ip in seen_svis:
+                configuration_error(f"Duplicate VLAN SVI IP {v.svi_ip} across VLANs {seen_svis[v.svi_ip]} and {vid}")
+            seen_svis[v.svi_ip] = vid
+            if self.switch.management_ip and v.svi_ip == self.switch.management_ip and vid != self.switch.legacy_vlan:
+                configuration_error(
+                    f"VLAN {vid} SVI IP {v.svi_ip} conflicts with switch management IP on VLAN {self.switch.legacy_vlan}"
+                )
+
+    def check_static_arp_entries(self):
+        seen: set[tuple[int, str]] = set()
+        for entry in self.static_arp.values():
+            if entry.port_id not in self.ports:
+                configuration_error("Static ARP entry references an unknown port")
+            if entry.vid not in self.vlans:
+                configuration_error("Static ARP entry references an unknown VLAN")
+            key = (entry.vid, entry.ip_address)
+            if key in seen:
+                configuration_error(f"Duplicate static ARP entry for {entry.ip_address} on VLAN {entry.vid}")
+            seen.add(key)
 
 
     def check_port(self, key, p):
@@ -930,6 +1016,105 @@ def effective_management_ip(cfg: Configuration) -> str | None:
     if isinstance(addr, ipaddress.IPv4Address) and not addr.is_unspecified:
         return str(addr)
     return None
+
+
+def switch_l3_interfaces(cfg: Configuration) -> list[dict]:
+    """Return the switch's own L3 IPv4 interfaces (per-VLAN SVIs + management IP)."""
+    ports_sorted = sorted(cfg.ports.values(), key=lambda p: p.if_index)
+    fallback_if = ports_sorted[0].if_index if ports_sorted else 1
+
+    def vlan_if_index(vid: int) -> int:
+        for p in ports_sorted:
+            if vid in p.admitted and vid not in p.forbidden:
+                return p.if_index
+        return fallback_if
+
+    interfaces: list[dict] = []
+    seen_ips: set[str] = set()
+    for vid in sorted(cfg.vlans):
+        v = cfg.vlans[vid]
+        if v.svi_ip:
+            interfaces.append({
+                "vid": vid,
+                "vlan_name": v.name,
+                "ip_address": v.svi_ip,
+                "kind": "svi",
+                "label": f"VLAN {vid} SVI",
+                "if_index": vlan_if_index(vid),
+            })
+            seen_ips.add(v.svi_ip)
+
+    mgmt_ip = cfg.switch.management_ip
+    if not mgmt_ip:
+        try:
+            addr = ipaddress.ip_address(cfg.snmp.host)
+        except ValueError:
+            addr = None
+        if isinstance(addr, ipaddress.IPv4Address) and not addr.is_unspecified and not addr.is_loopback:
+            mgmt_ip = str(addr)
+    if mgmt_ip and mgmt_ip not in seen_ips:
+        lvid = cfg.switch.legacy_vlan if cfg.switch.legacy_vlan in cfg.vlans else 1
+        interfaces.append({
+            "vid": lvid,
+            "vlan_name": cfg.vlans[lvid].name if lvid in cfg.vlans else f"VLAN {lvid}",
+            "ip_address": mgmt_ip,
+            "kind": "management",
+            "label": "Management IP",
+            "if_index": vlan_if_index(lvid),
+        })
+    interfaces.sort(key=lambda item: (item["vid"], item["ip_address"]))
+    return interfaces
+
+
+def allocate_lab_ip(vid: int = 1, occupied: Iterable[str] = ()) -> str:
+    """Allocate a clean, collision-free fake lab IPv4 address for a traffic source."""
+    used = {str(ip).strip() for ip in occupied if ip}
+    v = vid if isinstance(vid, int) and 1 <= vid <= 4094 else 1
+    if v <= 254:
+        b, c = 10, v
+    else:
+        offset = v - 255
+        b, c = 11 + offset // 250, 1 + offset % 250
+    host_order = list(range(10, 255)) + list(range(2, 10))
+    for step in range(4096):
+        cur_b = b + (c + step - 1) // 254
+        cur_c = 1 + (c + step - 1) % 254
+        if cur_b > 254:
+            cur_b = 10 + (cur_b - 10) % 245
+        for host in host_order:
+            candidate = f"10.{cur_b}.{cur_c}.{host}"
+            if candidate not in used:
+                return candidate
+    raise RuntimeError("Could not allocate a non-colliding lab IPv4 address")
+
+
+def copy_vlans(src_cfg: Configuration, dst_cfg: Configuration) -> dict[int, Vlan]:
+    """Merge VLAN definitions from src_cfg onto dst_cfg safely.
+
+    Preserves default VLAN 1, existing destination-only VLANs (so port assignments
+    and legacy_vlan never break), and destination SVI IPs (never cloning conflicting
+    L3 SVI IPs from src_cfg onto dst_cfg).
+    """
+    merged: dict[int, Vlan] = {vid: v.model_copy(deep=True) for vid, v in dst_cfg.vlans.items()}
+    used_fdbs = {v.fdb_id for v in merged.values()}
+
+    def next_free_fdb(preferred: int, vid: int) -> int:
+        if preferred not in used_fdbs:
+            used_fdbs.add(preferred)
+            return preferred
+        candidate = 1000 + vid
+        while candidate in used_fdbs:
+            candidate += 1
+        used_fdbs.add(candidate)
+        return candidate
+
+    for vid, src_v in sorted(src_cfg.vlans.items()):
+        if vid in merged:
+            existing = merged[vid]
+            merged[vid] = Vlan(vid=vid, name=src_v.name, fdb_id=existing.fdb_id, svi_ip=existing.svi_ip)
+        else:
+            merged[vid] = Vlan(vid=vid, name=src_v.name, fdb_id=next_free_fdb(src_v.fdb_id, vid), svi_ip=None)
+    return merged
 
 
 def initial_configuration(port_count: int = 24) -> Configuration:

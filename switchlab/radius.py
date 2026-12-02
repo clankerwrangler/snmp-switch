@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import secrets
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
 
@@ -20,6 +21,7 @@ class AccessResult:
     request_authenticator: bytes = field(repr=False)
     peer_result: int = 0
     tls_errors: int = 0
+    request_attributes: tuple[tuple[int, bytes], ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, repr=False)
@@ -105,7 +107,7 @@ def _message_authenticator(packet):
 
 
 def verify_access(request: bytes, response: bytes, secret: bytes, peer: tuple[str, int]):
-    request, _ = packet_attributes(request)
+    request, req_values = packet_attributes(request)
     response, values = packet_attributes(response)
     if request[0] != 1 or response[0] not in (2, 3, 11) or response[1] != request[1]:
         raise RadiusError("uncorrelated_response")
@@ -131,7 +133,7 @@ def verify_access(request: bytes, response: bytes, secret: bytes, peer: tuple[st
                  (len(eap) < 5 if eap[0] in (1, 2) else len(eap) != 4)):
         raise RadiusError("malformed_eap")
     # The authenticated RADIUS code, not EAP/MPPE/exit success, owns the NAS result.
-    return AccessResult(response[0], values, peer, request[4:20])
+    return AccessResult(response[0], values, peer, request[4:20], request_attributes=req_values)
 
 
 def mab_request(identifier, password: bytes, attributes, secret: bytes):
@@ -168,36 +170,45 @@ UNSUPPORTED_ACCESS_CONTROLS = frozenset({
 # public diagnostic text. 79/80: transport. 85: accounting, not access policy.
 
 
-def authorization(result: AccessResult, port, vlans):
+_STRICT_ALLOWED_ACCESS_ATTRIBUTES = frozenset({
+    1, 6, 18, 24, 25, 26, 27, 28, 29, 33, 64, 65, 77, 79, 80, 81, 85,
+})
+
+
+def authorization(result: AccessResult, port, vlans, *, accept_non_rfc_attributes: bool = True):
     if result.code != 2:
         raise RadiusError("not_access_accept")
     groups = {}
     controls = {}
     classes = []
-    state = None
+    states = []
     service_seen = False
     for kind, value in result.attributes:
         if kind in UNSUPPORTED_ACCESS_CONTROLS:
-            raise RadiusError("unsupported_access_control")
+            if not accept_non_rfc_attributes:
+                raise RadiusError("unsupported_access_control")
+            continue
         if kind == 6:
-            if service_seen or len(value) != 4 or int.from_bytes(value, "big") != 2:
-                raise RadiusError("unsupported_service")
-            service_seen = True
+            if not accept_non_rfc_attributes:
+                if service_seen or len(value) != 4 or int.from_bytes(value, "big") != 2:
+                    raise RadiusError("unsupported_service")
+                service_seen = True
         elif kind == 26:
-            # Only the native peer consumes these opaque key bytes. They never
-            # enter Authorization, Runtime, snapshots, or diagnostics.
-            if len(value) < 6 or int.from_bytes(value[:4], "big") != 311:
-                raise RadiusError("unsupported_vendor")
-            position = 4
-            while position < len(value):
-                if position + 2 > len(value) or value[position + 1] < 2:
-                    raise RadiusError("malformed_vendor")
-                end = position + value[position + 1]
-                if end > len(value):
-                    raise RadiusError("malformed_vendor")
-                if value[position] not in (16, 17):
+            if not accept_non_rfc_attributes:
+                # Only the native peer consumes these opaque key bytes. They never
+                # enter Authorization, Runtime, snapshots, or diagnostics.
+                if len(value) < 6 or int.from_bytes(value[:4], "big") != 311:
                     raise RadiusError("unsupported_vendor")
-                position = end
+                position = 4
+                while position < len(value):
+                    if position + 2 > len(value) or value[position + 1] < 2:
+                        raise RadiusError("malformed_vendor")
+                    end = position + value[position + 1]
+                    if end > len(value):
+                        raise RadiusError("malformed_vendor")
+                    if value[position] not in (16, 17):
+                        raise RadiusError("unsupported_vendor")
+                    position = end
         elif kind in (64, 65, 81):
             if kind in (64, 65):
                 if len(value) != 4 or value[0] > 31:
@@ -220,12 +231,20 @@ def authorization(result: AccessResult, port, vlans):
                 raise RadiusError("unsupported_termination_action")
         elif kind == 25:
             if not value:
-                raise RadiusError("invalid_class")
+                if not accept_non_rfc_attributes:
+                    raise RadiusError("invalid_class")
+                continue
             classes.append(value)
         elif kind == 24:
-            if not value or state is not None:
-                raise RadiusError("ambiguous_state")
-            state = value
+            if not value or states:
+                if not accept_non_rfc_attributes:
+                    raise RadiusError("ambiguous_state")
+            if value:
+                states.append(value)
+        elif kind not in _STRICT_ALLOWED_ACCESS_ATTRIBUTES:
+            if not accept_non_rfc_attributes:
+                raise RadiusError("unsupported_attribute")
+    state = states[0] if len(states) == 1 else None
     vid, source = port.pvid, "port-default"
     if groups:
         if len(groups) != 1:
@@ -386,7 +405,15 @@ class _NativeDecoder:
             raise RadiusError("native_terminal_disagreement")
         result = self.result
         if result is not None:
-            result = AccessResult(result.code, result.attributes, result.peer, result.request_authenticator, self.terminal[6], self.terminal[5])
+            result = AccessResult(
+                result.code,
+                result.attributes,
+                result.peer,
+                result.request_authenticator,
+                self.terminal[6],
+                self.terminal[5],
+                result.request_attributes,
+            )
         unanswered = max((count for key,count in self.transmissions.items() if key not in self.consumed), default=0)
         return NativeObservation(result, self.terminal[6], self.terminal[5], self.frames, self.challenges,
             bool(self.terminal[2]), bool(self.terminal[7]), self.invalid_replies, unanswered)
@@ -398,35 +425,417 @@ def native_observation(stream: bytes, peer, secret: bytes, source_address=None):
     return decoder.finish()
 
 
-def safe_access_summary(result):
-    """Public typed facts from an authenticated reply, never effective defaults."""
-    names = {6:"Service-Type",64:"Tunnel-Type",65:"Tunnel-Medium-Type",81:"Tunnel-Private-Group-ID",
-             27:"Session-Timeout",28:"Idle-Timeout",29:"Termination-Action",85:"Acct-Interim-Interval"}
-    hidden = {1:"User-Name",24:"State",25:"Class",26:"Vendor-Specific",33:"Proxy-State",79:"EAP-Message",80:"Message-Authenticator"}
-    values = {}
-    for kind,value in result.attributes:values.setdefault(kind,[]).append(value)
+_RADIUS_ATTRIBUTE_NAMES = {
+    1: "User-Name",
+    2: "User-Password",
+    3: "CHAP-Password",
+    4: "NAS-IP-Address",
+    5: "NAS-Port",
+    6: "Service-Type",
+    7: "Framed-Protocol",
+    8: "Framed-IP-Address",
+    9: "Framed-IP-Netmask",
+    10: "Framed-Routing",
+    11: "Filter-Id",
+    12: "Framed-MTU",
+    13: "Framed-Compression",
+    14: "Login-IP-Host",
+    15: "Login-Service",
+    16: "Login-TCP-Port",
+    18: "Reply-Message",
+    19: "Callback-Number",
+    20: "Callback-Id",
+    22: "Framed-Route",
+    23: "Framed-IPX-Network",
+    24: "State",
+    25: "Class",
+    26: "Vendor-Specific",
+    27: "Session-Timeout",
+    28: "Idle-Timeout",
+    29: "Termination-Action",
+    30: "Called-Station-Id",
+    31: "Calling-Station-Id",
+    32: "NAS-Identifier",
+    33: "Proxy-State",
+    34: "Login-LAT-Service",
+    35: "Login-LAT-Node",
+    36: "Login-LAT-Group",
+    37: "Framed-AppleTalk-Link",
+    38: "Framed-AppleTalk-Network",
+    39: "Framed-AppleTalk-Zone",
+    40: "Acct-Status-Type",
+    41: "Acct-Delay-Time",
+    42: "Acct-Input-Octets",
+    43: "Acct-Output-Octets",
+    44: "Acct-Session-Id",
+    45: "Acct-Authentic",
+    46: "Acct-Session-Time",
+    47: "Acct-Input-Packets",
+    48: "Acct-Output-Packets",
+    49: "Acct-Terminate-Cause",
+    50: "Acct-Multi-Session-Id",
+    51: "Acct-Link-Count",
+    52: "Acct-Input-Gigawords",
+    53: "Acct-Output-Gigawords",
+    55: "Event-Timestamp",
+    56: "Egress-VLANID",
+    57: "Ingress-Filters",
+    58: "Egress-VLAN-Name",
+    60: "CHAP-Challenge",
+    61: "NAS-Port-Type",
+    62: "Port-Limit",
+    63: "Login-LAT-Port",
+    64: "Tunnel-Type",
+    65: "Tunnel-Medium-Type",
+    66: "Tunnel-Client-Endpoint",
+    67: "Tunnel-Server-Endpoint",
+    69: "Tunnel-Password",
+    77: "Connect-Info",
+    79: "EAP-Message",
+    80: "Message-Authenticator",
+    81: "Tunnel-Private-Group-ID",
+    82: "Tunnel-Assignment-ID",
+    85: "Acct-Interim-Interval",
+    87: "NAS-Port-Id",
+    88: "Framed-Pool",
+    90: "Tunnel-Client-Auth-ID",
+    91: "Tunnel-Server-Auth-ID",
+    95: "NAS-IPv6-Address",
+    96: "Framed-Interface-Id",
+    97: "Framed-IPv6-Prefix",
+    98: "Login-IPv6-Host",
+    99: "Framed-IPv6-Route",
+    100: "Framed-IPv6-Pool",
+    101: "Error-Cause",
+}
+
+_RADIUS_ENUMS = {
+    6: {
+        1: "Login",
+        2: "Framed",
+        3: "Callback-Login",
+        4: "Callback-Framed",
+        5: "Outbound",
+        6: "Administrative",
+        7: "NAS-Prompt",
+        8: "Authenticate-Only",
+        9: "Callback-NAS-Prompt",
+        10: "Call-Check",
+        11: "Callback-Administrative",
+        17: "Authorize-Only",
+    },
+    7: {1: "PPP", 2: "SLIP", 3: "ARAP", 4: "Gandalf", 5: "Xylogics", 6: "X.75"},
+    29: {0: "Default", 1: "RADIUS-Request"},
+    40: {1: "Start", 2: "Stop", 3: "Interim-Update", 7: "Accounting-On", 8: "Accounting-Off"},
+    61: {0: "Async", 1: "Sync", 5: "Virtual", 15: "Ethernet", 19: "Wireless-802.11"},
+    64: {1: "PPTP", 2: "L2F", 3: "L2TP", 4: "ATMP", 5: "VTP", 6: "AH", 7: "IP-IP", 8: "MIN-IP-IP", 9: "ESP", 10: "GRE", 11: "DVS", 12: "IP-in-IP", 13: "VLAN"},
+    65: {1: "IPv4", 2: "IPv6", 3: "NSAP", 4: "HDLC", 5: "BBN-1822", 6: "IEEE-802", 7: "E.163", 8: "E.164"},
+    101: {
+        401: "Unsupported Attribute",
+        402: "Missing Attribute",
+        403: "NAS Identification Mismatch",
+        404: "Invalid Request",
+        405: "Unsupported Service",
+        406: "Unsupported Extension",
+        407: "Invalid Attribute Value",
+        501: "Administratively Prohibited",
+        502: "Request Not Routable",
+        503: "Session Context Not Found",
+        504: "Session Context Not Removable",
+        505: "Other Proxy Processing Error",
+        506: "Resources Unavailable",
+        507: "Request Initiated",
+    },
+}
+
+_SENSITIVE_ATTRIBUTES = frozenset({2, 3, 24, 60, 69, 80})
+_SENSITIVE_MS_SUBTYPES = frozenset({1, 6, 11, 12, 16, 17, 25, 26})
+_SUPPORTED_ATTRIBUTES = frozenset({1, 2, 4, 5, 6, 24, 25, 27, 28, 29, 31, 32, 33, 44, 55, 61, 64, 65, 79, 80, 81, 85, 87})
+_IPV4_ATTRIBUTES = frozenset({4, 8, 9, 14})
+_IPV6_ATTRIBUTES = frozenset({95, 98})
+_HEX_ONLY_ATTRIBUTES = frozenset({3, 60, 69, 79, 80})
+_UINT32_ATTRIBUTES = frozenset({5, 7, 10, 12, 13, 15, 16, 23, 37, 38, 40, 41, 42, 43, 45, 46, 47, 48, 49, 51, 52, 53, 55, 56, 57, 61, 62, 101})
+
+_VENDOR_NAMES = {
+    9: "Cisco",
+    11: "HP",
+    43: "3Com",
+    311: "Microsoft",
+    1916: "Extreme Networks",
+    2011: "Huawei",
+    2636: "Juniper",
+    6486: "Alcatel-Lucent",
+    12356: "Fortinet",
+    14823: "Aruba",
+    14988: "MikroTik",
+    25053: "Ruckus",
+    25506: "H3C",
+    29671: "Cisco Meraki",
+    41112: "Ubiquiti",
+}
+
+_VSA_SUBTYPES = {
+    (9, 1): ("Cisco-AVPair", "text"),
+    (9, 2): ("Cisco-NAS-Port", "text"),
+    (11, 61): ("HP-Privilege-Level", "uint32"),
+    (311, 1): ("MS-CHAP-Response", "hex"),
+    (311, 6): ("MS-MPPE-Encryption-Policy", "hex"),
+    (311, 11): ("MS-CHAP-Challenge", "hex"),
+    (311, 12): ("MS-CHAP-MPPE-Keys", "hex"),
+    (311, 16): ("MS-MPPE-Send-Key", "hex"),
+    (311, 17): ("MS-MPPE-Recv-Key", "hex"),
+    (311, 25): ("MS-CHAP2-Response", "hex"),
+    (311, 26): ("MS-CHAP2-Success", "hex"),
+    (1916, 201): ("Extreme-Netlogin-Vlan", "text"),
+    (1916, 209): ("Extreme-Netlogin-Extended-Vlan", "text"),
+    (2636, 1): ("Juniper-Local-User-Name", "text"),
+    (12356, 1): ("Fortinet-Group-Name", "text"),
+    (12356, 6): ("Fortinet-Vdom-Name", "text"),
+    (14823, 1): ("Aruba-User-Role", "text"),
+    (14823, 2): ("Aruba-User-Vlan", "uint32"),
+    (14823, 3): ("Aruba-Priv-Admin-User", "uint32"),
+    (14823, 4): ("Aruba-Admin-Role", "text"),
+    (14988, 8): ("Mikrotik-Rate-Limit", "text"),
+    (14988, 19): ("Mikrotik-Group", "text"),
+    (25053, 1): ("Ruckus-User-Groups", "text"),
+}
+
+
+def _decode_text_or_hex(raw: bytes) -> str:
+    if not raw:
+        return ""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        return f"0x{raw.hex()}"
+    if all(ch.isprintable() or ch in "\t\r\n" for ch in text):
+        return text
+    return f"0x{raw.hex()}"
+
+
+def _format_enum(kind: int, value: int) -> str:
+    label = _RADIUS_ENUMS.get(kind, {}).get(value)
+    return f"{value} ({label})" if label is not None else str(value)
+
+
+def _decode_vsa(raw: bytes) -> dict:
+    raw_hex = raw.hex()
+    if len(raw) < 4:
+        val = f"0x{raw_hex}" if raw else ""
+        return {
+            "type": 26,
+            "name": "Vendor-Specific",
+            "value": val,
+            "display_value": val,
+            "raw_hex": raw_hex,
+            "sensitive": False,
+            "supported": False,
+            "status": "present",
+            "vendor_id": None,
+            "vendor_name": "Malformed VSA",
+            "vsa_format": "raw",
+            "vendor_attributes": [],
+        }
+    vendor_id = int.from_bytes(raw[:4], "big")
+    vendor_name = _VENDOR_NAMES.get(vendor_id, f"Vendor {vendor_id}")
+    payload = raw[4:]
+    parsed_tlvs = []
+    if payload:
+        pos = 0
+        valid_tlv = True
+        while pos < len(payload):
+            if pos + 2 > len(payload):
+                valid_tlv = False
+                break
+            vtype = payload[pos]
+            vlen = payload[pos + 1]
+            if vlen < 2 or pos + vlen > len(payload):
+                valid_tlv = False
+                break
+            vdata = payload[pos + 2:pos + vlen]
+            parsed_tlvs.append((vtype, vlen, vdata))
+            pos += vlen
+        if not valid_tlv or pos != len(payload):
+            parsed_tlvs = []
+    if parsed_tlvs:
+        vendor_attributes = []
+        for vtype, vlen, vdata in parsed_tlvs:
+            sub_name, hint = _VSA_SUBTYPES.get((vendor_id, vtype), (f"Vendor-{vendor_id}-Attr-{vtype}", "auto"))
+            sub_sensitive = vendor_id == 311 and vtype in _SENSITIVE_MS_SUBTYPES
+            if sub_sensitive or hint == "hex":
+                sub_val: str | int = f"0x{vdata.hex()}"
+                sub_disp = sub_val
+            elif hint == "uint32" and len(vdata) == 4:
+                sub_val = int.from_bytes(vdata, "big")
+                sub_disp = str(sub_val)
+            else:
+                sub_val = _decode_text_or_hex(vdata)
+                sub_disp = str(sub_val)
+            vendor_attributes.append({
+                "vendor_type": vtype,
+                "vendor_length": vlen,
+                "name": sub_name,
+                "value": sub_val,
+                "display_value": sub_disp,
+                "raw_hex": vdata.hex(),
+                "sensitive": sub_sensitive,
+            })
+        top_sensitive = any(sa["sensitive"] for sa in vendor_attributes)
+        top_supported = vendor_id == 311 and all(sa["vendor_type"] in (16, 17) for sa in vendor_attributes)
+        summary_text = ", ".join(f"{sa['name']}={sa['display_value']}" for sa in vendor_attributes)
+        return {
+            "type": 26,
+            "name": "Vendor-Specific",
+            "value": summary_text,
+            "display_value": summary_text,
+            "raw_hex": raw_hex,
+            "sensitive": top_sensitive,
+            "supported": top_supported,
+            "status": "present",
+            "vendor_id": vendor_id,
+            "vendor_name": vendor_name,
+            "vsa_format": "tlv",
+            "vendor_attributes": vendor_attributes,
+        }
+    decoded_payload = _decode_text_or_hex(payload)
+    disp = f"{vendor_name}: {decoded_payload}" if decoded_payload else vendor_name
+    return {
+        "type": 26,
+        "name": "Vendor-Specific",
+        "value": decoded_payload,
+        "display_value": disp,
+        "raw_hex": raw_hex,
+        "sensitive": False,
+        "supported": False,
+        "status": "present",
+        "vendor_id": vendor_id,
+        "vendor_name": vendor_name,
+        "vsa_format": "raw",
+        "vendor_attributes": [],
+    }
+
+
+def decode_radius_attributes(raw_attributes: Sequence[tuple[int, bytes]]) -> list[dict]:
+    """Decode every RADIUS wire attribute non-destructively in packet order."""
+    import ipaddress
     decoded = []
-    for kind,name in names.items():
-        items = values.get(kind,[])
-        item = dict(name=name,status="absent" if not items else "invalid")
-        if len(items) == 1:
-            raw = items[0]
-            value = None
-            if kind == 81:
-                text = raw[1:] if raw and raw[0] <= 31 else raw
-                if text and all(48 <= byte <= 57 for byte in text):
-                    numeric = int(text)
-                    if 1 <= numeric <= 4094:value = numeric
-            elif kind in (64,65):
-                if len(raw)==4 and raw[0] <= 31:value = int.from_bytes(raw[1:],"big")
-            elif len(raw)==4:
-                value = int.from_bytes(raw,"big")
-                if (kind==29 and value not in (0,1)) or (kind==85 and value<60):value = None
-            if value is not None:item.update(status="present",value=value)
-        decoded.append(item)
-    omitted = [dict(name=hidden.get(kind,f"Attribute {kind}"),count=len(items))
-               for kind,items in sorted(values.items()) if kind not in names]
-    return dict(nas_code=result.code,attributes=decoded,omitted=omitted)
+    for kind, raw in raw_attributes:
+        if kind == 26:
+            decoded.append(_decode_vsa(raw))
+            continue
+        name = _RADIUS_ATTRIBUTE_NAMES.get(kind, f"Attribute {kind}")
+        raw_hex = raw.hex()
+        sensitive = kind in _SENSITIVE_ATTRIBUTES
+        supported = kind in _SUPPORTED_ATTRIBUTES
+        status = "present"
+        value: str | int
+        display_value: str
+        if kind == 6:
+            if len(raw) == 4:
+                value = int.from_bytes(raw, "big")
+                display_value = _format_enum(6, value)
+            else:
+                status = "invalid"
+                value = _decode_text_or_hex(raw)
+                display_value = str(value)
+        elif kind in (27, 28):
+            if len(raw) == 4:
+                value = int.from_bytes(raw, "big")
+                display_value = str(value)
+            else:
+                status = "invalid"
+                value = _decode_text_or_hex(raw)
+                display_value = str(value)
+        elif kind == 29:
+            if len(raw) == 4:
+                value = int.from_bytes(raw, "big")
+                if value in (0, 1):
+                    display_value = _format_enum(29, value)
+                else:
+                    status = "invalid"
+                    display_value = str(value)
+            else:
+                status = "invalid"
+                value = _decode_text_or_hex(raw)
+                display_value = str(value)
+        elif kind == 85:
+            if len(raw) == 4:
+                value = int.from_bytes(raw, "big")
+                display_value = str(value)
+                if value < 60:
+                    status = "invalid"
+            else:
+                status = "invalid"
+                value = _decode_text_or_hex(raw)
+                display_value = str(value)
+        elif kind in (64, 65):
+            if len(raw) == 4 and raw[0] <= 31:
+                value = int.from_bytes(raw[1:], "big")
+                display_value = _format_enum(kind, value)
+            else:
+                status = "invalid"
+                value = _decode_text_or_hex(raw)
+                display_value = str(value)
+        elif kind == 81:
+            if not raw:
+                status = "invalid"
+                value = ""
+                display_value = ""
+            else:
+                text_bytes = raw[1:] if raw[0] <= 31 else raw
+                if text_bytes and all(48 <= b <= 57 for b in text_bytes):
+                    numeric = int(text_bytes)
+                    value = numeric
+                    display_value = str(numeric)
+                    if not 1 <= numeric <= 4094:
+                        status = "invalid"
+                else:
+                    status = "invalid"
+                    value = _decode_text_or_hex(text_bytes)
+                    display_value = str(value)
+        elif kind in _IPV4_ATTRIBUTES and len(raw) == 4:
+            value = str(ipaddress.IPv4Address(raw))
+            display_value = value
+        elif kind in _IPV6_ATTRIBUTES and len(raw) == 16:
+            value = str(ipaddress.IPv6Address(raw))
+            display_value = value
+        elif kind in _HEX_ONLY_ATTRIBUTES:
+            value = f"0x{raw_hex}"
+            display_value = value
+        elif kind in _UINT32_ATTRIBUTES and len(raw) == 4:
+            value = int.from_bytes(raw, "big")
+            display_value = _format_enum(kind, value)
+        else:
+            value = _decode_text_or_hex(raw)
+            display_value = str(value)
+        decoded.append({
+            "type": kind,
+            "name": name,
+            "value": value,
+            "display_value": display_value,
+            "raw_hex": raw_hex,
+            "sensitive": sensitive,
+            "supported": supported,
+            "status": status,
+        })
+    return decoded
+
+
+def safe_access_summary(result: AccessResult) -> dict:
+    """Full non-destructive decoded summary of an authenticated RADIUS exchange."""
+    code_names = {
+        1: "Access-Request",
+        2: "Access-Accept",
+        3: "Access-Reject",
+        11: "Access-Challenge",
+    }
+    return {
+        "nas_code": result.code,
+        "nas_code_name": code_names.get(result.code, f"Code {result.code}"),
+        "attributes": decode_radius_attributes(result.attributes),
+        "request_attributes": decode_radius_attributes(result.request_attributes),
+        "omitted": [],
+    }
 
 
 def station_id(address, settings):
@@ -670,6 +1079,8 @@ async def mab_exchange(settings, server, profile, port, address, session_id, *, 
                             except RadiusError:
                                 invalid += 1
                                 continue
+                            req_attrs = tuple((2, username) if k == 2 else (k, v) for k, v in result.request_attributes)
+                            result = replace(result, request_attributes=req_attrs)
                             if on_response is not None:
                                 on_response()
                             stage = "close"
@@ -930,81 +1341,85 @@ class _DynamicSessionProposal:
 class _DynamicPlan:
     error_cause: int | None
     sessions: tuple[_DynamicSessionProposal, ...] = ()
+    received_attributes: tuple[dict, ...] = ()
 
 
 def plan_dynamic_request(request: _DynamicRequest, runtime) -> _DynamicPlan:
     """Plan against one current Runtime; never mutate or advance it.
 
     The caller supplies a verified request only after current trust/replay gates.
-    Precedence: malformed CoA State404; unsupported401; service405; duplicate
-    singleton NAS/session/control404; missing selectors/triple402; invalid
-    values407; no captured NAS identity403 (empty Runtime503);
-    no session503; forbidden VLAN501. Attribute order never selects the error.
-    A NAK always has an empty proposal tuple. The Engine owns the full-PDU-like
-    commit, freshness checks, deadline processing, persistence, and reply.
+    Precedence: malformed CoA State404; unsupported401 (strict mode only);
+    service405; duplicate singleton NAS/session/control404; missing
+    selectors/triple402; invalid values407; no captured NAS identity403 (empty
+    Runtime503); no session503; forbidden VLAN501. Attribute order never selects
+    the error. A NAK always has an empty proposal tuple. The Engine owns the
+    full-PDU-like commit, freshness checks, deadline processing, persistence,
+    and reply.
     """
     from .models import mac as canonical_mac
     if not isinstance(request, _DynamicRequest) or request.code not in (40, 43):
         raise RadiusError("invalid_dynamic_request")
+    received = tuple(decode_radius_attributes(request.attributes))
     values = {}
     for kind, value in request.attributes:
         values.setdefault(kind, []).append(value)
     coa = request.code == 43
     states = values.get(24, [])
     if coa and (len(states) > 1 or any(not value for value in states)):
-        return _DynamicPlan(404)
+        return _DynamicPlan(404, received_attributes=received)
     selectors = {1, 5, 31, 44, 87}
     allowed = selectors | {4, 32, 33, 55, 80}
     if coa:
         allowed |= {6, 24, 27, 28, 29, 64, 65, 81}
-    if set(values) - allowed:
-        return _DynamicPlan(401)
+    accept_extra = getattr(runtime.cfg.radius, "accept_non_rfc_attributes", True)
+    if not accept_extra and (set(values) - allowed):
+        return _DynamicPlan(401, received_attributes=received)
     if coa and 6 in values:
-        return _DynamicPlan(405)
+        return _DynamicPlan(405, received_attributes=received)
     if any(len(values.get(kind, [])) > 1 for kind in selectors | {4, 32, 27, 28, 29}):
-        return _DynamicPlan(404)
+        return _DynamicPlan(404, received_attributes=received)
     tunnels = set(values) & {64, 65, 81}
     if not set(values) & selectors or (tunnels and tunnels != {64, 65, 81}):
-        return _DynamicPlan(402)
+        return _DynamicPlan(402, received_attributes=received)
 
     # Strings are exact opaque bytes. Only Calling-Station-Id is normalized.
     if (any(len(value) != 4 for kind in (4, 5, 27, 28, 29) for value in values.get(kind, [])) or
             any(not value for kind in (1, 32, 44, 87) for value in values.get(kind, []))):
-        return _DynamicPlan(407)
+        return _DynamicPlan(407, received_attributes=received)
     try:
         addresses = tuple(canonical_mac(value.decode("ascii")) for value in values.get(31, []))
     except (UnicodeError, ValueError):
-        return _DynamicPlan(407)
+        return _DynamicPlan(407, received_attributes=received)
     controls = {kind: int.from_bytes(values[kind][0], "big") for kind in (27, 28, 29) if kind in values}
     if 29 in controls and controls[29] not in (0, 1):
-        return _DynamicPlan(407)
+        return _DynamicPlan(407, received_attributes=received)
     vid = None
     if tunnels:
         if any(len(values[kind]) != 1 for kind in (64, 65, 81)):
-            return _DynamicPlan(407)
+            return _DynamicPlan(407, received_attributes=received)
         tt, medium, group = (values[kind][0] for kind in (64, 65, 81))
         if (len(tt) != 4 or len(medium) != 4 or tt[0] > 31 or medium[0] > 31 or
                 int.from_bytes(tt[1:], "big") != 13 or int.from_bytes(medium[1:], "big") != 6 or not group):
-            return _DynamicPlan(407)
+            return _DynamicPlan(407, received_attributes=received)
         group_tag, group_value = (group[0], group[1:]) if group[0] <= 31 else (0, group)
         if tt[0] != medium[0] or tt[0] != group_tag or not group_value.isdigit():
-            return _DynamicPlan(407)
+            return _DynamicPlan(407, received_attributes=received)
         vid = int(group_value)
         if not 1 <= vid <= 4094 or vid not in runtime.cfg.vlans:
-            return _DynamicPlan(407)
+            return _DynamicPlan(407, received_attributes=received)
 
     # NAS identity is captured on each grant; current configuration is not
     # evidence about that session. All supplied NAS fields conjoin per session.
     candidates = sorted(runtime.radius_sessions.items())
     if not candidates:
-        return _DynamicPlan(503)
+        return _DynamicPlan(503, received_attributes=received)
     if 4 in values or 32 in values:
         candidates = [(key, session) for key, session in candidates
                       if session.nas_identity is not None
                       and all(value == session.nas_identity.ipv4 for value in values.get(4, []))
                       and all(value == session.nas_identity.identifier for value in values.get(32, []))]
         if not candidates:
-            return _DynamicPlan(403)
+            return _DynamicPlan(403, received_attributes=received)
 
     # Root-selected shared-service selectors name its authenticated owner,
     # never an arbitrary dependent from Runtime.session, inventory, or FDB.
@@ -1019,9 +1434,9 @@ def plan_dynamic_request(request: _DynamicRequest, runtime) -> _DynamicPlan:
             continue
         selected.append((key, session))
     if not selected:
-        return _DynamicPlan(503)
+        return _DynamicPlan(503, received_attributes=received)
     if vid is not None and any(vid in runtime.cfg.ports[session.port_id].forbidden for _, session in selected):
-        return _DynamicPlan(501)
+        return _DynamicPlan(501, received_attributes=received)
 
     proposals = []
     for key, session in selected:
@@ -1039,7 +1454,7 @@ def plan_dynamic_request(request: _DynamicRequest, runtime) -> _DynamicPlan:
         policy = replace(session.policy, **changes)
         lease = runtime.sim_ms + controls[27] * 1000 if 27 in controls else session.lease_deadline_ms
         proposals.append(_DynamicSessionProposal(key, session.id, session.grant_generation, policy, lease))
-    return _DynamicPlan(None, tuple(proposals))
+    return _DynamicPlan(None, tuple(proposals), received_attributes=received)
 
 
 class DynamicListener(asyncio.DatagramProtocol):

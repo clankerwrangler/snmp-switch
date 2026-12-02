@@ -1103,8 +1103,8 @@ const path = require('node:path');
   // Presentation-only responses exercise simultaneous successful, pending, failed
   // clients and safe on-demand attributes. They never install a backend grant.
   const macA=endpoint.sources[0].mac,macB=second.sources[0].mac,macC='02:11:22:33:44:77';
-  const safeResponse={nas_code:2,attributes:[{name:'Service-Type',status:'present',value:2},{name:'Tunnel-Private-Group-ID',status:'present',value:30},{name:'Session-Timeout',status:'absent'}],omitted:[{name:'Class',count:2},{name:'State',count:1}]};
-  const badResponse={nas_code:2,attributes:[{name:'Service-Type',status:'present',value:8},{name:'Idle-Timeout',status:'invalid'}],omitted:[{name:'Attribute 11',count:1}]};
+  const safeResponse={nas_code:2,nas_code_name:'Access-Accept',request_attributes:[{type:1,name:'User-Name',value:'021122334455',display_value:'021122334455',sensitive:false,supported:true,status:'present'},{type:2,name:'User-Password',value:'mab-secret',display_value:'mab-secret',sensitive:true,supported:true,status:'present'}],attributes:[{type:6,name:'Service-Type',status:'present',value:2,display_value:'Framed (2)',sensitive:false,supported:true},{type:81,name:'Tunnel-Private-Group-ID',status:'present',value:30,display_value:'30',sensitive:false,supported:true},{type:24,name:'State',status:'present',value:'opaque-state-token',display_value:'opaque-state-token',sensitive:true,supported:false},{type:26,name:'Vendor-Specific',status:'present',vendor_id:9,vendor_name:'Cisco',vsa_format:'tlv',vendor_attributes:[{vendor_type:1,vendor_length:18,name:'Cisco-AVPair',value:'role=engineering',display_value:'role=engineering',raw_hex:'726f6c653d656e67696e656572696e67',sensitive:false}],sensitive:false,supported:false},{name:'Session-Timeout',status:'absent'}],omitted:[]};
+  const badResponse={nas_code:2,nas_code_name:'Access-Accept',attributes:[{type:6,name:'Service-Type',status:'present',value:8,display_value:'Authenticate-Only (8)',sensitive:false,supported:true},{type:28,name:'Idle-Timeout',status:'invalid',value:'bad',display_value:'bad',sensitive:false,supported:true},{type:11,name:'Filter-Id',status:'present',value:'policy-x',display_value:'policy-x',sensitive:false,supported:false}],omitted:[]};
   const displayRadius=async route=>{const actual=await route.fetch(),body=await actual.json();body.authentication_sessions=[{id:'browser-display-session',port_id:sharedPort,mac:macA,method:'peap',vid:20,source:'radius',started_ms:0,in_octets:128,in_packets:2,lease_deadline_ms:60000,idle_deadline_ms:30000,reauthentication_deadline_ms:60000}];body.authentication_clients=[{port_id:sharedPort,mac:macA,status:'authorized',method:'peap',response:safeResponse},{port_id:sharedPort,mac:macB,status:'pending',method:'peap'},{port_id:sharedPort,mac:macC,status:'failed',reason:'local-policy <b>not applied</b>',response:badResponse}];await route.fulfill({response:actual,json:body});};
   let historyRollover=false;
   const displayHistory=async route=>{const actual=await route.fetch(),body=await actual.json();body.events.push(
@@ -1136,14 +1136,22 @@ const path = require('node:path');
     await clientRows.filter({hasText:macA}).locator('[data-label="Access"]').getByText('Authorized',{exact:true}).waitFor();await clientRows.filter({hasText:macB}).locator('[data-label="Access"]').getByText('pending',{exact:true}).waitFor();await clientRows.filter({hasText:macC}).locator('[data-label="Access"]').getByText('failed',{exact:true}).waitFor();
     assert.equal(await clientRows.locator('td b').filter({hasText:'not applied'}).count(),0);
     const currentDetails=page.locator(`[id="current-response-${sharedPort}-${macA}"]`);await currentDetails.locator(':scope > summary').click();
-    await currentDetails.getByText('Present × 2; value omitted',{exact:true}).waitFor();
+    await currentDetails.locator('summary').getByText('RADIUS attributes',{exact:true}).waitFor();
+    await currentDetails.getByText('RADIUS response: Access-Accept',{exact:true}).waitFor();
     assert.equal(await currentDetails.getByText('Session-Timeout',{exact:true}).count(),0,'Absent RADIUS attributes must not be listed');
     assert.equal(await currentDetails.getByText('absent',{exact:true}).count(),0,'Absent status text must not be listed');
-    await currentDetails.locator('summary').getByText('Returned RADIUS attributes',{exact:true}).waitFor();
-    await currentDetails.getByText('RADIUS response: Access-Accept',{exact:true}).waitFor();
-    assert.equal(await currentDetails.locator('.facts > div').filter({has:page.getByText('Tunnel-Private-Group-ID',{exact:true})}).locator('dd').textContent(),'30');
-    const attrGrid=await currentDetails.locator('.facts > div').evaluateAll(els=>els.map(el=>{const r=el.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width};}));
-    assert.ok(attrGrid.length>=2&&attrGrid[1].x>attrGrid[0].x&&Math.abs(attrGrid[1].y-attrGrid[0].y)<2,`Returned RADIUS attributes must render in a 2-column grid on desktop: ${JSON.stringify(attrGrid)}`);
+    assert.ok((await currentDetails.textContent()).includes('Tunnel-Private-Group-ID'));
+    assert.ok((await currentDetails.textContent()).includes('Cisco'));
+    assert.ok((await currentDetails.textContent()).includes('role=engineering'));
+    // Sensitive attributes are masked as ******** by default until Show secrets is clicked.
+    assert.ok((await currentDetails.textContent()).includes('********'));
+    assert.equal((await currentDetails.textContent()).includes('opaque-state-token'),false);
+    assert.equal((await currentDetails.textContent()).includes('mab-secret'),false);
+    await currentDetails.locator('button.radius-secrets-toggle').click();
+    await currentDetails.getByText('opaque-state-token',{exact:true}).waitFor();
+    assert.ok((await currentDetails.textContent()).includes('mab-secret'));
+    await currentDetails.locator('button.radius-secrets-toggle').click();
+    assert.equal((await currentDetails.textContent()).includes('opaque-state-token'),false);
     const authorizedRow=clientRows.filter({hasText:macA});
     const effectiveVlan=authorizedRow.locator('[data-label="Effective VLAN"]');
     assert.equal(await effectiveVlan.isVisible(),true);
@@ -1157,7 +1165,7 @@ const path = require('node:path');
     assert.equal(await recentMove.locator('dt').filter({hasText:/^Connected port ID$/}).locator('..').locator('dd').textContent(),'88');
     assert.ok((await recentMove.locator('summary').textContent()).includes('Port 77 → Port 88'));assert.equal((await recentMove.textContent()).includes('gone-port-uuid'),false);
     const history=page.locator(`[id="auth-history-${sharedPort}-${macC}"]`);await history.locator(':scope > summary').click();assert.equal(await history.getByText('Authentication failed',{exact:true}).count(),2);
-    const historical=history.locator('.event-disclosure').first();await historical.locator(':scope > summary').click();const returned=historical.locator('details').filter({has:page.getByText('Returned RADIUS attributes',{exact:true})});await returned.locator('summary').click();await historical.getByText('invalid',{exact:true}).waitFor();
+    const historical=history.locator('.event-disclosure').first();await historical.locator(':scope > summary').click();const returned=historical.locator('details').filter({has:page.getByText('RADIUS attributes',{exact:true})});await returned.locator('summary').click();await historical.getByText('invalid',{exact:true}).waitFor();
     assert.equal(await historical.locator('dt').filter({hasText:/^Port ID$/}).locator('..').locator('dd').textContent(),'808');
     assert.ok((await historical.locator(':scope > summary').textContent()).includes('Port 808'));assert.equal((await historical.textContent()).includes(sharedPort),false);
     await historical.locator(':scope > summary').focus();const scroll=await page.evaluate(()=>scrollY);

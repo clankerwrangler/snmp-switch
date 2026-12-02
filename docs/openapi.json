@@ -1763,6 +1763,123 @@
         }
       }
     },
+    "/api/v1/arp/clear": {
+      "post": {
+        "tags": [
+          "arp"
+        ],
+        "summary": "Arp-Clear Post  Arp Clear",
+        "operationId": "arp_clear_POST__arp_clear_api_v1_arp_clear_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Clear"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/arp/static": {
+      "post": {
+        "tags": [
+          "arp"
+        ],
+        "summary": "Arp-Static-Save Post  Arp Static",
+        "operationId": "arp_static_save_POST__arp_static_api_v1_arp_static_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StaticArpWrite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/arp/static/{id}": {
+      "delete": {
+        "tags": [
+          "arp"
+        ],
+        "summary": "Arp-Static-Delete Delete  Arp Static {Id}",
+        "operationId": "arp_static_delete_DELETE__arp_static__id__api_v1_arp_static__id__delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/clock/pause": {
       "post": {
         "tags": [
@@ -1965,6 +2082,84 @@
         ],
         "summary": "Reboot Post  Switch Reboot",
         "operationId": "reboot_POST__switch_reboot_api_v1_switch_reboot_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/switch/shutdown": {
+      "post": {
+        "tags": [
+          "switch"
+        ],
+        "summary": "Shutdown Post  Switch Shutdown",
+        "operationId": "shutdown_POST__switch_shutdown_api_v1_switch_shutdown_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/switch/power-on": {
+      "post": {
+        "tags": [
+          "switch"
+        ],
+        "summary": "Power-On Post  Switch Power-On",
+        "operationId": "power_on_POST__switch_power_on_api_v1_switch_power_on_post",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3120,6 +3315,106 @@
         }
       }
     },
+    "/api/v1/switches/{id}/shutdown": {
+      "post": {
+        "tags": [
+          "switches"
+        ],
+        "summary": "Shutdown Switch",
+        "operationId": "shutdown_switch_api_v1_switches__id__shutdown_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revision"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/switches/{id}/power-on": {
+      "post": {
+        "tags": [
+          "switches"
+        ],
+        "summary": "Power On Switch",
+        "operationId": "power_on_switch_api_v1_switches__id__power_on_post",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revision"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/switches/{id}/save": {
       "post": {
         "tags": [
@@ -3742,6 +4037,50 @@
       "get": {
         "summary": "Read Fdb",
         "operationId": "read_fdb_api_v1_fdb_get",
+        "parameters": [
+          {
+            "name": "switch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Switch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/arp": {
+      "get": {
+        "summary": "Read Arp",
+        "operationId": "read_arp_api_v1_arp_get",
         "parameters": [
           {
             "name": "switch_id",
@@ -6262,6 +6601,17 @@
               }
             ],
             "title": "Station Separator"
+          },
+          "accept_non_rfc_attributes": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accept Non Rfc Attributes"
           }
         },
         "additionalProperties": false,
@@ -6527,6 +6877,28 @@
             "title": "Tag",
             "default": "untagged"
           },
+          "ip_address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ip Address"
+          },
+          "target_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ip"
+          },
           "initial_delay_ms": {
             "type": "integer",
             "maximum": 86400000.0,
@@ -6718,6 +7090,67 @@
           "sources"
         ],
         "title": "Sources"
+      },
+      "StaticArpWrite": {
+        "properties": {
+          "expected_revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision"
+          },
+          "expected_configuration_revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Configuration Revision"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "ip_address": {
+            "type": "string",
+            "title": "Ip Address"
+          },
+          "mac": {
+            "type": "string",
+            "title": "Mac"
+          },
+          "vid": {
+            "type": "integer",
+            "maximum": 4094.0,
+            "minimum": 1.0,
+            "title": "Vid",
+            "default": 1
+          },
+          "port_id": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Port Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ip_address",
+          "mac",
+          "port_id"
+        ],
+        "title": "StaticArpWrite"
       },
       "SupplicantPatch": {
         "properties": {
@@ -6918,6 +7351,11 @@
           "radius": {
             "type": "boolean",
             "title": "Radius",
+            "default": false
+          },
+          "vlans": {
+            "type": "boolean",
+            "title": "Vlans",
             "default": false
           }
         },
@@ -7120,6 +7558,17 @@
               }
             ],
             "title": "Copy Radius Settings From"
+          },
+          "copy_vlans_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Copy Vlans From"
           }
         },
         "additionalProperties": false,
@@ -7260,6 +7709,17 @@
               }
             ],
             "title": "Aging Seconds"
+          },
+          "arp_aging_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Arp Aging Seconds"
           },
           "fdb_limit": {
             "anyOf": [
@@ -7583,6 +8043,17 @@
               }
             ],
             "title": "Fdb Id"
+          },
+          "svi_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Svi Ip"
           }
         },
         "additionalProperties": false,
@@ -7619,15 +8090,30 @@
             "title": "Expected Configuration Revision"
           },
           "name": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Name"
+          },
+          "svi_ip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Svi Ip"
           }
         },
         "additionalProperties": false,
         "type": "object",
-        "required": [
-          "name"
-        ],
         "title": "VlanEdit"
       },
       "WritingPatch": {

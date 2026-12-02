@@ -381,6 +381,7 @@ class PlannerTests(unittest.TestCase):
             self.assertIn((33,b"proxy"),echoed)
 
     def test_valid_state_echoes_on_unrelated_nak(self):
+        self.runtime.cfg.radius.accept_non_rfc_attributes = False
         values = ((44,b"a"),(24,b"single"),(11,b"unsupported"))
         plan = self.nak(401,values)
         _, echoed = packet_attributes(dynamic_response(request(values),45,SECRET,error_cause=plan.error_cause))
@@ -393,12 +394,14 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(all(p.policy is None and p.lease_deadline_ms is None for p in plan.sessions))
 
     def test_unknown_attributes_and_unsupported_semantics(self):
+        self.runtime.cfg.radius.accept_non_rfc_attributes = False
         for code in (40,43):
             for kind in (0,2,3,8,11,18,25,26,30,50,61,79,85,95,101,255):
                 with self.subTest(code=code,kind=kind):
                     self.nak(401,((44,b"a"),(kind,b"opaque")),code)
 
     def test_disconnect_rejects_controls_state_service(self):
+        self.runtime.cfg.radius.accept_non_rfc_attributes = False
         for kind in (6,24,27,28,29,64,65,81):
             self.nak(401,((44,b"a"),(kind,u32(1))),40)
         self.nak(401,((44,b"a"),(24,b"")),40)
@@ -409,6 +412,7 @@ class PlannerTests(unittest.TestCase):
         self.nak(405,((44,b"a"),(6,u32(17)),(6,u32(17))))
 
     def test_precedence_independent_of_attribute_order(self):
+        self.runtime.cfg.radius.accept_non_rfc_attributes = False
         cases = (
             (404,((24,b""),(11,b"unsupported"),(6,u32(17)))),
             (401,((11,b"unsupported"),(6,u32(17)))),

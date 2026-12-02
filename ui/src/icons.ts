@@ -7,6 +7,7 @@ export type UiIconName =
   | 'nav-endpoints'
   | 'nav-vlans'
   | 'nav-fdb'
+  | 'nav-arp'
   | 'nav-events'
   | 'nav-snmp'
   | 'nav-radius'
@@ -50,6 +51,7 @@ export type UiIconName =
   | 'chevron-left'
   | 'chevron-right'
   | 'info'
+  | 'alert-triangle'
   | 'shield'
   | 'inbox';
 
@@ -77,6 +79,8 @@ const UI_ICON_PATHS: Record<UiIconName, string> = {
     '<path d="M8 2.25 14 5.5 8 8.75 2 5.5 8 2.25z"/><path d="M2 8.75 8 12l6-3.25"/><path d="M2 11.75 8 15l6-3.25"/>',
   'nav-fdb':
     '<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 6h12M2 9.75h12M6.25 6v7.5"/>',
+  'nav-arp':
+    '<circle cx="4.25" cy="4.75" r="2"/><circle cx="11.75" cy="11.25" r="2"/><path d="M6.25 4.75h4.25M9 3l1.75 1.75L9 6.5M9.75 11.25H5.5M7 9.5l-1.75 1.75L7 13"/>',
   'nav-events':
     '<circle cx="8" cy="8" r="5.75"/><path d="M8 4.75V8l2.25 1.5"/>',
   'nav-snmp':
@@ -159,6 +163,7 @@ const UI_ICON_PATHS: Record<UiIconName, string> = {
   'chevron-left': '<path d="M10 3.5 5.5 8 10 12.5"/>',
   'chevron-right': '<path d="M6 3.5 10.5 8 6 12.5"/>',
   info: '<circle cx="8" cy="8" r="5.75"/><path d="M8 7.5v3.25"/><circle cx="8" cy="5.25" r=".75" fill="currentColor" stroke="none"/>',
+  'alert-triangle': '<path d="M7.15 2.75 1.9 12.1a1 1 0 0 0 .87 1.48h10.46a1 1 0 0 0 .87-1.48L8.85 2.75a1 1 0 0 0-1.7 0z"/><path d="M8 6.25v3.1"/><circle cx="8" cy="11.35" r=".65" fill="currentColor" stroke="none"/>',
   shield: '<path d="M8 1.75 13.25 4v3.75c0 3.3-2.2 5.5-5.25 6.5-3.05-1-5.25-3.2-5.25-6.5V4L8 1.75z"/>',
   inbox: '<path d="M2.5 9.25V4.25A1.5 1.5 0 0 1 4 2.75h8a1.5 1.5 0 0 1 1.5 1.5v5"/><path d="M2.5 9.25h3.25l1 1.75h2.5l1-1.75h3.25v2.5a1.5 1.5 0 0 1-1.5 1.5H4a1.5 1.5 0 0 1-1.5-1.5z"/>',
 };

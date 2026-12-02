@@ -86,8 +86,13 @@ def test_invalid_packet_cannot_become_access_result(fault, reason):
         verify_access(req, wire, SECRET, PEER)
 
 
-def policy(values, forbidden=()):
-    return authorization(AccessResult(2, tuple(values), PEER, bytes(16)), SimpleNamespace(pvid=1, forbidden=forbidden), {1, 20})
+def policy(values, forbidden=(), *, accept_non_rfc_attributes=False):
+    return authorization(
+        AccessResult(2, tuple(values), PEER, bytes(16)),
+        SimpleNamespace(pvid=1, forbidden=forbidden),
+        {1, 20},
+        accept_non_rfc_attributes=accept_non_rfc_attributes,
+    )
 
 
 def vlan(tag=0, vid=b"20"):

@@ -22,7 +22,7 @@ from pydantic import Field, ValidationError, create_model, model_validator
 
 from .engine import CommandError, Engine
 from .csr import generate_csr, validate_csr_parameters
-from .models import Configuration, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Identity, Link, Record, SnmpSettings, Source, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip, initial_configuration, random_switch_base_mac
+from .models import Configuration, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Identity, Link, Record, SnmpSettings, Source, StaticArpEntry, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip, initial_configuration, random_switch_base_mac
 from .common import fixed_port, require
 from .snmp import SnmpAdapter
 from .storage import Store, StorageFault, RollbackFailed, CommitUncertain
@@ -67,10 +67,22 @@ class VlanCreate(Revision):
     vid: int = Field(ge=1, le=4094)
     name: str = ""
     fdb_id: int | None = Field(default=None, ge=1, le=4294967295)
+    svi_ip: str | None = None
 
 
 class VlanEdit(Revision):
-    name: str
+    name: str | None = None
+    svi_ip: str | None = None
+
+    @model_validator(mode="after")
+    def at_least_one_field(self):
+        if "name" not in self.model_fields_set and "svi_ip" not in self.model_fields_set:
+            raise ValueError("Supply name or svi_ip to update")
+        return self
+
+
+class StaticArpWrite(StaticArpEntry, Revision):
+    pass
 
 
 class Import(Revision):
@@ -113,7 +125,7 @@ PortBulkPatch = create_model(
     **{k: (Port.model_fields[k].annotation | None, None) for k in _BULK_PORT_FIELDS},
 )
 EndpointPatch = patch_model("EndpointPatch", Endpoint, ["name", "metadata", "active", "sources"])
-SwitchPatch = patch_model("SwitchPatch", Switch, [k for k in Switch.model_fields if k not in ("id", "port_count", "next_bridge_port", "next_if_index")])
+SwitchPatch = patch_model("SwitchPatch", Switch, [k for k in Switch.model_fields if k not in ("id", "port_count", "next_bridge_port", "next_if_index", "powered_on")])
 SnmpPatch = patch_model("SnmpPatch", SnmpSettings, list(SnmpSettings.model_fields))
 class EndpointCreate(Endpoint, Revision):
     pass
@@ -246,17 +258,19 @@ class SwitchCreate(Revision):
     snmp_enabled: bool = False
     copy_snmp_access_from: str | None = None
     copy_radius_settings_from: str | None = None
+    copy_vlans_from: str | None = None
 
 
 class SwitchCopySettings(Revision):
     source_switch_id: str = Field(min_length=1, max_length=64)
     snmp: bool = False
     radius: bool = False
+    vlans: bool = False
 
     @model_validator(mode="after")
     def at_least_one_group(self):
-        if not (self.snmp or self.radius):
-            raise ValueError("Choose SNMP access, RADIUS settings, or both to copy")
+        if not (self.snmp or self.radius or self.vlans):
+            raise ValueError("Choose SNMP access, RADIUS settings, VLANs, or a combination to copy")
         return self
 
 
@@ -569,6 +583,10 @@ def create_app(store=None, configuration=None):
                 idem_key = request.headers.get("idempotency-key")
                 if action == "reboot":
                     result = await topology.reboot_switch(switch_id, expected, idem_key, expected_config)
+                elif action == "shutdown":
+                    result = await topology.shutdown_switch(switch_id, expected, idem_key, expected_config)
+                elif action == "power-on":
+                    result = await topology.power_on_switch(switch_id, expected, idem_key, expected_config)
                 elif action in ("pause", "resume", "advance"):
                     result = await topology.execute_clock(switch_id, action, payload, expected, idem_key, expected_config)
                     await adapter._reconcile()
@@ -665,12 +683,17 @@ def create_app(store=None, configuration=None):
     mutation("PATCH", "/vlans/{vid}", VlanEdit, "vlan-edit", lambda d,p: {**d, "vid":int(p["vid"])})
     mutation("DELETE", "/vlans/{vid}", Revision, "vlan-delete", lambda d,p: {"vid":int(p["vid"])})
     mutation("POST", "/fdb/clear", Clear, "clear")
+    mutation("POST", "/arp/clear", Clear, "arp-clear")
+    mutation("POST", "/arp/static", StaticArpWrite, "arp-static-save")
+    mutation("DELETE", "/arp/static/{id}", Revision, "arp-static-delete", lambda d, p: {"id": p["id"]})
     for action in ("pause", "resume"):
         mutation("POST", "/clock/"+action, Revision, action)
     mutation("POST", "/clock/advance", Advance, "advance")
     mutation("POST", "/clock/advance/{id}/cancel", Revision, "advance-cancel", lambda d,p: {"id":p["id"]})
     mutation("POST", "/switch/save", Revision, "save-startup")
     mutation("POST", "/switch/reboot", Revision, "reboot")
+    mutation("POST", "/switch/shutdown", Revision, "shutdown")
+    mutation("POST", "/switch/power-on", Revision, "power-on")
     mutation("PATCH", "/snmp/settings", SnmpPatch, "snmp-settings")
     for route, model, prefix in (("snmp/credentials", CredentialWrite, "credential"), ("snmp/groups", GroupWrite, "group"), ("snmp/views", ViewWrite, "view"), ("notifications/targets", TargetWrite, "target")):
         mutation("POST", "/"+route, model, prefix+"-save")
@@ -776,6 +799,30 @@ def create_app(store=None, configuration=None):
             eng = topology.get_engine(id)
         return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
 
+    route_permissions.add("POST", "/api/v1/switches/{id}/shutdown", "configuration:write")
+    @app.post("/api/v1/switches/{id}/shutdown", tags=["switches"])
+    async def shutdown_switch(id: str, request: Request, body: Revision):
+        topology = app.state.topology
+        async with topology.io_lock:
+            enforce(request, "configuration:write")
+            result = await topology.shutdown_switch(
+                id, body.expected_revision, request.headers.get("idempotency-key"), body.expected_configuration_revision
+            )
+            eng = topology.get_engine(id)
+        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+
+    route_permissions.add("POST", "/api/v1/switches/{id}/power-on", "configuration:write")
+    @app.post("/api/v1/switches/{id}/power-on", tags=["switches"])
+    async def power_on_switch(id: str, request: Request, body: Revision):
+        topology = app.state.topology
+        async with topology.io_lock:
+            enforce(request, "configuration:write")
+            result = await topology.power_on_switch(
+                id, body.expected_revision, request.headers.get("idempotency-key"), body.expected_configuration_revision
+            )
+            eng = topology.get_engine(id)
+        return {**result, "revision": eng.state.revision, "configuration_revision": eng.state.configuration_revision}
+
     route_permissions.add("POST", "/api/v1/switches/{id}/save", "configuration:write")
     @app.post("/api/v1/switches/{id}/save", tags=["switches"])
     async def save_switch(id: str, request: Request, body: Revision):
@@ -804,6 +851,7 @@ def create_app(store=None, configuration=None):
                 body.source_switch_id,
                 snmp=body.snmp,
                 radius=body.radius,
+                vlans=body.vlans,
                 expected=body.expected_revision,
                 key=request.headers.get("idempotency-key"),
                 expected_config=body.expected_configuration_revision,
@@ -933,7 +981,7 @@ def create_app(store=None, configuration=None):
         return {"vid": vid, "fallback_ports": [p.name for p in s.cfg.ports.values() if p.pvid == vid],
                 "membership_ports": [p.name for p in s.cfg.ports.values() if vid in p.admitted], "revision": s.revision, "configuration_revision": s.configuration_revision}
 
-    for family, key in (("switch","switch"), ("ports","ports"), ("endpoints","endpoints"), ("vlans","vlans"), ("fdb","fdb"),
+    for family, key in (("switch","switch"), ("ports","ports"), ("endpoints","endpoints"), ("vlans","vlans"), ("fdb","fdb"), ("arp","arp"),
                         ("snmp/settings","snmp"), ("snmp/credentials","credentials"), ("snmp/groups","groups"), ("snmp/views","views"), ("notifications/targets","targets")):
         def register_read(family, key):
             route_permissions.add("GET", "/api/v1/"+family, "state:read")

@@ -67,6 +67,7 @@ class AccessSession:
     accounting_next_ms: int | None = None
     auth_server_id: str | None = None
     auth_server_signature: str | None = field(default=None, repr=False)
+    response: dict | None = None
 
 
 class AccessState:
