@@ -225,3 +225,124 @@ footer .footer-danger{margin-right:auto}
 @media(max-width:900px){.port-grid,.overview-split:not(.split-stacked) .port-grid{grid-template-columns:repeat(6,minmax(0,1fr));gap:10px 6px}}
 @media(max-width:680px){.port-grid,.overview-split:not(.split-stacked) .port-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 6px}}
 @media(max-width:520px){.authentication-clients .facts{grid-template-columns:minmax(0,1fr)}}
+
+/* Unified inline SVG icon buttons, sidebar toolbar, & viewport-clamped floating tooltips */
+#toast{opacity:0;pointer-events:none;transition:transform .2s,opacity .2s}
+#toast.show{opacity:1;pointer-events:auto;transform:translateX(-50%)}
+
+.ui-icon{width:15px;height:15px;display:block;flex-shrink:0}
+.ui-icon-sm{width:14px;height:14px}
+.brand-icon{width:22px;height:22px;flex-shrink:0;color:#d3ed83}
+.nav-icon{width:16px;height:16px;display:block}
+nav button>span{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex-shrink:0}
+.notice>span{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex-shrink:0;color:#6f8642}
+.notice-icon{width:18px;height:18px;display:block}
+.empty-svg{width:26px;height:26px;display:block}
+.summary-icon{width:14px;height:14px;display:inline-block;vertical-align:-2px;margin-right:5px;color:#6b7a68}
+#simulation summary{display:inline-flex;align-items:center;gap:2px}
+#simulation summary::-webkit-details-marker{margin-right:4px}
+.simulation-panel{width:228px}
+.simulation-panel .actions{justify-content:flex-start}
+.simulation-panel .sim-step-btn{height:32px;padding:0 11px;font-size:11px;font-weight:600;color:#344638}
+
+.btn-with-icon{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn-with-icon .ui-icon{width:14px;height:14px}
+.auth-form button[type=submit]{align-items:center}
+.dialog-head .close{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;border-radius:6px;right:18px;top:16px;color:#78896a}
+.dialog-head .close:hover{background:#eef3e8;color:#273a1f;box-shadow:none}
+.dialog-head .close .ui-icon{width:17px;height:17px}
+
+button.icon-btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  width:32px;height:32px;padding:0;vertical-align:middle;
+  border:1px solid #dce2d8;border-radius:6px;
+  background:#fff;color:#41543d;cursor:pointer;flex-shrink:0;
+  transition:background .14s,border-color .14s,color .14s,box-shadow .14s;
+}
+button.icon-btn:hover{background:#eef3e8;border-color:#c6d3bc;color:#23371e;box-shadow:0 1px 3px #1c342112}
+button.icon-btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
+button.icon-btn.icon-btn-sm{width:28px;height:28px;border-radius:5px}
+button.icon-btn.icon-btn-sm .ui-icon{width:14px;height:14px}
+button.icon-btn.icon-btn-xs{width:22px;height:22px;border-radius:4px;border-color:#d8e2cf;background:#f7faf3;color:#4c633c}
+button.icon-btn.icon-btn-xs .ui-icon{width:12px;height:12px}
+button.icon-btn.icon-btn-xs:hover{background:#e7f1dc;border-color:#bfd2ad;color:#23371e}
+button.icon-btn.icon-btn-quiet{background:transparent;border-color:#d8dfd0;color:#62735b}
+button.icon-btn.icon-btn-quiet:hover{background:#edf2e6;border-color:#c4d1ba;color:#273b20}
+button.icon-btn.icon-btn-primary{background:var(--accent);border-color:#c2de6b;color:#253516}
+button.icon-btn.icon-btn-primary:hover{background:#c5e573;border-color:#b1d356;color:#1b290e}
+button.icon-btn.icon-btn-danger{color:#7f5750}
+button.icon-btn.icon-btn-danger:hover{background:#fbece9;border-color:#dfb5ac;color:#a13c2f}
+button.icon-btn.icon-btn-labeled{width:auto;padding:0 9px;font-size:11px;font-weight:550;gap:5px}
+button.icon-btn.icon-btn-badge{width:auto;padding:0 9px;gap:5px;font-size:11px;font-weight:650}
+button.icon-btn.icon-btn-badge .btn-badge{font-size:10px;line-height:1;padding:2px 5px;border-radius:999px;background:#2535161a;color:inherit}
+
+/* Stateful toggle icon buttons (port Admin power & Link fault) */
+button.icon-btn.is-on{background:#edf6e2;border-color:#b8d493;color:#2f6321}
+button.icon-btn.is-on:hover{background:#e1efc9;border-color:#9fc472;color:#214a16}
+button.icon-btn.is-off{background:#f4f5f2;border-color:#d8ded4;color:#7e8a78}
+button.icon-btn.is-off:hover{background:#e9eee4;border-color:#c2ccb9;color:#394c34}
+button.icon-btn.is-warn{background:#fdf0d5;border-color:#e0b052;color:#945b0b}
+button.icon-btn.is-warn:hover{background:#fae5b8;border-color:#d29b35;color:#734405}
+
+/* Prevent container-scoped legacy button padding rules from bloating icon buttons */
+header.sticky-bar .configuration-actions button.icon-btn,
+.port-heading .actions button.icon-btn,
+.port-quick-bar .actions button.icon-btn,
+.attached button.icon-btn,
+.row-actions button.icon-btn,
+.setting-row button.icon-btn,
+.session-actions button.icon-btn,
+.simulation-panel button.icon-btn,
+.supplicant-csr-head button.icon-btn,
+.supplicant-pending-row .row-buttons button.icon-btn,
+.source-row button.icon-btn{padding:0}
+.port-heading .actions button.icon-btn.icon-btn-badge,
+.radius-config button.icon-btn.icon-btn-labeled,
+.supplicant-csr-head button.icon-btn.icon-btn-labeled{padding:0 9px}
+.row-actions button.icon-btn{margin-left:5px}
+.setting-row .row-buttons button.icon-btn{margin-left:0}
+.source-row{grid-template-columns:1.6fr 1fr 1fr 1fr .8fr 28px}
+.source-row button.remove-source{margin-bottom:7px}
+.mac-input-row button.gen-mac{width:30px;height:auto;margin-bottom:0;background:#f5f8f0;color:#465d35}
+.secret-input button.secret-toggle{width:36px;height:auto;background:#f6f8f2;color:#4a5d3d}
+.auth-form .secret-input button.secret-toggle{width:42px;height:auto;padding:0;justify-content:center}
+
+/* View toggle segmented icon buttons */
+.view-toggle-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:28px;padding:0}
+
+/* Chassis system status dot */
+.chassis-status{display:inline-flex;align-items:center;gap:6px;color:#698c49}
+.chassis-status .status-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#6d9a44;flex-shrink:0}
+.chassis-status .status-dot.paused{background:#c59030}
+
+/* Dark sidebar footer compact icon toolbar */
+.sidebar-actions{display:flex;align-items:center;gap:6px}
+button.icon-btn.icon-btn-dark{width:32px;height:30px;background:#232a25;border-color:#343e35;color:#aebca9}
+button.icon-btn.icon-btn-dark:hover{background:#2f3931;border-color:#4b5a4b;color:#e3f0d3;box-shadow:none}
+button.icon-btn.icon-btn-dark.icon-btn-danger:hover{background:#3a2725;border-color:#6e433d;color:#f0aba1}
+
+/* Floating viewport-clamped tooltip */
+#ui-tooltip{
+  position:fixed;left:0;top:0;z-index:250;
+  pointer-events:none;
+  padding:5px 9px;border-radius:5px;
+  background:#1c251d;color:#eef4e6;
+  border:1px solid #394839;
+  box-shadow:0 6px 18px #0d1a0f38;
+  font-size:11px;font-weight:500;line-height:1.25;
+  white-space:nowrap;max-width:min(280px,calc(100vw - 16px));
+  overflow:hidden;text-overflow:ellipsis;
+  opacity:0;transform:translateY(2px);
+  transition:opacity .1s ease,transform .1s ease;
+}
+#ui-tooltip.visible{opacity:1;transform:translateY(0)}
+
+@media(max-width:680px){
+  .sidebar nav button>span{width:16px;height:16px}
+  .sidebar-bottom{gap:8px 12px;padding:12px 0 0}
+  .sidebar-actions{margin-top:2px}
+  header.sticky-bar .configuration-actions button.icon-btn{width:30px;height:30px;padding:0}
+  .card-head .actions{width:auto;justify-content:flex-end}
+  .port-attachments .attached{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .port-attachments .attached>div:last-child{flex-shrink:0;justify-content:flex-end;margin-top:0}
+}

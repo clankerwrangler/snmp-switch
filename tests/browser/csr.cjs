@@ -93,7 +93,7 @@ module.exports = async function csrChecks({page, screenshot}) {
 
   // 0. Verify file upload auto-fills Label from filename basename when Label is blank.
   await page.locator('nav button[data-id=radius]').click();
-  await page.locator('#radius-ca-materials').getByRole('button', {name: '+ Add CA certificate', exact: true}).click();
+  await page.locator('#radius-ca-materials').getByRole('button', {name: 'Add CA certificate', exact: true}).click();
   await dialog.locator('[name=certificate_file]').setInputFiles({
     name: 'corp-root-ca.pem',
     mimeType: 'application/x-pem-file',
@@ -105,7 +105,7 @@ module.exports = async function csrChecks({page, screenshot}) {
 
   // 1. Create and attach "workstation-01" to exercise the full Endpoint -> Supplicant -> CSR -> Cert lifecycle.
   await page.locator('nav button[data-id=endpoints]').click();
-  await page.getByRole('button', {name: '+ New endpoint', exact: true}).click();
+  await page.getByRole('button', {name: 'New endpoint', exact: true}).click();
   await dialog.getByLabel('Display name', {exact: true}).fill('workstation-01');
   await dialog.locator('.gen-mac').click();
   await dialog.getByRole('button', {name: 'Create endpoint', exact: true}).click();
@@ -121,13 +121,13 @@ module.exports = async function csrChecks({page, screenshot}) {
   if (targetPort.attachments.length) {
     await page.locator('nav button[data-id=endpoints]').click();
     const row = page.locator('tbody tr').filter({hasText: 'workstation-01'});
-    await row.getByRole('button', {name: 'Attach →', exact: true}).click();
+    await row.getByRole('button', {name: 'Attach', exact: true}).click();
     await dialog.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
     await page.locator('nav button[data-id=overview]').click();
   } else {
     await page.locator(`button.port[data-id="${targetPort.id}"]`).click();
-    await page.locator('.port-attachments').getByRole('button', {name: '+ Attach endpoint', exact: true}).click();
+    await page.locator('.port-attachments').getByRole('button', {name: 'Attach endpoint', exact: true}).click();
     await dialog.locator('[name=endpoint]').selectOption(ws.id);
     await dialog.getByRole('button', {name: 'Connect endpoint', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
@@ -137,11 +137,11 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.ok(attachedPortId, 'workstation-01 should be attached to a port');
   await page.locator(`button.port[data-id="${attachedPortId}"]`).click();
 
-  // 2. Port Inspector attached row stays calm (Edit + Disconnect only) -> open Edit -> Supplicant profiles… -> EAP-TLS!
+  // 2. Port Inspector attached row stays calm (Edit + Disconnect icon buttons only) -> open Edit -> Supplicant profiles… -> EAP-TLS!
   const attachedRow = page.locator('.port-attachments .attached').filter({hasText: 'workstation-01'});
   assert.deepEqual(
-    await attachedRow.locator('button').allTextContents(),
-    ['Edit', 'Disconnect'],
+    await attachedRow.locator('button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label'))),
+    ['Edit', 'Disconnect workstation-01'],
     'Port Inspector attached row must only show Edit and Disconnect'
   );
   await attachedRow.getByRole('button', {name: 'Edit', exact: true}).click();
@@ -230,7 +230,7 @@ module.exports = async function csrChecks({page, screenshot}) {
 
   // Port Inspector shows CSR pending pill (still only Edit + Disconnect), and Edit endpoint reveals Import signed cert…!
   await attachedRow.getByText('CSR pending', {exact: true}).waitFor();
-  assert.deepEqual(await attachedRow.locator('button').allTextContents(), ['Edit', 'Disconnect']);
+  assert.deepEqual(await attachedRow.locator('button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label'))), ['Edit', 'Disconnect workstation-01']);
   await attachedRow.getByRole('button', {name: 'Edit', exact: true}).click();
   await dialog.getByRole('button', {name: 'Import signed cert…', exact: true}).waitFor();
   await dialog.locator('.dialog-head .close').click();
@@ -238,14 +238,14 @@ module.exports = async function csrChecks({page, screenshot}) {
   await page.locator('nav button[data-id=endpoints]').click();
   const epRow = page.locator('tbody tr').filter({hasText: 'workstation-01'});
   await epRow.getByText('CSR pending', {exact: true}).waitFor();
-  assert.deepEqual(await epRow.locator('.row-actions button').allTextContents(), ['Edit']);
+  assert.deepEqual(await epRow.locator('.row-actions button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label'))), ['Edit']);
 
-  // 3. RADIUS -> Client certificates: pending CSR row shows single calm Manage button opening full CSR management modal.
+  // 3. RADIUS -> Client certificates: pending CSR row shows single calm Manage icon button opening full CSR management modal.
   await page.locator('nav button[data-id=radius]').click();
   const clientCard = page.locator('#radius-client-materials');
   const pendingRow = clientCard.locator('.setting-row').filter({has: page.locator('b', {hasText: 'workstation-01'})});
   await pendingRow.getByText('CSR pending', {exact: true}).waitFor();
-  assert.deepEqual(await pendingRow.locator('.row-buttons button').allTextContents(), ['Manage']);
+  assert.deepEqual(await pendingRow.locator('.row-buttons button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label'))), ['Manage']);
   assert.ok((await pendingRow.textContent()).includes('CN=workstation-01.lab.example,O=Lab,C=DE'));
   assert.ok((await pendingRow.textContent()).includes('ECDSA P-256'));
   assert.ok((await pendingRow.textContent()).includes('1 copied source profiles'));
@@ -286,7 +286,7 @@ module.exports = async function csrChecks({page, screenshot}) {
 
   // 4. Supplicant templates: save certless EAP-TLS template -> User CSR preset + cross-field domain sync + Custom mode -> pending CSR -> PEM chain import!
   const tplCard = page.locator('#radius-templates');
-  await tplCard.getByRole('button', {name: '+ Template', exact: true}).click();
+  await tplCard.getByRole('button', {name: 'Add supplicant template', exact: true}).click();
   await dialog.getByLabel('Template label', {exact: true}).fill('User TLS template');
   await dialog.locator('[name=method]').selectOption('tls');
   await dialog.getByLabel('EAP identity', {exact: true}).fill('bob@corp.example');
@@ -361,14 +361,14 @@ module.exports = async function csrChecks({page, screenshot}) {
 
   // 5. Remembered domain ("corp.example") pre-fills host/<name>.<domain> in Supplicant profiles AND Domain in Generate CSR!
   await page.locator('nav button[data-id=endpoints]').click();
-  await page.getByRole('button', {name: '+ New endpoint', exact: true}).click();
+  await page.getByRole('button', {name: 'New endpoint', exact: true}).click();
   await dialog.getByLabel('Display name', {exact: true}).fill('workstation-02');
   await dialog.locator('.gen-mac').click();
   await dialog.getByRole('button', {name: 'Create endpoint', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
 
   const ws2Row = page.locator('tbody tr').filter({hasText: 'workstation-02'});
-  assert.deepEqual(await ws2Row.locator('.row-actions button').allTextContents(), ['Edit']);
+  assert.deepEqual(await ws2Row.locator('.row-actions button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label'))), ['Edit']);
   await ws2Row.getByRole('button', {name: 'Edit', exact: true}).click();
   await dialog.getByRole('button', {name: 'Supplicant profiles…', exact: true}).click();
   await dialog.locator('[name=method]').selectOption('tls');
@@ -400,7 +400,7 @@ module.exports = async function csrChecks({page, screenshot}) {
     await page.locator(`nav button[data-id=${dest}]`).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
   }
-  await clientCard.getByRole('button', {name: '+ Generate CSR', exact: true}).click();
+  await clientCard.getByRole('button', {name: 'Generate CSR', exact: true}).click();
   await dialog.getByRole('heading', {name: 'Generate CSR', exact: true}).waitFor();
   await assertDialogHeadingClearsClose('mobile-generate-csr');
   await dialog.locator('[name=csr_profile]').selectOption('custom');

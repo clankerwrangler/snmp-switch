@@ -4,8 +4,8 @@ const assert = require('node:assert/strict');
 
 module.exports = async ({page}) => {
   const state = () => page.evaluate(async () => (await fetch('/api/v1/state')).json());
-  const pause = page.getByRole('button', {name: 'Ⅱ Pause', exact: true});
-  const resume = page.getByRole('button', {name: '▶ Resume', exact: true});
+  const pause = page.getByRole('button', {name: 'Pause', exact: true});
+  const resume = page.getByRole('button', {name: 'Resume', exact: true});
   const simulation = page.locator('#simulation');
   if (!await simulation.evaluate(el => el.open)) await simulation.locator('summary').click();
   if ((await state()).paused) { await resume.click(); await pause.waitFor(); }

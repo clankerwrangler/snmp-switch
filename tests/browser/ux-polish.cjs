@@ -17,14 +17,14 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
 
   // Ensure default 'all' OID view exists for inline group creation.
   if (!(await state()).views.all) {
-    await page.getByRole('button', {name: '+ View', exact: true}).click();
+    await page.getByRole('button', {name: 'Add OID view', exact: true}).click();
     await page.getByLabel('Name', {exact: true}).fill('iso');
     await page.getByRole('button', {name: 'Apply', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
   }
 
   // Test OID view standard MIB subtree quick-chips.
-  await page.getByRole('button', {name: '+ View', exact: true}).click();
+  await page.getByRole('button', {name: 'Add OID view', exact: true}).click();
   await page.getByLabel('Name', {exact: true}).fill('LLDP + IF-MIB view');
   await dialog.getByRole('button', {name: 'IF-MIB (.2 / .31)', exact: true}).click();
   await dialog.getByRole('button', {name: 'LLDP-MIB (1.0.8802.1.1.2)', exact: true}).click();
@@ -35,7 +35,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.deepEqual(createdView.includes, ['1.3.6.1.2.1.2', '1.3.6.1.2.1.31', '1.0.8802.1.1.2']);
 
   // Test one-step SNMPv3 user + inline Read-Write VACM group creation + Show/Hide toggle.
-  await page.getByRole('button', {name: '+ User', exact: true}).click();
+  await page.locator('.settings-grid').getByRole('button', {name: 'Add SNMPv3 user', exact: true}).click();
   assert.equal(await dialog.locator('select[name=group_choice]').inputValue(), 'create:read');
   await dialog.getByLabel('Label', {exact: true}).fill('NetOps v3');
   await dialog.getByLabel('Username', {exact: true}).fill('netops');
@@ -47,7 +47,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   const authToggle = dialog.locator('[data-security=auth] .secret-toggle');
   await authToggle.click();
   assert.equal(await authInput.getAttribute('type'), 'text');
-  assert.equal(await authToggle.textContent(), 'Hide');
+  assert.equal(await authToggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(await authToggle.getAttribute('aria-label'), 'Hide secret');
   await authToggle.click();
   assert.equal(await authInput.getAttribute('type'), 'password');
   await dialog.locator('select[name=group_choice]').selectOption('create:read-write');
@@ -94,7 +95,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
 
   // Verify blocked delete modal lists exact referencing records (reached calmly inside Edit group).
   const groupRow = page.locator('.setting-row').filter({has: page.locator('b', {hasText: v3Group.label})});
-  assert.deepEqual(await groupRow.locator('.row-buttons button').allTextContents(), ['Edit']);
+  assert.deepEqual(await groupRow.locator('.row-buttons button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label'))), ['Edit']);
   await groupRow.getByRole('button', {name: 'Edit', exact: true}).click();
   await dialog.getByRole('button', {name: 'Delete', exact: true}).click();
   await dialog.locator('.ref-warning').filter({hasText: 'NetOps v3'}).waitFor();
@@ -168,7 +169,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await page.locator('nav button[data-id=vlans]').click();
   for (const [vid, name] of [['100', 'Staff'], ['200', 'Voice']]) {
     if (!(await state()).vlans[vid]) {
-      await page.getByRole('button', {name: '+ Add VLAN', exact: true}).click();
+      await page.getByRole('button', {name: 'Add VLAN', exact: true}).click();
       await dialog.getByLabel('VLAN ID', {exact: true}).fill(vid);
       await dialog.getByLabel('Name', {exact: true}).fill(name);
       await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
@@ -180,7 +181,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   // Ensure we have at least 4 ports for side-by-side layout, Ctrl/Shift+click multi-select, and topology.
   assert.equal(await page.locator('nav button[data-id=interfaces]').count(), 0, 'Interfaces tab must be folded into Overview');
   while (Object.keys((await state()).ports).length < 4) {
-    await page.getByRole('button', {name: '+ Add port', exact: true}).click();
+    await page.getByRole('button', {name: 'Add port', exact: true}).click();
     await dialog.getByRole('button', {name: 'Add port', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
   }
@@ -214,12 +215,12 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     const resp = page.waitForResponse(r => r.url().endsWith(`/api/v1/ports/${targetPort.id}`) && r.request().method() === 'PATCH');
     await page.locator(selector).click();
     assert.equal((await resp).status(), 200);
-    await page.locator(selector).filter({hasText: nextLabel}).waitFor();
+    await page.locator(`${selector}[aria-label="${nextLabel}"]`).waitFor();
   };
   await patchPort('.port-quick-bar button[data-action=port-toggle-admin]', 'Admin up');
   assert.equal((await state()).ports[targetPort.id].admin_up, false);
   await page.locator('#configuration-status.config-pill.unsaved').waitFor();
-  await page.locator('#save-configuration.primary.save-highlight').waitFor();
+  await page.locator('#save-configuration.icon-btn-primary.save-highlight').waitFor();
   await patchPort('.port-quick-bar button[data-action=port-toggle-admin]', 'Admin down');
   assert.equal((await state()).ports[targetPort.id].admin_up, true);
   await patchPort('.port-quick-bar button[data-action=port-toggle-fault]', 'Clear link fault');
@@ -302,7 +303,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   const freePort = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
   assert.ok(freePort, 'Expected a free port for create-and-attach');
   await page.locator(`button[data-action=select-port][data-id="${freePort.id}"]`).click();
-  await page.locator('.port-detail').getByRole('button', {name: '+ Attach endpoint', exact: true}).click();
+  await page.locator('.port-detail').getByRole('button', {name: 'Attach endpoint', exact: true}).click();
   const epOptionTexts = await dialog.locator('select[name=endpoint] option').allTextContents();
   assert.ok(epOptionTexts.some(t => t.includes('Unattached') || t.includes('will move')));
   await dialog.locator('#attach-ep-preview .ep-icon svg').waitFor();
@@ -331,7 +332,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   const secondFreePort = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
   assert.ok(secondFreePort, 'Expected a second free port for laptop icon check');
   await page.locator(`button[data-action=select-port][data-id="${secondFreePort.id}"]`).click();
-  await page.locator('.port-detail').getByRole('button', {name: '+ Attach endpoint', exact: true}).click();
+  await page.locator('.port-detail').getByRole('button', {name: 'Attach endpoint', exact: true}).click();
   await dialog.locator('#create-and-attach-btn').click();
   await dialog.getByLabel('Display name', {exact: true}).fill('Lab Laptop');
   assert.equal(await dialog.locator('#ep-icon-preview .ep-icon').getAttribute('data-icon-kind'), 'laptop');
@@ -470,8 +471,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     // Ensure simulation clock is running and initial 1s MAC learning/emission has settled in both backend and UI.
     if ((await state()).paused) {
       if (!(await page.locator('#simulation').evaluate(el => el.open))) await page.locator('#simulation-summary').click();
-      await page.getByRole('button', {name: '▶ Resume', exact: true}).click();
-      await page.getByRole('button', {name: 'Ⅱ Pause', exact: true}).waitFor();
+      await page.getByRole('button', {name: 'Resume', exact: true}).click();
+      await page.getByRole('button', {name: 'Pause', exact: true}).waitFor();
     }
     await page.waitForFunction(async () => {
       const s = await (await fetch('/api/v1/state')).json();
@@ -702,18 +703,18 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await holdClickDisconnect(secondFreePort.id, laptopEp.id, {mutateDuringHold: true});
 
   await page.locator('nav button[data-id=endpoints]').click();
-  // Verify calm progressive disclosure: + New endpoint houses Start from clone, Edit endpoint has no Clone, row has only Edit.
-  await page.getByRole('button', {name: '+ New endpoint', exact: true}).click();
+  // Verify calm progressive disclosure: New endpoint houses Start from clone, Edit endpoint has no Clone, row has only Edit.
+  await page.getByRole('button', {name: 'New endpoint', exact: true}).click();
   await dialog.locator('select[name=start_from]').selectOption(laptopEp.id);
   assert.equal(await dialog.getByLabel('Display name', {exact: true}).inputValue(), `${laptopEp.name} copy`);
   await dialog.getByLabel('Display name', {exact: true}).fill('UX Clone Target');
   await dialog.getByRole('button', {name: 'Clone endpoint', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
   const clonedEp = Object.values((await state()).endpoints).find(e => e.name === 'UX Clone Target');
-  assert.ok(clonedEp && clonedEp.id !== laptopEp.id, 'Clone via + New endpoint -> Start from must create new endpoint');
+  assert.ok(clonedEp && clonedEp.id !== laptopEp.id, 'Clone via New endpoint -> Start from must create new endpoint');
   assert.notEqual(clonedEp.sources[0].mac, laptopEp.sources[0].mac, 'Unchecked Preserve MAC addresses must generate distinct MAC');
   const clonedRow = page.locator('tbody tr').filter({hasText: 'UX Clone Target'});
-  assert.deepEqual(await clonedRow.locator('.row-actions button').allTextContents(), ['Edit']);
+  assert.deepEqual(await clonedRow.locator('.row-actions button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label'))), ['Edit']);
   await clonedRow.getByRole('button', {name: 'Edit', exact: true}).click();
   assert.equal(await dialog.getByRole('button', {name: /Clone/i}).count(), 0);
   await dialog.getByRole('button', {name: 'Delete endpoint', exact: true}).click();
@@ -739,7 +740,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
 
   await page.locator('nav button[data-id=topology]').click();
   assert.equal(await page.locator('#topology-map button').count(), 0, 'Topology map header must not duplicate Add/Connect buttons');
-  await page.locator('#topology-switches').getByRole('button', {name: '+ Add switch', exact: true}).click();
+  await page.locator('#topology-switches').getByRole('button', {name: 'Add switch', exact: true}).click();
   await dialog.getByLabel('Switch name', {exact: true}).fill('Edge-SW-2');
   await dialog.getByLabel('Switch ID', {exact: true}).fill('ux-sw-2');
   await dialog.getByLabel('Initial ports', {exact: true}).fill('5');
@@ -749,7 +750,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   // Connect default and Edge-SW-2 for a clean Topology screenshot with live LLDP neighbors.
   const freeOnDefault = Object.values((await state()).ports).find(p => !p.attachments.length && !p.link);
   if (freeOnDefault) {
-    await page.getByRole('button', {name: '+ Connect switches', exact: true}).first().click();
+    await page.getByRole('button', {name: 'Connect switches', exact: true}).first().click();
     await dialog.getByRole('button', {name: 'Connect link', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
     await page.locator('#active-switch').selectOption('default');
@@ -806,5 +807,27 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
     page.off('response', onDeleteResp);
   }
   assert.deepEqual(delete404s, [], `Deleting active switch must not issue 404 state requests: ${JSON.stringify(delete404s)}`);
-  console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, balanced overview & Port access grid, idle-poll DOM/disclosure stability, hold-across-poll Disconnect reliability, endpoint icons, mobile fit.');
+
+  // Verify SVG icon buttons carry accessible labels & tooltips and viewport-clamped floating tooltips never clip.
+  await page.locator('nav button[data-id=overview]').click();
+  const iconAudit = await page.evaluate(() => {
+    const btns = [...document.querySelectorAll('button.icon-btn')];
+    const missingSvg = btns.filter(b => !b.querySelector('svg')).length;
+    const missingAria = btns.filter(b => !b.getAttribute('aria-label')).length;
+    const missingTip = btns.filter(b => !b.dataset.tooltip).length;
+    return {count: btns.length, missingSvg, missingAria, missingTip};
+  });
+  assert.ok(iconAudit.count >= 10, `Expected icon buttons on Overview, got ${JSON.stringify(iconAudit)}`);
+  assert.deepEqual({missingSvg: iconAudit.missingSvg, missingAria: iconAudit.missingAria, missingTip: iconAudit.missingTip}, {missingSvg: 0, missingAria: 0, missingTip: 0});
+  for (const selector of ['button[data-action=attach-port]', '#reboot-switch', 'button[data-action=export]']) {
+    const btn = page.locator(selector).first();
+    await btn.hover();
+    const tip = page.locator('#ui-tooltip.visible');
+    await tip.waitFor({state: 'visible'});
+    const tipBox = await tip.boundingBox();
+    assert.ok(tipBox && tipBox.width > 10 && tipBox.x >= 4 && tipBox.x + tipBox.width <= 1440 - 4 && tipBox.y >= 4 && tipBox.y + tipBox.height <= 1100 - 4, `Tooltip for ${selector} must stay inside viewport: ${JSON.stringify(tipBox)}`);
+  }
+  await page.mouse.move(0, 0);
+
+  console.log('UX polish browser checks passed: SNMP readiness, inline v3 VACM group, Quick Setup v3, copyable snmpwalk, MIB chips, delete refs, top-bar reboot, 802.1Q matrix, quick toggles, bulk port edit, create-and-attach + Generate MAC, balanced overview & Port access grid, idle-poll DOM/disclosure stability, hold-across-poll Disconnect reliability, endpoint icons, SVG icon buttons & viewport-clamped tooltips, mobile fit.');
 };

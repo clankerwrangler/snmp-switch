@@ -47,7 +47,8 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
     assert.equal(await loginPw.getAttribute('type'),'password');
     await loginToggle.click();
     assert.equal(await loginPw.getAttribute('type'),'text');
-    assert.equal(await loginToggle.textContent(),'Hide');
+    assert.equal(await loginToggle.getAttribute('aria-pressed'),'true');
+    assert.equal(await loginToggle.getAttribute('aria-label'),'Hide secret');
     await loginToggle.click();
     assert.equal(await loginPw.getAttribute('type'),'password');
     await loginPw.fill('');
@@ -142,7 +143,7 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
     assert.equal(await viewer.locator('.session-role').isVisible(),true);
     assert.equal(await viewer.getByRole('button',{name:'Sign out',exact:true}).isVisible(),true);
     const downloadPromise=viewer.waitForEvent('download');
-    await viewer.getByRole('button',{name:'↗ Export scenario',exact:true}).click();
+    await viewer.getByRole('button',{name:'Export scenario',exact:true}).click();
     const download=await downloadPromise,stream=await download.createReadStream(),chunks=[];
     for await (const chunk of stream)chunks.push(chunk);
     const exported=Buffer.concat(chunks).toString('utf8');
@@ -210,7 +211,7 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
     const legacy=await viewer.request.post(origin+'/api/v1/auth/login',{data:{password}});
     assert.equal(legacy.status(),200);assert.equal((await legacy.json()).role,'admin');
     await viewer.reload();await viewer.locator('.session-role').filter({hasText:'Local administrator'}).waitFor();
-    assert.equal(await viewer.getByRole('button',{name:'+ Add port',exact:true}).isVisible(),true);
+    assert.equal(await viewer.getByRole('button',{name:'Add port',exact:true}).isVisible(),true);
     assert.equal((await state()).configuration_revision,configurationBefore);
     // Session observation continues while a secret editor is open and owns focus.
     await viewer.locator('nav [data-id=settings]').click();

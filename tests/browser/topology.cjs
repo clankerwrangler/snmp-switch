@@ -23,7 +23,7 @@ module.exports = async ({page, screenshot}) => {
   let addedUplinkId = null;
   if (!hasFree) {
     await page.locator('nav button[data-id=overview]').click();
-    await page.getByRole('button', {name: '+ Add port', exact: true}).click();
+    await page.getByRole('button', {name: 'Add port', exact: true}).click();
     const dlg = page.getByRole('dialog');
     await dlg.getByLabel('Name', {exact: true}).fill('Uplink1');
     await dlg.getByRole('button', {name: 'Add port', exact: true}).click();
@@ -40,7 +40,7 @@ module.exports = async ({page, screenshot}) => {
   assert.equal((await topo()).switches.length, 1);
 
   // Add a second virtual switch copying RADIUS settings & SNMP access, with RFC 5737 IPv4 address.
-  await page.locator('#topology-switches').getByRole('button', {name: '+ Add switch', exact: true}).click();
+  await page.locator('#topology-switches').getByRole('button', {name: 'Add switch', exact: true}).click();
   const dlg = page.getByRole('dialog');
   await dlg.getByLabel('Switch name', {exact: true}).fill('Access-SW2');
   await dlg.getByLabel('Switch ID', {exact: true}).fill('sw-2');
@@ -66,14 +66,14 @@ module.exports = async ({page, screenshot}) => {
   assert.deepEqual(Object.keys(sw2State.radius.materials).sort(), Object.keys(sw1State.radius.materials).sort(), 'Certificates/CSRs must be shared across switches');
   assert.equal(sw2State.radius.servers.length, sw1State.radius.servers.length, 'RADIUS servers copied on create');
 
-  // Verify Copy from switch… button works on RADIUS & SNMP pages when multiple switches exist.
+  // Verify Copy from switch button works on RADIUS & SNMP pages when multiple switches exist.
   await page.locator('nav button[data-id=radius]').click();
-  await page.getByRole('button', {name: 'Copy from switch…', exact: true}).click();
+  await page.getByRole('button', {name: 'Copy from switch', exact: true}).click();
   await dlg.getByRole('heading', {name: 'Copy settings to Access-SW2', exact: true}).waitFor();
   await dlg.getByRole('button', {name: 'Copy settings', exact: true}).click();
   await waitHidden(dlg, 'Copy settings to sw-2');
   await page.locator('nav button[data-id=snmp]').click();
-  await page.getByRole('button', {name: 'Copy from switch…', exact: true}).waitFor();
+  await page.getByRole('button', {name: 'Copy from switch', exact: true}).waitFor();
 
   // Verify Endpoint library on Access-SW2 shows shared endpoints & Switch 1 attachment, and cross-switch move works!
   await page.locator('nav button[data-id=endpoints]').click();
@@ -129,7 +129,7 @@ module.exports = async ({page, screenshot}) => {
   }
 
   // Connect primary switch and Access-SW2 with an inter-switch link.
-  await page.locator('#topology-links').getByRole('button', {name: '+ Connect switches', exact: true}).first().click();
+  await page.locator('#topology-links').getByRole('button', {name: 'Connect switches', exact: true}).first().click();
   await dlg.getByRole('heading', {name: 'Connect switches', exact: true}).waitFor();
   await dlg.getByRole('button', {name: 'Connect link', exact: true}).click();
   await waitHidden(dlg, 'Connect inter-switch link');
