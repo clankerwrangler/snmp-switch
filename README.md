@@ -6,7 +6,7 @@ An SNMP switch simulator with a web UI for single-switch and multi-switch topolo
 
 ## Quick start
 
-**Requirements:** [Docker](https://docs.docker.com/get-docker/) (with Docker Compose), [Git](https://git-scm.com/), and **Python 3** (for the `./switchlab.sh` / `.\switchlab.ps1` launcher scripts; `docker compose up -d --build` works directly without Python).
+**Requirements:** [Docker](https://docs.docker.com/get-docker/) (with Docker Compose) and [Git](https://git-scm.com/).
 
 Clone the repository and launch the interactive menu (`.\switchlab.ps1` on Windows PowerShell):
 

@@ -34,10 +34,10 @@ FROM runtime AS test
 # Tests choose their own listener ports.
 ENV SWITCHLAB_SNMP_LISTEN_PORT= SWITCHLAB_COA_LISTEN_PORT=
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends snmp snmptrapd && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends snmp snmptrapd git && rm -rf /var/lib/apt/lists/*
 COPY tests ./tests
 COPY specification ./specification
-COPY scripts/load_case.py scripts/switchlab_cli.py ./scripts/
+COPY scripts/load_case.py ./scripts/
 COPY compose.yaml compose.host.yaml switchlab.sh switchlab.ps1 ./
 RUN pip install --no-cache-dir '.[test]'
 USER 10001:10001
