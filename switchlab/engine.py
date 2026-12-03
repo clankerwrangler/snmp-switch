@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from .mib import entity_inventory, plan_set, current_vlan_ports
 from .storage import split_configuration, compose_configuration, reconciled_startup
 from .radius import RadiusError, resolve_nas_identity
-from .models import Configuration, Credential, CredentialAuth, Community, UsmUser, AccessGroup, PollingAccess, WritingAccess, incoming_policy, Endpoint, Port, SnmpSettings, StaticArpEntry, Target, View, Vlan, RadiusMaterial, SupplicantTemplate, RadiusSettings, allocate_lab_ip, configuration_error, switch_l3_interfaces, uid
+from .models import CertificateAuthority, Configuration, Credential, CredentialAuth, Community, UsmUser, AccessGroup, PollingAccess, WritingAccess, incoming_policy, Endpoint, Port, SnmpSettings, StaticArpEntry, Target, View, Vlan, RadiusMaterial, SupplicantTemplate, RadiusSettings, allocate_lab_ip, configuration_error, switch_l3_interfaces, uid
 from .common import CommandError, event_resource_label, require
 from .access_commands import ACCESS_ACTIONS, apply_access
 from .access_state import AccessSession, AccessState  # AccessSession is re-exported for callers
@@ -651,6 +651,11 @@ class Engine:
         return template
 
     @staticmethod
+    def _redact_ca(ca):
+        ca["has_password"] = bool(ca.pop("password", None))
+        return ca
+
+    @staticmethod
     def _attachments_by_port(cfg):
         by_port = defaultdict(list)
         for eid, pid in cfg.attachments.items():
@@ -834,6 +839,8 @@ class Engine:
             self._redact_material(material)
         for template in data["radius"]["templates"].values():
             self._redact_template(template)
+        for ca in data["radius"]["certificate_authorities"].values():
+            self._redact_ca(ca)
         for endpoint in data["endpoints"].values():
             self._redact_endpoint(endpoint)
         for c in data["credentials"].values():
@@ -1832,6 +1839,11 @@ class Engine:
             cfg.endpoints = {k: Endpoint.model_validate(v) for k, v in d["endpoints"].items()}
             cfg.radius.materials = {k: RadiusMaterial.model_validate(v) for k, v in d["materials"].items()}
             cfg.radius.templates = {k: SupplicantTemplate.model_validate(v) for k, v in d["templates"].items()}
+            if "certificate_authorities" in d:
+                cfg.radius.certificate_authorities = {
+                    k: CertificateAuthority.model_validate(v)
+                    for k, v in d["certificate_authorities"].items()
+                }
             for eid in list(cfg.attachments):
                 if eid not in cfg.endpoints:
                     del cfg.attachments[eid]

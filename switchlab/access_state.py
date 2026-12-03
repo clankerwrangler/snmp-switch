@@ -248,7 +248,7 @@ class AccessState:
                 source["supplicant"] = None
         # A digest is an opaque capture, never a public credential fingerprint.
         # Reconciliation invalidates on each genuine change, including ABA.
-        settings = self.cfg.radius.model_dump(mode="json", exclude={"materials", "templates", "accounting", "dynamic_authorization"})
+        settings = self.cfg.radius.model_dump(mode="json", exclude={"materials", "templates", "certificate_authorities", "accounting", "dynamic_authorization"})
         if settings["nas_identifier"] is None:
             settings["nas_identifier"] = self.cfg.switch.name
         for server in settings["servers"]:
@@ -265,7 +265,7 @@ class AccessState:
         if (session is None or session.method != "mab" or p is None or not self.up(p.id) or
                 p.authentication.control != "auto" or p.authentication.method == "dot1x"):
             return None
-        settings = self.cfg.radius.model_dump(mode="json", exclude={"materials", "templates", "accounting", "dynamic_authorization"})
+        settings = self.cfg.radius.model_dump(mode="json", exclude={"materials", "templates", "certificate_authorities", "accounting", "dynamic_authorization"})
         if settings["nas_identifier"] is None:
             settings["nas_identifier"] = self.cfg.switch.name
         for server in settings["servers"]:

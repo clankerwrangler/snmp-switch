@@ -9,6 +9,7 @@ from typing import Literal
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.serialization import pkcs7
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 KeyType = Literal["rsa2048", "rsa3072", "ec256"]
@@ -272,26 +273,146 @@ def public_key_spki(public_key) -> bytes:
     )
 
 
+def _is_ca_cert(cert: x509.Certificate) -> bool:
+    try:
+        return bool(cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca)
+    except x509.ExtensionNotFound:
+        return False
+
+
+def _dedupe_certificates(certs: list[x509.Certificate]) -> list[x509.Certificate]:
+    seen: set[bytes] = set()
+    unique: list[x509.Certificate] = []
+    for cert in certs:
+        der = cert.public_bytes(serialization.Encoding.DER)
+        if der not in seen:
+            seen.add(der)
+            unique.append(cert)
+    return unique
+
+
+def _order_ca_chain(
+    ca_certs: list[x509.Certificate],
+    *,
+    leaf_issuer: x509.Name | None = None,
+) -> list[x509.Certificate]:
+    """Order CA certificates from issuing CA upward toward the self-signed root."""
+    remaining = _dedupe_certificates(ca_certs)
+    if len(remaining) <= 1:
+        return remaining
+
+    ordered: list[x509.Certificate] = []
+    if leaf_issuer is not None:
+        current_issuer: x509.Name | None = leaf_issuer
+    else:
+        # When ordering a CA-only chain, start with a non-root CA whose subject is not another CA's issuer.
+        issuers = {c.issuer for c in remaining if c.issuer != c.subject}
+        start = next((c for c in remaining if c.subject != c.issuer and c.subject not in issuers), None)
+        if start is None:
+            start = next((c for c in remaining if c.subject != c.issuer), remaining[0])
+        ordered.append(start)
+        remaining.remove(start)
+        current_issuer = start.issuer if start.issuer != start.subject else None
+
+    while current_issuer is not None and remaining:
+        match = next((c for c in remaining if c.subject == current_issuer), None)
+        if match is None:
+            break
+        ordered.append(match)
+        remaining.remove(match)
+        current_issuer = match.issuer if match.issuer != match.subject else None
+
+    # Append any remaining independent roots/intermediates in original order.
+    ordered.extend(remaining)
+    return ordered
+
+
+def order_certificate_chain(
+    certs: list[x509.Certificate],
+    *,
+    expected_public_key_spki: bytes | None = None,
+) -> list[x509.Certificate]:
+    """Place the leaf certificate first (matching expected SPKI if supplied) and order CA certs upward."""
+    unique = _dedupe_certificates(certs)
+    if len(unique) <= 1:
+        return unique
+
+    leaf: x509.Certificate | None = None
+    if expected_public_key_spki is not None:
+        leaf = next(
+            (c for c in unique if public_key_spki(c.public_key()) == expected_public_key_spki),
+            None,
+        )
+    if leaf is None:
+        non_ca = [c for c in unique if not _is_ca_cert(c)]
+        if non_ca:
+            leaf = non_ca[0]
+
+    if leaf is None:
+        return _order_ca_chain(unique)
+
+    others = [c for c in unique if c != leaf]
+    non_ca_others = [c for c in others if not _is_ca_cert(c)]
+    ca_others = [c for c in others if _is_ca_cert(c)]
+    return [leaf, *non_ca_others, *_order_ca_chain(ca_others, leaf_issuer=leaf.issuer)]
+
+
+def _load_certificates_from_bytes(raw: bytes) -> list[x509.Certificate]:
+    if not raw or len(raw) > MAX_CERTIFICATE_BYTES:
+        raise ValueError("Certificate file must be 1 byte to 256 KiB")
+    if b"-----BEGIN PKCS7-----" in raw:
+        try:
+            certs = pkcs7.load_pem_pkcs7_certificates(raw)
+        except Exception:
+            raise ValueError("Invalid PEM PKCS#7 certificate bundle") from None
+        if not certs:
+            raise ValueError("No X.509 certificate found in PKCS#7 bundle")
+        return certs
+    if b"-----BEGIN CERTIFICATE-----" in raw:
+        try:
+            return x509.load_pem_x509_certificates(raw)
+        except Exception:
+            raise ValueError("Invalid PEM certificate or chain") from None
+    try:
+        return [x509.load_der_x509_certificate(raw)]
+    except Exception:
+        pass
+    try:
+        certs = pkcs7.load_der_pkcs7_certificates(raw)
+    except Exception:
+        raise ValueError("Invalid DER, PEM, or PKCS#7 X.509 certificate") from None
+    if not certs:
+        raise ValueError("No X.509 certificate found in PKCS#7 bundle")
+    return certs
+
+
 def parse_signed_certificate_bundle(
     *,
     certificate: str | None = None,
     certificate_der: str | None = None,
+    expected_public_key_spki: bytes | None = None,
 ) -> tuple[str, list[x509.Certificate]]:
-    """Parse PEM text (leaf or chain) or base64-encoded DER/PEM file into canonical PEM + certs."""
+    """Parse PEM text (X.509/PKCS#7) or base64-encoded DER/PEM/PKCS#7 file into canonical leaf-first PEM + certs."""
     has_pem = bool(certificate and certificate.strip())
     has_der = bool(certificate_der and certificate_der.strip())
     if has_pem == has_der:
-        raise ValueError("Supply either a PEM certificate or an uploaded DER/PEM certificate file")
+        raise ValueError("Supply either a PEM certificate or an uploaded DER/PEM/PKCS#7 certificate file")
 
     if has_pem:
         assert certificate is not None
         raw = certificate.encode("utf-8")
         if len(raw) > MAX_CERTIFICATE_BYTES:
             raise ValueError("Certificate exceeds the 256 KiB limit")
-        try:
-            certs = x509.load_pem_x509_certificates(raw)
-        except Exception:
-            raise ValueError("Invalid PEM certificate or chain") from None
+        if b"-----BEGIN PKCS7-----" in raw:
+            try:
+                certs = pkcs7.load_pem_pkcs7_certificates(raw)
+            except Exception:
+                raise ValueError("Invalid PEM PKCS#7 certificate bundle") from None
+        else:
+            try:
+                certs = x509.load_pem_x509_certificates(raw)
+            except Exception:
+                raise ValueError("Invalid PEM certificate or chain") from None
     else:
         assert certificate_der is not None
         compact = re.sub(r"\s+", "", certificate_der)
@@ -299,34 +420,55 @@ def parse_signed_certificate_bundle(
             raw = base64.b64decode(compact, validate=True)
         except Exception:
             raise ValueError("Invalid base64 certificate data") from None
-        if not raw or len(raw) > MAX_CERTIFICATE_BYTES:
-            raise ValueError("Certificate file must be 1 byte to 256 KiB")
-        if b"-----BEGIN CERTIFICATE-----" in raw:
-            try:
-                certs = x509.load_pem_x509_certificates(raw)
-            except Exception:
-                raise ValueError("Invalid PEM certificate or chain") from None
-        else:
-            try:
-                certs = [x509.load_der_x509_certificate(raw)]
-            except Exception:
-                raise ValueError("Invalid DER or PEM X.509 certificate") from None
+        certs = _load_certificates_from_bytes(raw)
 
     if not certs:
         raise ValueError("No X.509 certificate found in input")
 
-    for chain_cert in certs[1:]:
-        try:
-            is_ca = chain_cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
-        except x509.ExtensionNotFound:
-            is_ca = False
-        if not is_ca:
+    ordered = order_certificate_chain(certs, expected_public_key_spki=expected_public_key_spki)
+
+    for chain_cert in ordered[1:]:
+        if not _is_ca_cert(chain_cert):
             raise ValueError("Chain certificates after the leaf must be CA certificates")
 
-    normalized_pem = "".join(c.public_bytes(serialization.Encoding.PEM).decode("ascii") for c in certs)
+    normalized_pem = "".join(c.public_bytes(serialization.Encoding.PEM).decode("ascii") for c in ordered)
     if len(normalized_pem.encode("utf-8")) > MAX_CERTIFICATE_BYTES:
         raise ValueError("Normalized certificate chain exceeds the 256 KiB limit")
-    return normalized_pem, certs
+    return normalized_pem, ordered
+
+
+def parse_ca_certificate_bundle(raw: bytes) -> tuple[str, list[x509.Certificate]]:
+    """Parse PEM/DER X.509 or PKCS#7 CA certificate chain into canonical PEM + ordered CA certs."""
+    certs = _load_certificates_from_bytes(raw)
+    if not certs:
+        raise ValueError("No CA certificate found in response")
+    if any(not _is_ca_cert(c) for c in certs):
+        raise ValueError("CA bundle contains a non-CA certificate")
+    ordered = _order_ca_chain(certs)
+    normalized_pem = "".join(c.public_bytes(serialization.Encoding.PEM).decode("ascii") for c in ordered)
+    if len(normalized_pem.encode("utf-8")) > MAX_CERTIFICATE_BYTES:
+        raise ValueError("CA certificate bundle exceeds the 256 KiB limit")
+    return normalized_pem, ordered
+
+
+def certificate_summary(cert: x509.Certificate, chain_length: int = 1) -> dict:
+    """Return a concise, secret-free metadata summary of an X.509 certificate."""
+    return {
+        "subject": cert.subject.rfc4514_string(),
+        "issuer": cert.issuer.rfc4514_string(),
+        "not_before": cert.not_valid_before_utc.isoformat(),
+        "not_after": cert.not_valid_after_utc.isoformat(),
+        "sha256_fingerprint": ":".join(f"{b:02X}" for b in cert.fingerprint(hashes.SHA256())),
+        "chain_length": chain_length,
+    }
+
+
+def private_key_spki(private_key_pem: str, key_password: str | None = None) -> bytes:
+    key = serialization.load_pem_private_key(
+        private_key_pem.encode("utf-8"),
+        key_password.encode("utf-8") if key_password else None,
+    )
+    return public_key_spki(key.public_key())
 
 
 def verify_certificate_matches_key(
@@ -334,8 +476,4 @@ def verify_certificate_matches_key(
     private_key_pem: str,
     key_password: str | None = None,
 ) -> bool:
-    key = serialization.load_pem_private_key(
-        private_key_pem.encode("utf-8"),
-        key_password.encode("utf-8") if key_password else None,
-    )
-    return public_key_spki(key.public_key()) == public_key_spki(leaf_cert.public_key())
+    return private_key_spki(private_key_pem, key_password) == public_key_spki(leaf_cert.public_key())

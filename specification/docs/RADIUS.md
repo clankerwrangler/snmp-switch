@@ -46,18 +46,44 @@ observed from the represented EAP peer. Invalid integrity, missing helpers,
 certificate failures, and unusable Access-Accept policy are not NAS Rejects.
 
 Certificate lists separate CA trust from client identities and show references
-to templates and copied source profiles. Generated CSRs keep their private key
-encrypted in storage and can be attached to EAP-TLS templates or profiles before
-signing; live EAP-TLS exchanges fail with a pending-CSR reason until a matching
-signed certificate is imported, after which linked profiles become usable without
-re-editing. Labels and short record IDs distinguish selections; importing a
-certificate does not modify existing profiles, except inline generation or import
-inside **Supplicant profiles** or templates, which selects the record in the open
-draft. Certificate/chain inputs are limited to 256 KiB and keys to 64 KiB. Saved
+to templates, copied source profiles, and CA TLS trust bindings. Generated CSRs
+keep their private key encrypted in storage and can be attached to EAP-TLS
+templates or profiles before signing; live EAP-TLS exchanges fail with a
+pending-CSR reason until a matching signed certificate is imported (PEM, DER, or
+PKCS#7 `.p7b` chain with leaf ordered first) or issued automatically, after
+which linked profiles become usable without re-editing. Labels and short record
+IDs distinguish selections; importing a certificate does not modify existing
+profiles, except inline generation, enrollment, or import inside **Supplicant
+profiles** or templates, which selects the record in the open draft.
+Certificate/chain inputs are limited to 256 KiB and keys to 64 KiB. Saved
 private keys, passwords, and certificates are never displayed; pending CSR PEM
-text remains readable for export. Editing without replacement inputs retains saved
-material, canceling discards the draft, and referenced certificates or pending
-CSRs cannot be deleted.
+text remains readable for export. Editing without replacement inputs retains
+saved material, canceling discards the draft, and referenced certificates or
+pending CSRs cannot be deleted.
+
+### Automated Windows AD CS (`/certsrv`) enrollment
+
+Under **RADIUS → Trusted CA certificates → Certificate authorities (AD CS)**,
+configure one or more Windows AD CS Web Enrollment endpoints (for example,
+`https://ca.example.local/certsrv`) using NTLMv2 (with TLS Channel Binding
+Tokens over HTTPS for IIS Extended Protection) or HTTP Basic authentication.
+Passwords can be saved encrypted at rest or omitted to prompt for a one-shot
+password on each test, enrollment, or fetch. TLS verification supports the
+system trust store, an imported Switch Lab CA trust bundle, or an explicit
+insecure mode for self-signed lab IIS certificates.
+
+- **Test & discover** authenticates to `/certsrv`, detects Enterprise versus
+  Standalone CA mode, lists published certificate templates (such as `User` or
+  `Machine`), and offers one-click **Import CA trust bundle** to save the CA
+  chain under **Trusted CA certificates**.
+- **Generate & enroll** generates the private key and CSR locally (the private
+  key never leaves Switch Lab), submits only the public CSR to `/certsrv`, and
+  either installs the returned leaf-first certificate chain immediately or
+  records the AD CS `ReqID` as **Pending CA approval**.
+- Existing pending CSRs can be submitted with **Enroll with CA**, and requests
+  held for CA manager approval can be polled and installed with **Check / Fetch**
+  once approved. CA credentials are redacted from API reads and omitted from
+  scenario exports.
 
 Template application and cloning copy settings; later template edits do not
 change copies. A clone can retain the same credential identity even when its

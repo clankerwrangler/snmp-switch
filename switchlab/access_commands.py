@@ -11,7 +11,7 @@ from dataclasses import replace
 
 from .access_state import AccessSession
 from .common import event_resource_label, require
-from .csr import parse_signed_certificate_bundle, verify_certificate_matches_key
+from .csr import parse_signed_certificate_bundle, private_key_spki, verify_certificate_matches_key
 from .models import (AccountingOptions, DynamicOptions, DynamicSender, RadiusMaterial, RadiusOptions, RadiusServer,
                      SupplicantProfile, SupplicantTemplate, check_collection_limit, uid, update_options)
 from .radius import AccessResult, RadiusError, access_attributes, authorization
@@ -151,7 +151,7 @@ def apply_access(engine, s, action, d):
         s.queue_accounting(8, reason="application-shutdown")
         return
     if action == "radius-settings":
-        require(not {"servers", "materials", "templates", "accounting", "dynamic_authorization"} & d.keys(), "Use the RADIUS record operations", 422)
+        require(not {"servers", "materials", "templates", "certificate_authorities", "accounting", "dynamic_authorization"} & d.keys(), "Use the RADIUS record operations", 422)
         cfg.radius = update_options(cfg.radius, RadiusOptions, d)
         s.event("radius-settings")
         return
@@ -197,18 +197,28 @@ def apply_access(engine, s, action, d):
         require(previous.kind == "client", "Only client certificates or pending CSRs can import a signed certificate", 422)
         require(bool(previous.private_key), "No stored private key for this record", 422)
         try:
+            key_spki = private_key_spki(previous.private_key, previous.key_password)
+        except Exception:
+            require(False, "Stored private key could not be loaded", 422)
+        try:
             normalized_pem, certs = parse_signed_certificate_bundle(
                 certificate=d.get("certificate"),
                 certificate_der=d.get("certificate_der"),
+                expected_public_key_spki=key_spki,
             )
         except ValueError as exc:
             require(False, str(exc), 422)
-        try:
-            matched = verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password)
-        except Exception:
-            require(False, "Stored private key could not be loaded", 422)
+        matched = verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password)
         require(matched, "Certificate public key does not match the stored private key", 422)
-        record = RadiusMaterial.model_validate({**previous.model_dump(), "certificate": normalized_pem, "csr": None})
+        record = RadiusMaterial.model_validate({
+            **previous.model_dump(),
+            "certificate": normalized_pem,
+            "csr": None,
+            "enrollment_ca_id": None,
+            "enrollment_request_id": None,
+            "enrollment_template": None,
+            "enrollment_status": None,
+        })
         cfg.radius.materials[record.id] = record
         endpoint_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in cfg.endpoints else {}
         s.event(action, resource_id=record.id, resource_label=event_resource_label(record), **endpoint_extra)
@@ -232,6 +242,10 @@ def apply_access(engine, s, action, d):
                         fields.pop(name)
                 if fields.get("certificate") and "csr" not in fields:
                     fields["csr"] = None
+                    fields["enrollment_ca_id"] = None
+                    fields["enrollment_request_id"] = None
+                    fields["enrollment_template"] = None
+                    fields["enrollment_status"] = None
             record = RadiusMaterial.model_validate({**(previous.model_dump() if previous else {}), **fields})
         else:
             if "profile" in fields:

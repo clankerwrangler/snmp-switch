@@ -25,7 +25,7 @@ def split_configuration(cfg):
     lab = {"switch": {key: startup["switch"].pop(key) for key in LAB_SWITCH_FIELDS},
            "ports": {pid: {key: port.pop(key) for key in LAB_PORT_FIELDS}
                      for pid, port in startup["ports"].items()},
-           "radius": {key: startup["radius"].pop(key) for key in ("materials", "templates")}}
+           "radius": {key: startup["radius"].pop(key) for key in ("materials", "templates", "certificate_authorities")}}
     for key in ("endpoints", "attachments", "paused"):
         lab[key] = startup.pop(key)
     return lab, startup
@@ -65,6 +65,7 @@ def _complete_shape(value, normalized):
 
 
 _ADDITIVE_LAB_SWITCH_FIELDS = {"powered_on": True}
+_ADDITIVE_LAB_RADIUS_FIELDS = {"certificate_authorities": {}}
 _ADDITIVE_SWITCH_FIELDS = {"management_ip": None, "lldp_enabled": True, "arp_aging_seconds": 300}
 _ADDITIVE_PORT_FIELDS = {"lldp_mode": "txAndRx"}
 _ADDITIVE_RADIUS_FIELDS = {"accept_non_rfc_attributes": True}
@@ -73,7 +74,7 @@ _ADDITIVE_STARTUP_FIELDS = {"static_arp": {}}
 
 def compose_configuration(lab, startup, *, legacy=False):
     _shape(lab, ("switch", "ports", "radius", "endpoints", "attachments", "paused"))
-    if not isinstance(startup, dict) or not isinstance(lab["switch"], dict):
+    if not isinstance(startup, dict) or not isinstance(lab["switch"], dict) or not isinstance(lab["radius"], dict):
         raise ValueError("Invalid stored configuration fragment")
     startup_norm = {**_ADDITIVE_STARTUP_FIELDS, **startup}
     _shape(startup_norm, ("schema_version", "switch", "ports", "radius", "vlans", "snmp", "views", "credentials", "groups", "targets", "static_arp"))
@@ -85,9 +86,10 @@ def compose_configuration(lab, startup, *, legacy=False):
         raise ValueError("Invalid stored configuration fragment")
     startup_switch = {**_ADDITIVE_SWITCH_FIELDS, **startup_norm["switch"]}
     _shape(startup_switch, set(Switch.model_fields) - set(LAB_SWITCH_FIELDS))
-    _shape(lab["radius"], ("materials", "templates"))
+    lab_radius = {**_ADDITIVE_LAB_RADIUS_FIELDS, **lab["radius"]}
+    _shape(lab_radius, ("materials", "templates", "certificate_authorities"))
     startup_radius = {**_ADDITIVE_RADIUS_FIELDS, **startup_norm["radius"]}
-    _shape(startup_radius, set(RadiusSettings.model_fields) - {"materials", "templates"})
+    _shape(startup_radius, set(RadiusSettings.model_fields) - {"materials", "templates", "certificate_authorities"})
     if not isinstance(lab["ports"], dict) or not isinstance(startup_norm["ports"], dict):
         raise ValueError("Invalid stored port configuration")
     for port in lab["ports"].values():
@@ -102,7 +104,7 @@ def compose_configuration(lab, startup, *, legacy=False):
     logical = reconciled_startup({**startup_norm, "switch": startup_switch, "radius": startup_radius, "ports": startup_ports}, lab["ports"])
     raw = {**logical, **{key: lab[key] for key in ("endpoints", "attachments", "paused")},
            "switch": {**lab_switch, **logical["switch"]},
-           "radius": {**lab["radius"], **logical["radius"]},
+           "radius": {**lab_radius, **logical["radius"]},
            "ports": {pid: {**port, **logical["ports"][pid]} for pid, port in lab["ports"].items()}}
     # Validation rejects malformed or missing cross-policy references. No
     # restriction is dropped and no complete saved fragment gets defaulted.
@@ -123,6 +125,10 @@ def compose_configuration(lab, startup, *, legacy=False):
                 material.setdefault("csr_subject", None)
                 material.setdefault("key_type", None)
                 material.setdefault("endpoint_id", None)
+                material.setdefault("enrollment_ca_id", None)
+                material.setdefault("enrollment_request_id", None)
+                material.setdefault("enrollment_template", None)
+                material.setdefault("enrollment_status", None)
     if isinstance(raw.get("vlans"), dict):
         for vlan in raw["vlans"].values():
             if isinstance(vlan, dict):

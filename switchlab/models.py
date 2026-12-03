@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import ipaddress
+import math
 import re
 import secrets
 import uuid
@@ -9,6 +10,8 @@ from typing import Annotated, Iterable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pysnmp.proto.rfc1902 import ObjectIdentifier
+
+from .certsrv import normalize_certsrv_url, normalize_template_name
 
 
 def configuration_error(message):
@@ -213,6 +216,10 @@ class RadiusMaterial(Record):
     csr_subject: str | None = Field(default=None, max_length=512)
     key_type: Literal["rsa2048", "rsa3072", "ec256"] | None = None
     endpoint_id: str | None = Field(default=None, max_length=128)
+    enrollment_ca_id: str | None = Field(default=None, max_length=128)
+    enrollment_request_id: str | None = Field(default=None, max_length=64)
+    enrollment_template: str | None = Field(default=None, max_length=128)
+    enrollment_status: Literal["pending_approval"] | None = None
 
     @model_validator(mode="after")
     def valid_material(self):
@@ -222,13 +229,15 @@ class RadiusMaterial(Record):
         try:
             if self.kind == "ca":
                 if (not self.certificate or self.private_key or self.key_password or
-                        self.csr or self.csr_subject or self.key_type or self.endpoint_id):
+                        self.csr or self.csr_subject or self.key_type or self.endpoint_id or
+                        self.enrollment_ca_id or self.enrollment_request_id or
+                        self.enrollment_template or self.enrollment_status):
                     raise ValueError()
                 certificates = x509.load_pem_x509_certificates(self.certificate.encode())
                 if not certificates or any(not c.extensions.get_extension_for_class(x509.BasicConstraints).value.ca for c in certificates):
                     raise ValueError()
             elif self.certificate:
-                if self.csr:
+                if self.csr or self.enrollment_status or self.enrollment_request_id:
                     raise ValueError()
                 certificates = x509.load_pem_x509_certificates(self.certificate.encode())
                 if not certificates:
@@ -237,6 +246,9 @@ class RadiusMaterial(Record):
                 if public(key.public_key()) != public(certificates[0].public_key()):
                     raise ValueError()
             elif self.csr:
+                if self.enrollment_status == "pending_approval":
+                    if not self.enrollment_request_id or not re.fullmatch(r"\d{1,18}", self.enrollment_request_id):
+                        raise ValueError()
                 csr = x509.load_pem_x509_csr(self.csr.encode())
                 if not csr.is_signature_valid:
                     raise ValueError()
@@ -247,6 +259,91 @@ class RadiusMaterial(Record):
                 raise ValueError()
         except Exception:
             raise ValueError("Invalid certificate, key, or key password") from None
+        return self
+
+
+class CertificateAuthority(Record):
+    id: str = Field(default_factory=uid)
+    label: str = Field(min_length=1, max_length=80)
+    kind: Literal["adcs_certsrv"] = "adcs_certsrv"
+    url: str = Field(min_length=1, max_length=512)
+    auth_mode: Literal["ntlm", "basic"] = "ntlm"
+    username: str = Field(min_length=1, max_length=256)
+    password: str | None = Field(default=None, max_length=1024, repr=False)
+    default_template: str | None = Field(default=None, max_length=128)
+    tls_verify: Literal["system", "trust_bundle", "insecure"] = "system"
+    tls_trust_id: str | None = Field(default=None, max_length=128)
+    timeout_seconds: float = Field(default=15.0, ge=3.0, le=60.0, allow_inf_nan=False)
+
+    @field_validator("label")
+    @classmethod
+    def valid_label(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Label is required")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("Label cannot contain control characters")
+        return cleaned
+
+    @field_validator("url")
+    @classmethod
+    def valid_url(cls, value: str) -> str:
+        return normalize_certsrv_url(value)
+
+    @field_validator("username")
+    @classmethod
+    def valid_username(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Username is required")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("Username cannot contain control characters")
+        try:
+            cleaned.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("Username must be valid UTF-8") from None
+        return cleaned
+
+    @field_validator("password")
+    @classmethod
+    def valid_password(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return None
+        if "\0" in value:
+            raise ValueError("Password cannot contain NUL bytes")
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("Password must be valid UTF-8") from None
+        return value
+
+    @field_validator("default_template")
+    @classmethod
+    def valid_default_template(cls, value: str | None) -> str | None:
+        return normalize_template_name(value)
+
+    @field_validator("tls_trust_id")
+    @classmethod
+    def valid_tls_trust_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def valid_timeout(cls, value: float) -> float:
+        if not math.isfinite(value) or not 3.0 <= value <= 60.0:
+            raise ValueError("Timeout must be between 3 and 60 seconds")
+        return float(value)
+
+    @model_validator(mode="after")
+    def valid_tls_policy(self):
+        if self.tls_verify == "trust_bundle":
+            if not self.tls_trust_id:
+                raise ValueError("Select a CA trust bundle when TLS verification is set to Trust bundle")
+        else:
+            self.tls_trust_id = None
         return self
 
 
@@ -399,12 +496,13 @@ class RadiusSettings(RadiusOptions):
     servers: list[RadiusServer] = Field(default_factory=list, max_length=16)
     materials: dict[str, RadiusMaterial] = Field(default_factory=dict, max_length=128)
     templates: dict[str, SupplicantTemplate] = Field(default_factory=dict, max_length=256)
+    certificate_authorities: dict[str, CertificateAuthority] = Field(default_factory=dict, max_length=32)
 
     @model_validator(mode="after")
     def ids(self):
         if len({s.id for s in self.servers}) != len(self.servers):
             raise ValueError("RADIUS server IDs must be distinct")
-        if any(key != value.id for collection in (self.materials, self.templates) for key, value in collection.items()):
+        if any(key != value.id for collection in (self.materials, self.templates, self.certificate_authorities) for key, value in collection.items()):
             raise ValueError("RADIUS record keys must match IDs")
         return self
 
@@ -800,6 +898,8 @@ class Configuration(Record):
             raise ValueError("Invalid attachment reference")
         for profile in self.supplicant_profiles():
             self.check_profile(profile)
+        for ca in self.radius.certificate_authorities.values():
+            self.check_ca(ca)
         for c in self.credentials.values():
             self.check_credential(c)
         if any(key != group.id for key, group in self.groups.items()):
@@ -870,12 +970,21 @@ class Configuration(Record):
             if identity is None or identity.kind != "client":
                 configuration_error("Select an existing client certificate or CSR")
 
+    def check_ca(self, ca):
+        if ca.tls_verify == "trust_bundle":
+            trust = self.radius.materials.get(ca.tls_trust_id or "")
+            if trust is None or trust.kind != "ca":
+                configuration_error("Select an existing CA trust bundle for TLS verification")
+
     def check_material_dependents(self, ident):
         # Deletion/kind conversion can invalidate unchanged, even inactive,
-        # templates and copied profiles. No certificate needs reparsing here.
+        # templates, copied profiles, and CA TLS trust bundles. No certificate needs reparsing here.
         for profile in self.supplicant_profiles():
             if ident in (profile.trust_id, profile.client_identity_id):
                 self.check_profile(profile)
+        for ca in self.radius.certificate_authorities.values():
+            if ca.tls_trust_id == ident:
+                self.check_ca(ca)
 
     def check_policy(self, policy):
         if policy.polling.enabled and policy.polling.view_id not in self.views:
@@ -1002,6 +1111,7 @@ def copy_radius_settings(src_cfg: Configuration, dst_cfg: Configuration) -> Radi
         dynamic_authorization=dynamic,
         materials=copy.deepcopy(dst_r.materials),
         templates=copy.deepcopy(dst_r.templates),
+        certificate_authorities=copy.deepcopy(dst_r.certificate_authorities),
     )
 
 

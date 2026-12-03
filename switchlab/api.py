@@ -21,12 +21,21 @@ from cryptography.fernet import Fernet
 from pydantic import Field, ValidationError, create_model, model_validator
 
 from .engine import CommandError
-from .csr import generate_csr, validate_csr_parameters
-from .models import Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Link, Port, Record, SnmpSettings, Source, StaticArpEntry, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip
+from .certsrv import (
+    CertSrvConfig,
+    CertSrvError,
+    fetch_issued_certificate as certsrv_fetch_issued,
+    normalize_certsrv_url,
+    normalize_template_name,
+    submit_csr as certsrv_submit_csr,
+    test_connection as certsrv_test_connection,
+)
+from .csr import generate_csr, private_key_spki, validate_csr_parameters
+from .models import CertificateAuthority, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Link, Port, Record, SnmpSettings, Source, StaticArpEntry, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip
 from .common import fixed_port, require
 from .storage import Store, StorageFault, RollbackFailed, CommitUncertain
 from .management import Management, RoutePermissions, ROLE_PERMISSIONS, ACTION_PERMISSIONS, PUBLIC_ROUTES, ViewerConflict, SessionCapacity
-from .topology import Topology
+from .topology import LAB_MATERIAL_LIMIT, Topology
 
 
 class Revision(Record):
@@ -154,13 +163,44 @@ class TargetWrite(Target, Revision):
         return self
 
 
-RadiusSettingsWrite = patch_model("RadiusSettingsWrite", RadiusSettings, [name for name in RadiusSettings.model_fields if name not in ("servers", "materials", "templates", "accounting", "dynamic_authorization")])
+RadiusSettingsWrite = patch_model("RadiusSettingsWrite", RadiusSettings, [name for name in RadiusSettings.model_fields if name not in ("servers", "materials", "templates", "certificate_authorities", "accounting", "dynamic_authorization")])
 RadiusServerWrite = create_model("RadiusServerWrite", __base__=patch_model("RadiusServerFields", RadiusServer, list(RadiusServer.model_fields)),
     position=(int | None, Field(default=None, ge=0, le=15)))
 AccountingSettingsWrite = patch_model("AccountingSettingsWrite", AccountingSettings, [name for name in AccountingSettings.model_fields if name != "targets"])
 DynamicSettingsWrite = patch_model("DynamicSettingsWrite", DynamicSettings, [name for name in DynamicSettings.model_fields if name != "senders"])
 DynamicSenderWrite = patch_model("DynamicSenderWrite", DynamicSender, list(DynamicSender.model_fields))
 RadiusMaterialWrite = patch_model("RadiusMaterialWrite", RadiusMaterial, list(RadiusMaterial.model_fields))
+CertificateAuthorityWrite = create_model(
+    "CertificateAuthorityWrite",
+    __base__=patch_model("CertificateAuthorityFields", CertificateAuthority, list(CertificateAuthority.model_fields)),
+    clear_password=(bool | None, None),
+)
+
+
+class CertificateAuthorityTest(Record):
+    ca_id: str | None = Field(default=None, max_length=128)
+    label: str | None = Field(default=None, max_length=80)
+    kind: Literal["adcs_certsrv"] | None = None
+    url: str | None = Field(default=None, max_length=512)
+    auth_mode: Literal["ntlm", "basic"] | None = None
+    username: str | None = Field(default=None, max_length=256)
+    password: str | None = Field(default=None, max_length=1024, repr=False)
+    default_template: str | None = Field(default=None, max_length=128)
+    tls_verify: Literal["system", "trust_bundle", "insecure"] | None = None
+    tls_trust_id: str | None = Field(default=None, max_length=128)
+    timeout_seconds: float | None = Field(default=None, ge=3.0, le=60.0, allow_inf_nan=False)
+    import_trust_bundle: bool = False
+    trust_bundle_label: str | None = Field(default=None, max_length=80)
+    expected_revision: int | None = Field(default=None, ge=0)
+    expected_configuration_revision: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def target_present(self):
+        if not (self.ca_id and self.ca_id.strip()) and not (self.url and self.url.strip()):
+            raise ValueError("Supply ca_id or url to test a certificate authority")
+        if self.import_trust_bundle and self.expected_revision is None and self.expected_configuration_revision is None:
+            raise ValueError("Supply expected_revision or expected_configuration_revision when importing a CA trust bundle")
+        return self
 
 
 class RadiusMaterialCsrCreate(Revision):
@@ -212,7 +252,52 @@ class RadiusMaterialCompleteCsr(Revision):
         has_pem = bool(self.certificate and self.certificate.strip())
         has_der = bool(self.certificate_der and self.certificate_der.strip())
         if has_pem == has_der:
-            raise ValueError("Supply either a PEM certificate or an uploaded DER/PEM certificate file")
+            raise ValueError("Supply either a PEM certificate or an uploaded DER/PEM/PKCS#7 certificate file")
+        return self
+
+
+class RadiusMaterialEnrollCreate(RadiusMaterialCsrCreate):
+    ca_id: str = Field(min_length=1, max_length=128)
+    template: str | None = Field(default=None, max_length=128)
+    password: str | None = Field(default=None, max_length=1024, repr=False)
+
+    @model_validator(mode="after")
+    def valid_enroll_create(self):
+        self.ca_id = self.ca_id.strip()
+        if not self.ca_id:
+            raise ValueError("Select a certificate authority")
+        self.template = normalize_template_name(self.template)
+        if self.password == "":
+            self.password = None
+        return self
+
+
+class RadiusMaterialEnrollExisting(Revision):
+    ca_id: str = Field(min_length=1, max_length=128)
+    template: str | None = Field(default=None, max_length=128)
+    password: str | None = Field(default=None, max_length=1024, repr=False)
+
+    @model_validator(mode="after")
+    def valid_enroll_existing(self):
+        self.ca_id = self.ca_id.strip()
+        if not self.ca_id:
+            raise ValueError("Select a certificate authority")
+        self.template = normalize_template_name(self.template)
+        if self.password == "":
+            self.password = None
+        return self
+
+
+class RadiusMaterialCheckEnrollment(Revision):
+    ca_id: str | None = Field(default=None, max_length=128)
+    password: str | None = Field(default=None, max_length=1024, repr=False)
+
+    @model_validator(mode="after")
+    def valid_check_enrollment(self):
+        if self.ca_id is not None:
+            self.ca_id = self.ca_id.strip() or None
+        if self.password == "":
+            self.password = None
         return self
 
 
@@ -595,6 +680,127 @@ def create_app(store=None, configuration=None):
     mutation("POST", "/radius/materials", RadiusMaterialWrite, "radius-material-save")
     mutation("POST", "/radius/materials/{id}/certificate", RadiusMaterialCompleteCsr, "radius-material-complete-csr", lambda d, p: {"id": p["id"], **d})
     mutation("DELETE", "/radius/materials/{id}", Revision, "radius-material-delete", lambda d,p: {"id":p["id"]})
+    mutation("POST", "/radius/cas", CertificateAuthorityWrite, "ca-save")
+    mutation("DELETE", "/radius/cas/{id}", Revision, "ca-delete", lambda d, p: {"id": p["id"]})
+
+    def _resolve_certsrv_config(
+        topology: Topology,
+        *,
+        ca: CertificateAuthority,
+        override_password: str | None = None,
+    ) -> CertSrvConfig:
+        password = override_password if override_password else ca.password
+        if not password:
+            raise HTTPException(
+                422,
+                "CA password is required (enter a one-shot password or save one in the CA profile)",
+            )
+        trust_pem: str | None = None
+        if ca.tls_verify == "trust_bundle":
+            trust = topology.materials.get(ca.tls_trust_id or "")
+            if trust is None or trust.kind != "ca" or not trust.certificate:
+                raise HTTPException(422, "Configured TLS trust bundle was not found")
+            trust_pem = trust.certificate
+        return CertSrvConfig(
+            url=ca.url,
+            auth_mode=ca.auth_mode,
+            username=ca.username,
+            password=password,
+            tls_verify=ca.tls_verify,
+            tls_trust_pem=trust_pem,
+            timeout_seconds=ca.timeout_seconds,
+        )
+
+    route_permissions.add("POST", "/api/v1/radius/cas/test", ACTION_PERMISSIONS["ca-test"])
+    @app.post("/api/v1/radius/cas/test", tags=["radius"])
+    async def test_certificate_authority(request: Request, body: CertificateAuthorityTest):
+        topology = app.state.topology
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["ca-test"])
+            if body.import_trust_bundle:
+                topology.check_lab_revision(body.expected_revision, body.expected_configuration_revision)
+            saved = topology.certificate_authorities.get(body.ca_id) if body.ca_id else None
+            if body.ca_id and saved is None:
+                raise HTTPException(404, "Certificate authority not found")
+            merged = saved.model_dump() if saved else {}
+            draft = body.model_dump(
+                exclude_unset=True,
+                exclude={"ca_id", "import_trust_bundle", "trust_bundle_label", "expected_revision", "expected_configuration_revision"},
+            )
+            if draft.get("password") in (None, ""):
+                draft.pop("password", None)
+            merged.update(draft)
+            if not merged.get("label"):
+                merged["label"] = "Certificate Authority"
+            try:
+                ca_obj = CertificateAuthority.model_validate(merged)
+            except ValidationError:
+                raise
+            certsrv_cfg = _resolve_certsrv_config(topology, ca=ca_obj, override_password=body.password)
+            desired_label = (body.trust_bundle_label or "").strip() or f"{ca_obj.label} CA"
+            if len(desired_label) > 80:
+                desired_label = desired_label[:80]
+
+        try:
+            discovery = await certsrv_test_connection(certsrv_cfg)
+        except CertSrvError as exc:
+            raise HTTPException(502, exc.message) from None
+
+        response: dict[str, Any] = {
+            "ok": True,
+            "ca_type": discovery.ca_type,
+            "templates": [
+                {"id": t.id, "name": t.name, "display_name": t.display_name}
+                for t in discovery.templates
+            ],
+            "ca_certificate": discovery.ca_certificate_summary,
+            "revision": topology.revision,
+            "configuration_revision": topology.configuration_revision,
+        }
+
+        if body.import_trust_bundle:
+            if not discovery.ca_certificate_pem:
+                raise HTTPException(502, "Connected to CA, but its CA certificate chain could not be downloaded.")
+            async with topology.io_lock:
+                enforce(request, ACTION_PERMISSIONS["ca-test"])
+                existing = next(
+                    (
+                        mat
+                        for mat in topology.materials.values()
+                        if mat.kind == "ca" and mat.certificate == discovery.ca_certificate_pem
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    topology.check_lab_revision(body.expected_revision, body.expected_configuration_revision)
+                    response["imported_material"] = {
+                        "id": existing.id,
+                        "label": existing.label,
+                        "created": False,
+                        "chain_length": discovery.ca_certificate_summary["chain_length"] if discovery.ca_certificate_summary else 1,
+                    }
+                else:
+                    saved_mat = await topology.execute_catalog(
+                        "radius-material-save",
+                        {
+                            "kind": "ca",
+                            "label": desired_label,
+                            "certificate": discovery.ca_certificate_pem,
+                        },
+                        body.expected_revision,
+                        request.headers.get("idempotency-key"),
+                        body.expected_configuration_revision,
+                    )
+                    response["imported_material"] = {
+                        "id": saved_mat["id"],
+                        "label": desired_label,
+                        "created": True,
+                        "chain_length": discovery.ca_certificate_summary["chain_length"] if discovery.ca_certificate_summary else 1,
+                    }
+            response["revision"] = topology.revision
+            response["configuration_revision"] = topology.configuration_revision
+
+        return response
 
     route_permissions.add("POST", "/api/v1/radius/materials/csr", ACTION_PERMISSIONS["radius-material-csr"])
     @app.post("/api/v1/radius/materials/csr", tags=["radius"])
@@ -624,6 +830,188 @@ def create_app(store=None, configuration=None):
             result = await topology.execute_catalog(
                 "radius-material-csr",
                 payload,
+                body.expected_revision,
+                request.headers.get("idempotency-key"),
+                body.expected_configuration_revision,
+            )
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
+
+    route_permissions.add("POST", "/api/v1/radius/materials/enroll", ACTION_PERMISSIONS["radius-material-enroll-csr"])
+    @app.post("/api/v1/radius/materials/enroll", tags=["radius"])
+    async def create_and_enroll_radius_material(request: Request, body: RadiusMaterialEnrollCreate):
+        topology = app.state.topology
+        params = validate_csr_parameters(
+            common_name=body.common_name,
+            key_type=body.key_type,
+            dns_names=body.dns_names,
+            upn=body.upn,
+            email=body.email,
+            organization=body.organization,
+            organizational_unit=body.organizational_unit,
+            country=body.country,
+        )
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["radius-material-enroll-csr"])
+            topology.check_lab_revision(body.expected_revision, body.expected_configuration_revision)
+            ca = topology.certificate_authorities.get(body.ca_id)
+            if ca is None:
+                raise HTTPException(404, "Certificate authority not found")
+            if len(topology.materials) >= LAB_MATERIAL_LIMIT:
+                raise HTTPException(422, f"At most {LAB_MATERIAL_LIMIT} RADIUS materials")
+            certsrv_cfg = _resolve_certsrv_config(topology, ca=ca, override_password=body.password)
+            effective_template = body.template or ca.default_template
+
+        generated = await asyncio.to_thread(generate_csr, params)
+        key_spki = private_key_spki(generated.private_key_pem)
+        try:
+            outcome = await certsrv_submit_csr(
+                certsrv_cfg,
+                generated.csr_pem,
+                template=effective_template,
+                expected_public_key_spki=key_spki,
+            )
+        except CertSrvError as exc:
+            raise HTTPException(502, exc.message) from None
+
+        payload: dict[str, Any] = {
+            "outcome": outcome.status,
+            "label": body.label,
+            "private_key": generated.private_key_pem,
+            "csr": generated.csr_pem,
+            "csr_subject": generated.subject,
+            "key_type": generated.key_type,
+            "endpoint_id": body.endpoint_id,
+            "request_id": outcome.request_id,
+        }
+        if outcome.status == "issued":
+            payload["certificate"] = outcome.certificate_pem
+        else:
+            payload["enrollment_ca_id"] = ca.id
+            payload["enrollment_request_id"] = outcome.request_id
+            payload["enrollment_template"] = effective_template
+
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["radius-material-enroll-csr"])
+            result = await topology.execute_catalog(
+                "radius-material-enroll-csr",
+                payload,
+                body.expected_revision,
+                request.headers.get("idempotency-key"),
+                body.expected_configuration_revision,
+            )
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
+
+    route_permissions.add("POST", "/api/v1/radius/materials/{id}/enroll", ACTION_PERMISSIONS["radius-material-enroll-csr"])
+    @app.post("/api/v1/radius/materials/{id}/enroll", tags=["radius"])
+    async def enroll_existing_radius_material_csr(id: str, request: Request, body: RadiusMaterialEnrollExisting):
+        topology = app.state.topology
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["radius-material-enroll-csr"])
+            topology.check_lab_revision(body.expected_revision, body.expected_configuration_revision)
+            mat = topology.materials.get(id)
+            if mat is None:
+                raise HTTPException(404, "Resource not found")
+            if mat.kind != "client" or not mat.csr or mat.certificate or not mat.private_key:
+                raise HTTPException(422, "Only pending client CSRs can be enrolled with a CA")
+            ca = topology.certificate_authorities.get(body.ca_id)
+            if ca is None:
+                raise HTTPException(404, "Certificate authority not found")
+            certsrv_cfg = _resolve_certsrv_config(topology, ca=ca, override_password=body.password)
+            effective_template = body.template or ca.default_template
+            csr_pem = mat.csr
+            try:
+                key_spki = private_key_spki(mat.private_key, mat.key_password)
+            except Exception:
+                raise HTTPException(422, "Stored private key could not be loaded") from None
+
+        try:
+            outcome = await certsrv_submit_csr(
+                certsrv_cfg,
+                csr_pem,
+                template=effective_template,
+                expected_public_key_spki=key_spki,
+            )
+        except CertSrvError as exc:
+            raise HTTPException(502, exc.message) from None
+
+        payload: dict[str, Any] = {
+            "id": id,
+            "outcome": outcome.status,
+            "request_id": outcome.request_id,
+        }
+        if outcome.status == "issued":
+            payload["certificate"] = outcome.certificate_pem
+        else:
+            payload["enrollment_ca_id"] = ca.id
+            payload["enrollment_request_id"] = outcome.request_id
+            payload["enrollment_template"] = effective_template
+
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["radius-material-enroll-csr"])
+            result = await topology.execute_catalog(
+                "radius-material-enroll-csr",
+                payload,
+                body.expected_revision,
+                request.headers.get("idempotency-key"),
+                body.expected_configuration_revision,
+            )
+        return {**result, "revision": topology.revision, "configuration_revision": topology.configuration_revision}
+
+    route_permissions.add("POST", "/api/v1/radius/materials/{id}/check-enrollment", ACTION_PERMISSIONS["radius-material-check-enrollment"])
+    @app.post("/api/v1/radius/materials/{id}/check-enrollment", tags=["radius"])
+    async def check_radius_material_enrollment(id: str, request: Request, body: RadiusMaterialCheckEnrollment):
+        topology = app.state.topology
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["radius-material-check-enrollment"])
+            topology.check_lab_revision(body.expected_revision, body.expected_configuration_revision)
+            mat = topology.materials.get(id)
+            if mat is None:
+                raise HTTPException(404, "Resource not found")
+            if mat.kind != "client" or not mat.csr or mat.certificate or not mat.private_key:
+                raise HTTPException(422, "This record does not have a pending CSR")
+            if not mat.enrollment_request_id:
+                raise HTTPException(422, "This pending CSR does not have a CA request ID")
+            ca_id = body.ca_id or mat.enrollment_ca_id
+            if not ca_id:
+                raise HTTPException(422, "Select a certificate authority to check this pending request")
+            ca = topology.certificate_authorities.get(ca_id)
+            if ca is None:
+                raise HTTPException(404, "Certificate authority not found")
+            certsrv_cfg = _resolve_certsrv_config(topology, ca=ca, override_password=body.password)
+            req_id = mat.enrollment_request_id
+            try:
+                key_spki = private_key_spki(mat.private_key, mat.key_password)
+            except Exception:
+                raise HTTPException(422, "Stored private key could not be loaded") from None
+
+        try:
+            outcome = await certsrv_fetch_issued(
+                certsrv_cfg,
+                req_id,
+                expected_public_key_spki=key_spki,
+            )
+        except CertSrvError as exc:
+            raise HTTPException(502, exc.message) from None
+
+        if outcome.status == "pending_approval":
+            return {
+                "id": id,
+                "status": "pending_csr",
+                "enrollment_status": "pending_approval",
+                "enrollment_request_id": req_id,
+                "revision": topology.revision,
+                "configuration_revision": topology.configuration_revision,
+            }
+
+        async with topology.io_lock:
+            enforce(request, ACTION_PERMISSIONS["radius-material-check-enrollment"])
+            result = await topology.execute_catalog(
+                "radius-material-check-enrollment",
+                {
+                    "id": id,
+                    "certificate": outcome.certificate_pem,
+                    "request_id": req_id,
+                },
                 body.expected_revision,
                 request.headers.get("idempotency-key"),
                 body.expected_configuration_revision,
@@ -959,6 +1347,11 @@ def create_app(store=None, configuration=None):
     @app.get("/api/v1/radius/templates", tags=["radius"])
     async def read_radius_templates():
         return app.state.topology.templates_snapshot()
+
+    route_permissions.add("GET", "/api/v1/radius/cas", "state:read")
+    @app.get("/api/v1/radius/cas", tags=["radius"])
+    async def read_radius_cas():
+        return app.state.topology.certificate_authorities_snapshot()
 
     for family, key in (("switch","switch"), ("ports","ports"), ("vlans","vlans"), ("fdb","fdb"), ("arp","arp"),
                         ("snmp/settings","snmp"), ("snmp/credentials","credentials"), ("snmp/groups","groups"), ("snmp/views","views"), ("notifications/targets","targets")):

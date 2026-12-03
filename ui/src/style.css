@@ -447,3 +447,41 @@ input.toggle-switch:disabled{opacity:.5;cursor:not-allowed}
   .port-attachments .attached{display:flex;align-items:center;justify-content:space-between;gap:10px}
   .port-attachments .attached>div:last-child{flex-shrink:0;justify-content:flex-end;margin-top:0}
 }
+
+/* AD CS certificate authorities & automated CSR enrollment */
+.ca-subsection{margin-top:4px}
+.ca-subsection .subsection-head{padding-top:12px}
+.muted+.ca-subsection{margin-top:14px;padding-top:2px;border-top:1px solid var(--line)}
+.ca-profile-row{flex-wrap:wrap;align-items:flex-start}
+.ca-profile-main{min-width:0;flex:1 1 200px;overflow-wrap:anywhere}
+.ca-url-line code{font-size:11px;word-break:break-all}
+.ca-tls-warning{display:flex;align-items:flex-start;gap:8px;margin:8px 0 12px;padding:10px 12px;border:1px solid #e6cfa0;background:#fdf7e7;border-radius:6px;color:#6e4b11;font-size:12px;line-height:1.45}
+.ca-tls-warning .ui-icon{flex-shrink:0;margin-top:1px;color:#b27a18}
+.ca-draft-test-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0 8px}
+.ca-test-box{border:1px solid #dfe8d3;background:#f8faf5;border-radius:7px;padding:12px 14px;margin-top:10px}
+.ca-test-box.ca-test-error{border-color:#e5c2b9;background:#fdf4f2;color:#7d3327}
+.ca-test-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}
+.ca-progress{margin:0;font-size:12px;color:#4f6343}
+.ca-err-msg{display:flex;align-items:flex-start;gap:8px;margin:0;font-size:12px;line-height:1.45}
+.ca-err-msg .ui-icon{flex-shrink:0;margin-top:1px}
+.ca-cert-summary{border-top:1px solid #e4ebdc;padding-top:10px;margin-top:8px}
+.ca-cert-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px}
+.ca-import-btn{padding:6px 11px;font-size:12px}
+.ca-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px;margin:0;font-size:11px}
+.ca-facts>div{min-width:0;overflow-wrap:anywhere}
+.ca-facts .ca-fact-wide{grid-column:1/-1}
+.ca-facts dt{color:var(--muted);font-size:10px}
+.ca-facts dd{margin:2px 0 0;color:#2c3e2a}
+.ca-facts code{font-size:11px;word-break:break-all}
+.ca-template-list{border-top:1px solid #e4ebdc;padding-top:10px;margin-top:10px}
+.ca-template-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px}
+.ca-template-chips{display:flex;flex-wrap:wrap;gap:6px}
+.ca-tpl-chip{padding:4px 9px;font-size:11px;border-radius:5px;background:#fff;border:1px solid #cfd9c6;color:#2e422b}
+.ca-tpl-chip:hover{background:#eef4e5;border-color:#9bb97d}
+.ca-prompt-bar{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin-top:10px}
+.ca-prompt-bar .field-wrap{flex:1 1 200px;margin-bottom:0}
+.ca-enroll-section{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+.ca-enroll-section .hint{margin-top:6px;margin-bottom:0}
+@media(max-width:680px){
+  .ca-facts{grid-template-columns:1fr}
+}

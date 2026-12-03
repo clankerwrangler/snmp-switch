@@ -16,9 +16,10 @@ from pydantic import ValidationError
 
 from .access_commands import merge_supplicant
 from .common import CommandError, event_resource_label, fixed_port, require
-from .csr import parse_signed_certificate_bundle, verify_certificate_matches_key
+from .csr import parse_signed_certificate_bundle, private_key_spki, verify_certificate_matches_key
 from .engine import Engine
 from .models import (
+    CertificateAuthority,
     Configuration,
     Endpoint,
     Link,
@@ -46,6 +47,7 @@ LAB_ENDPOINT_LIMIT = 10000
 LAB_SOURCE_LIMIT = 40000
 LAB_MATERIAL_LIMIT = 128
 LAB_TEMPLATE_LIMIT = 256
+LAB_CA_LIMIT = 32
 SWITCH_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
 
@@ -256,11 +258,19 @@ def _check_catalog_profile(materials: dict[str, RadiusMaterial], profile) -> Non
             configuration_error("Select an existing client certificate or CSR")
 
 
+def _check_catalog_ca(materials: dict[str, RadiusMaterial], ca: CertificateAuthority) -> None:
+    if ca.tls_verify == "trust_bundle":
+        trust = materials.get(ca.tls_trust_id or "")
+        if trust is None or trust.kind != "ca":
+            configuration_error("Select an existing CA trust bundle for TLS verification")
+
+
 def _check_catalog_material_dependents(
     materials: dict[str, RadiusMaterial],
     templates: dict[str, SupplicantTemplate],
     endpoints: dict[str, Endpoint],
     material_id: str,
+    certificate_authorities: dict[str, CertificateAuthority] | None = None,
 ) -> None:
     for tpl in templates.values():
         if material_id in (tpl.profile.trust_id, tpl.profile.client_identity_id):
@@ -269,6 +279,10 @@ def _check_catalog_material_dependents(
         for src in ep.sources:
             if src.supplicant is not None and material_id in (src.supplicant.trust_id, src.supplicant.client_identity_id):
                 _check_catalog_profile(materials, src.supplicant)
+    if certificate_authorities:
+        for ca in certificate_authorities.values():
+            if ca.tls_trust_id == material_id:
+                _check_catalog_ca(materials, ca)
 
 
 class Topology:
@@ -278,7 +292,9 @@ class Topology:
     CATALOG_ACTIONS = frozenset({
         "endpoint-create", "endpoint-edit", "endpoint-delete", "endpoint-clone",
         "source-supplicant-save",
-        "radius-material-save", "radius-material-csr", "radius-material-complete-csr", "radius-material-delete",
+        "radius-material-save", "radius-material-csr", "radius-material-complete-csr",
+        "radius-material-enroll-csr", "radius-material-check-enrollment", "radius-material-delete",
+        "ca-save", "ca-delete",
         "radius-template-save", "radius-template-delete",
     })
 
@@ -304,6 +320,7 @@ class Topology:
         self.endpoints: dict[str, Endpoint] = {}
         self.materials: dict[str, RadiusMaterial] = {}
         self.templates: dict[str, SupplicantTemplate] = {}
+        self.certificate_authorities: dict[str, CertificateAuthority] = {}
         self.paused: bool = False
         self.sim_ms: int = 0
         self.revision: int = 0
@@ -344,14 +361,16 @@ class Topology:
             ),
         }
 
-    def _catalog_kv(self, *, endpoints=None, materials=None, templates=None) -> dict:
+    def _catalog_kv(self, *, endpoints=None, materials=None, templates=None, certificate_authorities=None) -> dict:
         eps = self.endpoints if endpoints is None else endpoints
         mats = self.materials if materials is None else materials
         tpls = self.templates if templates is None else templates
+        cas = self.certificate_authorities if certificate_authorities is None else certificate_authorities
         return {
             "endpoints": {k: v.model_dump(mode="json") for k, v in eps.items()},
             "materials": {k: v.model_dump(mode="json") for k, v in mats.items()},
             "templates": {k: v.model_dump(mode="json") for k, v in tpls.items()},
+            "certificate_authorities": {k: v.model_dump(mode="json") for k, v in cas.items()},
         }
 
     def _engine_commit_extra_kv(self, state, durable: bool, action: str) -> dict | None:
@@ -447,11 +466,14 @@ class Topology:
         merged_materials: dict[str, RadiusMaterial] = {}
         merged_templates: dict[str, SupplicantTemplate] = {}
         merged_endpoints: dict[str, Endpoint] = {}
+        merged_cas: dict[str, CertificateAuthority] = {}
         for _, cfg in loaded_cfgs:
             for mid, mat in cfg.radius.materials.items():
                 merged_materials.setdefault(mid, copy.deepcopy(mat))
             for tid, tpl in cfg.radius.templates.items():
                 merged_templates.setdefault(tid, copy.deepcopy(tpl))
+            for cid, ca in cfg.radius.certificate_authorities.items():
+                merged_cas.setdefault(cid, copy.deepcopy(ca))
             for eid, ep in cfg.endpoints.items():
                 merged_endpoints.setdefault(eid, copy.deepcopy(ep))
 
@@ -480,6 +502,7 @@ class Topology:
             "endpoints": {k: v.model_dump(mode="json") for k, v in merged_endpoints.items()},
             "materials": {k: v.model_dump(mode="json") for k, v in merged_materials.items()},
             "templates": {k: v.model_dump(mode="json") for k, v in merged_templates.items()},
+            "certificate_authorities": {k: v.model_dump(mode="json") for k, v in merged_cas.items()},
         }
 
         with self.store.transaction():
@@ -532,11 +555,17 @@ class Topology:
             self.materials = {k: RadiusMaterial.model_validate(v) for k, v in raw_catalog.get("materials", {}).items()}
             self.templates = {k: SupplicantTemplate.model_validate(v) for k, v in raw_catalog.get("templates", {}).items()}
             self.endpoints = {k: Endpoint.model_validate(v) for k, v in raw_catalog.get("endpoints", {}).items()}
+            self.certificate_authorities = {
+                k: CertificateAuthority.model_validate(v)
+                for k, v in raw_catalog.get("certificate_authorities", {}).items()
+            }
             for tpl in self.templates.values():
                 _check_catalog_profile(self.materials, tpl.profile)
             for ep in self.endpoints.values():
                 for src in ep.sources:
                     _check_catalog_profile(self.materials, src.supplicant)
+            for ca in self.certificate_authorities.values():
+                _check_catalog_ca(self.materials, ca)
 
             switches = saved.get("switches", [])
             if not isinstance(switches, list):
@@ -554,6 +583,7 @@ class Topology:
                 cfg.endpoints = copy.deepcopy(self.endpoints)
                 cfg.radius.materials = copy.deepcopy(self.materials)
                 cfg.radius.templates = copy.deepcopy(self.templates)
+                cfg.radius.certificate_authorities = copy.deepcopy(self.certificate_authorities)
                 cfg.attachments = {eid: pid for eid, pid in cfg.attachments.items()
                                    if eid in self.endpoints and pid in cfg.ports}
                 eng = Engine(cfg, scoped)
@@ -614,6 +644,7 @@ class Topology:
             self.endpoints = copy.deepcopy(cfg.endpoints)
             self.materials = copy.deepcopy(cfg.radius.materials)
             self.templates = copy.deepcopy(cfg.radius.templates)
+            self.certificate_authorities = copy.deepcopy(cfg.radius.certificate_authorities)
             sid = "sw-1"
             scoped = self.store.scoped(sid)
             eng = Engine(cfg, scoped)
@@ -879,6 +910,7 @@ class Topology:
             "endpoints": {k: v.model_dump(mode="json") for k, v in self.endpoints.items()},
             "materials": {k: v.model_dump(mode="json") for k, v in self.materials.items()},
             "templates": {k: v.model_dump(mode="json") for k, v in self.templates.items()},
+            "certificate_authorities": {k: v.model_dump(mode="json") for k, v in self.certificate_authorities.items()},
             "changed_endpoints": list(changed_endpoints),
             "restart_supplicant": list(restart_supplicant) if restart_supplicant else None,
             "event": event,
@@ -929,6 +961,7 @@ class Topology:
         endpoints = copy.deepcopy(self.endpoints)
         materials = copy.deepcopy(self.materials)
         templates = copy.deepcopy(self.templates)
+        cas = copy.deepcopy(self.certificate_authorities)
         changed_endpoints: list[str] = []
         restart_supplicant = None
         event_info: dict | None = None
@@ -1092,18 +1125,28 @@ class Topology:
             require(previous.kind == "client", "Only client certificates or pending CSRs can import a signed certificate", 422)
             require(bool(previous.private_key), "No stored private key for this record", 422)
             try:
+                key_spki = private_key_spki(previous.private_key, previous.key_password)
+            except Exception:
+                require(False, "Stored private key could not be loaded", 422)
+            try:
                 normalized_pem, certs = parse_signed_certificate_bundle(
                     certificate=payload.get("certificate"),
                     certificate_der=payload.get("certificate_der"),
+                    expected_public_key_spki=key_spki,
                 )
             except ValueError as exc:
                 require(False, str(exc), 422)
-            try:
-                matched = verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password)
-            except Exception:
-                require(False, "Stored private key could not be loaded", 422)
+            matched = verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password)
             require(matched, "Certificate public key does not match the stored private key", 422)
-            record = RadiusMaterial.model_validate({**previous.model_dump(), "certificate": normalized_pem, "csr": None})
+            record = RadiusMaterial.model_validate({
+                **previous.model_dump(),
+                "certificate": normalized_pem,
+                "csr": None,
+                "enrollment_ca_id": None,
+                "enrollment_request_id": None,
+                "enrollment_template": None,
+                "enrollment_status": None,
+            })
             materials[record.id] = record
             changed_endpoints = [
                 eid for eid, ep in endpoints.items()
@@ -1124,6 +1167,277 @@ class Topology:
                 "endpoint_id": record.endpoint_id,
             }
 
+        elif action == "radius-material-enroll-csr":
+            outcome = payload.get("outcome")
+            require(outcome in ("issued", "pending_approval"), "Invalid enrollment outcome", 422)
+            existing_id = payload.get("id")
+            if existing_id is not None:
+                previous = get_item(materials, existing_id)
+                require(previous.kind == "client" and bool(previous.private_key), "Only pending client CSRs can be enrolled", 422)
+                require(bool(previous.csr) and not previous.certificate, "Certificate is already installed for this record", 422)
+                if outcome == "issued":
+                    try:
+                        key_spki = private_key_spki(previous.private_key, previous.key_password)
+                    except Exception:
+                        require(False, "Stored private key could not be loaded", 422)
+                    try:
+                        normalized_pem, certs = parse_signed_certificate_bundle(
+                            certificate=payload.get("certificate"),
+                            expected_public_key_spki=key_spki,
+                        )
+                    except ValueError as exc:
+                        require(False, str(exc), 422)
+                    require(
+                        verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password),
+                        "Certificate public key does not match the stored private key",
+                        422,
+                    )
+                    record = RadiusMaterial.model_validate({
+                        **previous.model_dump(),
+                        "certificate": normalized_pem,
+                        "csr": None,
+                        "enrollment_ca_id": None,
+                        "enrollment_request_id": None,
+                        "enrollment_template": None,
+                        "enrollment_status": None,
+                    })
+                    materials[record.id] = record
+                    changed_endpoints = [
+                        eid for eid, ep in endpoints.items()
+                        if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id) for src in ep.sources)
+                    ]
+                    ep_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in endpoints else {}
+                    event_info = {
+                        "kind": action,
+                        "details": {"resource_id": record.id, "resource_label": event_resource_label(record), "enrollment_status": "issued", **ep_extra},
+                    }
+                    action_result = {
+                        "id": record.id,
+                        "label": record.label,
+                        "kind": record.kind,
+                        "status": "ready",
+                        "enrollment_status": "issued",
+                        "request_id": payload.get("request_id"),
+                        "subject": certs[0].subject.rfc4514_string(),
+                        "chain_length": len(certs),
+                        "endpoint_id": record.endpoint_id,
+                    }
+                else:
+                    record = RadiusMaterial.model_validate({
+                        **previous.model_dump(),
+                        "enrollment_ca_id": payload.get("enrollment_ca_id"),
+                        "enrollment_request_id": payload.get("enrollment_request_id"),
+                        "enrollment_template": payload.get("enrollment_template"),
+                        "enrollment_status": "pending_approval",
+                    })
+                    materials[record.id] = record
+                    ep_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in endpoints else {}
+                    event_info = {
+                        "kind": action,
+                        "details": {
+                            "resource_id": record.id,
+                            "resource_label": event_resource_label(record),
+                            "enrollment_status": "pending_approval",
+                            "request_id": record.enrollment_request_id,
+                            **ep_extra,
+                        },
+                    }
+                    action_result = {
+                        "id": record.id,
+                        "label": record.label,
+                        "kind": record.kind,
+                        "status": "pending_csr",
+                        "enrollment_status": "pending_approval",
+                        "enrollment_ca_id": record.enrollment_ca_id,
+                        "enrollment_request_id": record.enrollment_request_id,
+                        "enrollment_template": record.enrollment_template,
+                        "csr": record.csr,
+                        "subject": record.csr_subject,
+                        "csr_subject": record.csr_subject,
+                        "key_type": record.key_type,
+                        "endpoint_id": record.endpoint_id,
+                    }
+            else:
+                if outcome == "issued":
+                    try:
+                        key_spki = private_key_spki(payload["private_key"])
+                        normalized_pem, certs = parse_signed_certificate_bundle(
+                            certificate=payload.get("certificate"),
+                            expected_public_key_spki=key_spki,
+                        )
+                    except (KeyError, ValueError) as exc:
+                        require(False, str(exc), 422)
+                    require(
+                        verify_certificate_matches_key(certs[0], payload["private_key"]),
+                        "Certificate public key does not match the generated private key",
+                        422,
+                    )
+                    record = RadiusMaterial.model_validate({
+                        "label": payload["label"],
+                        "kind": "client",
+                        "certificate": normalized_pem,
+                        "private_key": payload["private_key"],
+                        "csr": None,
+                        "csr_subject": payload.get("csr_subject"),
+                        "key_type": payload.get("key_type"),
+                        "endpoint_id": payload.get("endpoint_id"),
+                    })
+                    materials[record.id] = record
+                    require(len(materials) <= LAB_MATERIAL_LIMIT, "At most 128 RADIUS materials", 422)
+                    ep_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in endpoints else {}
+                    event_info = {
+                        "kind": action,
+                        "details": {"resource_id": record.id, "resource_label": event_resource_label(record), "enrollment_status": "issued", **ep_extra},
+                    }
+                    action_result = {
+                        "id": record.id,
+                        "label": record.label,
+                        "kind": record.kind,
+                        "status": "ready",
+                        "enrollment_status": "issued",
+                        "request_id": payload.get("request_id"),
+                        "subject": certs[0].subject.rfc4514_string(),
+                        "chain_length": len(certs),
+                        "key_type": record.key_type,
+                        "endpoint_id": record.endpoint_id,
+                    }
+                else:
+                    record = RadiusMaterial.model_validate({
+                        "label": payload["label"],
+                        "kind": "client",
+                        "certificate": None,
+                        "private_key": payload["private_key"],
+                        "csr": payload["csr"],
+                        "csr_subject": payload.get("csr_subject"),
+                        "key_type": payload.get("key_type"),
+                        "endpoint_id": payload.get("endpoint_id"),
+                        "enrollment_ca_id": payload.get("enrollment_ca_id"),
+                        "enrollment_request_id": payload.get("enrollment_request_id"),
+                        "enrollment_template": payload.get("enrollment_template"),
+                        "enrollment_status": "pending_approval",
+                    })
+                    materials[record.id] = record
+                    require(len(materials) <= LAB_MATERIAL_LIMIT, "At most 128 RADIUS materials", 422)
+                    ep_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in endpoints else {}
+                    event_info = {
+                        "kind": action,
+                        "details": {
+                            "resource_id": record.id,
+                            "resource_label": event_resource_label(record),
+                            "enrollment_status": "pending_approval",
+                            "request_id": record.enrollment_request_id,
+                            **ep_extra,
+                        },
+                    }
+                    action_result = {
+                        "id": record.id,
+                        "label": record.label,
+                        "kind": record.kind,
+                        "status": "pending_csr",
+                        "enrollment_status": "pending_approval",
+                        "enrollment_ca_id": record.enrollment_ca_id,
+                        "enrollment_request_id": record.enrollment_request_id,
+                        "enrollment_template": record.enrollment_template,
+                        "csr": record.csr,
+                        "subject": record.csr_subject,
+                        "csr_subject": record.csr_subject,
+                        "key_type": record.key_type,
+                        "endpoint_id": record.endpoint_id,
+                    }
+
+        elif action == "radius-material-check-enrollment":
+            previous = get_item(materials, payload["id"])
+            require(previous.kind == "client" and bool(previous.private_key), "No stored private key for this record", 422)
+            require(bool(previous.csr) and not previous.certificate, "Certificate is already installed for this record", 422)
+            try:
+                key_spki = private_key_spki(previous.private_key, previous.key_password)
+            except Exception:
+                require(False, "Stored private key could not be loaded", 422)
+            try:
+                normalized_pem, certs = parse_signed_certificate_bundle(
+                    certificate=payload.get("certificate"),
+                    expected_public_key_spki=key_spki,
+                )
+            except ValueError as exc:
+                require(False, str(exc), 422)
+            require(
+                verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password),
+                "Certificate public key does not match the stored private key",
+                422,
+            )
+            record = RadiusMaterial.model_validate({
+                **previous.model_dump(),
+                "certificate": normalized_pem,
+                "csr": None,
+                "enrollment_ca_id": None,
+                "enrollment_request_id": None,
+                "enrollment_template": None,
+                "enrollment_status": None,
+            })
+            materials[record.id] = record
+            changed_endpoints = [
+                eid for eid, ep in endpoints.items()
+                if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id) for src in ep.sources)
+            ]
+            ep_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in endpoints else {}
+            event_info = {
+                "kind": action,
+                "details": {"resource_id": record.id, "resource_label": event_resource_label(record), **ep_extra},
+            }
+            action_result = {
+                "id": record.id,
+                "label": record.label,
+                "kind": record.kind,
+                "status": "ready",
+                "enrollment_status": "issued",
+                "request_id": payload.get("request_id"),
+                "subject": certs[0].subject.rfc4514_string(),
+                "chain_length": len(certs),
+                "endpoint_id": record.endpoint_id,
+            }
+
+        elif action == "ca-save":
+            fields = dict(payload)
+            clear_password = bool(fields.pop("clear_password", False))
+            previous = cas.get(fields.get("id"))
+            if previous is not None:
+                if clear_password:
+                    fields["password"] = None
+                elif "password" not in fields or fields["password"] in (None, ""):
+                    fields["password"] = previous.password
+            else:
+                if clear_password or fields.get("password") in (None, ""):
+                    fields["password"] = None
+            record = CertificateAuthority.model_validate({**(previous.model_dump() if previous else {}), **fields})
+            cas[record.id] = record
+            if len(cas) > LAB_CA_LIMIT:
+                configuration_error(f"At most {LAB_CA_LIMIT} certificate authorities")
+            _check_catalog_ca(materials, record)
+            event_info = {
+                "kind": action,
+                "details": {"resource_id": record.id, "resource_label": event_resource_label(record)},
+            }
+            action_result = {
+                "id": record.id,
+                "ca": Engine._redact_ca(record.model_dump(mode="json")),
+            }
+
+        elif action == "ca-delete":
+            cid = payload["id"]
+            previous = get_item(cas, cid)
+            del cas[cid]
+            for mid, mat in list(materials.items()):
+                if mat.enrollment_ca_id == cid:
+                    materials[mid] = RadiusMaterial.model_validate({
+                        **mat.model_dump(),
+                        "enrollment_ca_id": None,
+                    })
+            event_info = {
+                "kind": action,
+                "details": {"resource_id": cid, "resource_label": event_resource_label(previous)},
+            }
+            action_result = {}
+
         elif action == "radius-material-save":
             fields = dict(payload)
             previous = materials.get(fields.get("id"))
@@ -1133,12 +1447,16 @@ class Topology:
                         fields.pop(name)
                 if fields.get("certificate") and "csr" not in fields:
                     fields["csr"] = None
+                    fields["enrollment_ca_id"] = None
+                    fields["enrollment_request_id"] = None
+                    fields["enrollment_template"] = None
+                    fields["enrollment_status"] = None
             record = RadiusMaterial.model_validate({**(previous.model_dump() if previous else {}), **fields})
             materials[record.id] = record
             if len(materials) > LAB_MATERIAL_LIMIT:
                 configuration_error("At most 128 RADIUS materials")
             if previous is not None and (previous.kind != record.kind or bool(previous.certificate) != bool(record.certificate)):
-                _check_catalog_material_dependents(materials, templates, endpoints, record.id)
+                _check_catalog_material_dependents(materials, templates, endpoints, record.id, cas)
             changed_endpoints = [
                 eid for eid, ep in endpoints.items()
                 if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id) for src in ep.sources)
@@ -1153,7 +1471,7 @@ class Topology:
             mid = payload["id"]
             previous = get_item(materials, mid)
             del materials[mid]
-            _check_catalog_material_dependents(materials, templates, endpoints, mid)
+            _check_catalog_material_dependents(materials, templates, endpoints, mid, cas)
             event_info = {
                 "kind": action,
                 "details": {"resource_id": mid, "resource_label": event_resource_label(previous)},
@@ -1204,7 +1522,15 @@ class Topology:
             idem = dict(list(idem.items())[-256:])
 
         with self.store.transaction():
-            self.store.put("lab_catalog", self._catalog_kv(endpoints=endpoints, materials=materials, templates=templates))
+            self.store.put(
+                "lab_catalog",
+                self._catalog_kv(
+                    endpoints=endpoints,
+                    materials=materials,
+                    templates=templates,
+                    certificate_authorities=cas,
+                ),
+            )
             self.store.put("topology", self._topology_kv(revision=next_rev, configuration_revision=next_cfg_rev))
             if key:
                 self.store.put("lab_idempotency", idem)
@@ -1212,6 +1538,7 @@ class Topology:
         self.endpoints = endpoints
         self.materials = materials
         self.templates = templates
+        self.certificate_authorities = cas
         self.revision = next_rev
         self.configuration_revision = next_cfg_rev
         self.idempotency = idem
@@ -1388,6 +1715,7 @@ class Topology:
         cfg.endpoints = copy.deepcopy(self.endpoints)
         cfg.radius.materials = copy.deepcopy(self.materials)
         cfg.radius.templates = copy.deepcopy(self.templates)
+        cfg.radius.certificate_authorities = copy.deepcopy(self.certificate_authorities)
         cfg.switch.name = payload.get("name") or self._next_switch_name()
         cfg.switch.base_mac = payload.get("base_mac") or self._next_base_mac(port_count)
         if "description" in payload and payload["description"] is not None:
@@ -1824,6 +2152,12 @@ class Topology:
             "data": {tid: Engine._redact_template(t.model_dump(mode="json")) for tid, t in self.templates.items()},
         }
 
+    def certificate_authorities_snapshot(self) -> dict:
+        return {
+            "revision": self.revision,
+            "data": {cid: Engine._redact_ca(ca.model_dump(mode="json")) for cid, ca in self.certificate_authorities.items()},
+        }
+
     def topology_snapshot(self, *, background_error: str | None = None) -> dict:
         op_up, stp_state, roots = compute_stp(self.engines, self.links, down_switches=self._powered_off_switches())
         switches = []
@@ -1899,6 +2233,7 @@ class Topology:
             "radius": {
                 "materials": {mid: Engine._redact_material(m.model_dump(mode="json")) for mid, m in self.materials.items()},
                 "templates": {tid: Engine._redact_template(t.model_dump(mode="json")) for tid, t in self.templates.items()},
+                "certificate_authorities": {cid: Engine._redact_ca(ca.model_dump(mode="json")) for cid, ca in self.certificate_authorities.items()},
             },
             "paused": self.paused,
             "simulation_ms": self.sim_ms,
@@ -2755,6 +3090,7 @@ class Topology:
 
         shared_materials = {k: v.model_dump(mode="json") for k, v in self.materials.items()}
         shared_templates = {k: v.model_dump(mode="json") for k, v in self.templates.items()}
+        shared_cas = {k: v.model_dump(mode="json") for k, v in self.certificate_authorities.items()}
         saved_supplicants = {
             (eid, src.id): src.supplicant.model_dump(mode="json")
             for eid, ep in self.endpoints.items()
@@ -2833,6 +3169,7 @@ class Topology:
 
             base_cfg["radius"]["materials"] = copy.deepcopy(shared_materials)
             base_cfg["radius"]["templates"] = copy.deepcopy(shared_templates)
+            base_cfg["radius"]["certificate_authorities"] = copy.deepcopy(shared_cas)
 
             for pid, pfields in imported["ports"].items():
                 require(isinstance(pfields, dict) and "authentication" not in pfields,
