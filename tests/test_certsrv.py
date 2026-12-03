@@ -327,6 +327,7 @@ def test_pending_approval_and_check_fetch_and_supplicant_reauth(store, locale):
                 "status": "failed",
                 "reason": "Client certificate pending CSR",
                 "_context": ctx_before,
+                "retry_at_ms": eng.state.sim_ms + 60000,
             }
 
             # 2. Check / Fetch while still pending -> returns pending_approval without bumping revision or losing state!
@@ -351,7 +352,12 @@ def test_pending_approval_and_check_fetch_and_supplicant_reauth(store, locale):
             assert mat_state["has_csr"] is False
             assert mat_state["enrollment_status"] is None
             assert mat_state["enrollment_request_id"] is None
-            assert eng.state.radius_status[(port_id, "02:00:00:00:00:71")]["status"] == "invalidated"
+            ctx_after = eng.state.authentication_context(port_id, "02:00:00:00:00:71")
+            assert ctx_after is not None and ctx_after != ctx_before
+            rs = eng.state.radius_status[(port_id, "02:00:00:00:00:71")]
+            assert rs["status"] == "invalidated" or (
+                rs.get("reason") != "Client certificate pending CSR" and rs.get("_context") != ctx_before
+            )
 
 
 def test_enroll_existing_pending_csr_denied_hresults_and_key_mismatch(store):

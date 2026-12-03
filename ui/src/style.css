@@ -459,7 +459,11 @@ input.toggle-switch:disabled{opacity:.5;cursor:not-allowed}
 .ca-tls-warning .ui-icon{flex-shrink:0;margin-top:1px;color:#b27a18}
 .ca-draft-test-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0 8px}
 .ca-test-box{border:1px solid #dfe8d3;background:#f8faf5;border-radius:7px;padding:12px 14px;margin-top:10px}
+.ca-test-box.ca-test-pending{border-color:#e6cfa0;background:#fdf7e7;color:#6e4b11}
+.ca-test-box.ca-test-pending .ui-icon{color:#b27a18}
 .ca-test-box.ca-test-error{border-color:#e5c2b9;background:#fdf4f2;color:#7d3327}
+.ca-tpl-slot{display:contents}
+.ca-tpl-slot[hidden]{display:none}
 .ca-test-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}
 .ca-progress{margin:0;font-size:12px;color:#4f6343}
 .ca-err-msg{display:flex;align-items:flex-start;gap:8px;margin:0;font-size:12px;line-height:1.45}
