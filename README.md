@@ -2,7 +2,11 @@
 
 An SNMP switch simulator with a web UI for single-switch and multi-switch topologies, VLANs, MAC learning, and RADIUS port access. It simulates switch management state without forwarding Ethernet frames.
 
-![Switch overview with eight ports and selected-port link, VLAN, and endpoint details](docs/screenshots/overview.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/overview-light.png">
+  <img alt="Switch overview with eight ports and selected-port link, VLAN, and endpoint details" src="docs/screenshots/overview-dark.png">
+</picture>
 
 ## Quick start
 
