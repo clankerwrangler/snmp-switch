@@ -86,7 +86,7 @@ module.exports = async function managementChecks({page,browser,fixtureURL,passwo
     const viewerAuth=await status(viewer);
     assert.equal(viewerAuth.provider,'local-viewer');
     assert.deepEqual([...viewerAuth.permissions].sort(),['scenario:export','state:read']);
-    const readOnlyActions=new Set(['nav','select-port','event-port','event-client','event-endpoint','event-latest','event-next','event-previous','export','logout']);
+    const readOnlyActions=new Set(['nav','select-port','event-port','event-client','event-endpoint','event-latest','event-next','event-previous','export','logout','toggle-theme']);
     const beforeBrowsing=uiWrites.length;
     for(const destination of ['overview','endpoints','vlans','fdb','events','snmp','radius','settings']) {
       const nav=viewer.locator(`nav [data-id=${destination}]`);

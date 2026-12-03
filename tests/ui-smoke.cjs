@@ -315,7 +315,7 @@ const path = require('node:path');
   // The same custom-duration dialog retains bounds, captured revision and error feedback.
   await page.getByRole('button',{name:'Advance simulation',exact:true}).click();
   assert.equal(await isOpen(),false);
-  const durationInput=page.getByLabel('Duration (milliseconds)',{exact:true});
+  const durationInput=page.getByLabel('Duration (ms)',{exact:true});
   assert.equal(await durationInput.getAttribute('min'),'1');assert.equal(await durationInput.getAttribute('max'),'86400000');
   for(const invalid of ['0','86400001']){
     await durationInput.fill(invalid);assert.equal(await durationInput.evaluate(el=>el.checkValidity()),false);
@@ -893,20 +893,20 @@ const path = require('node:path');
     await page.locator('dialog').waitFor({state:'hidden'});
     return payload;
   };
-  const ulabel='Untagged VLANs',flabel='Forbidden VLANs';
+  const ulabel='Untagged',flabel='Forbidden';
   const endpointData=(await state()).endpoints;
   await openPort();
   // Familiar labels must still submit the original attachment/authentication enums.
   for(const [name,expected] of [
     ['mode',[['direct','Direct · one endpoint'],['shared','Shared · explicit partner']]],
-    ['auth_control',[['force-authorized','Force authorized'],['auto','Auto (authentication required)'],['force-unauthorized','Force unauthorized']]],
-    ['auth_method',[['dot1x','802.1X only'],['mab','MAB only'],['dot1x-mab','802.1X with MAB fallback']]],
-    ['auth_host_mode',[['single-host','Single-host'],['multi-auth','Multi-auth (per-MAC)'],['multi-host','Multi-host (shared)']]]]){
+    ['auth_control',[['force-authorized','Force authorized'],['auto','Auto'],['force-unauthorized','Force unauthorized']]],
+    ['auth_method',[['dot1x','802.1X'],['mab','MAB'],['dot1x-mab','802.1X + MAB']]],
+    ['auth_host_mode',[['single-host','Single-host'],['multi-auth','Multi-auth'],['multi-host','Multi-host']]]]){
     assert.deepEqual(await page.locator(`dialog [name=${name}] option`).evaluateAll(options=>options.map(o=>[o.value,o.textContent])),expected);
   }
   assert.equal(await page.getByLabel('MAB fallback after RADIUS Access-Reject',{exact:true}).getAttribute('name'),'auth_reject');
   assert.equal(await page.getByLabel('Enable port',{exact:true}).getAttribute('name'),'admin_up');
-  await page.getByLabel('Allowed VLANs',{exact:true}).fill('1, 10, 20');
+  await page.getByLabel('Allowed',{exact:true}).fill('1, 10, 20');
   await page.getByLabel(ulabel).fill('1, 20');
   await page.getByLabel(flabel).fill('30');
   assert.deepEqual((await savePort()).untagged,[1,20]);
@@ -916,18 +916,18 @@ const path = require('node:path');
   assert.equal('untagged' in await savePort(),false);
   assert.deepEqual((await state()).ports[sharedPort].untagged,[1,20]);
   await openPort();
-  await page.getByLabel('Port VLAN ID (PVID)').selectOption('10');
+  await page.getByRole('combobox',{name:'PVID',exact:true}).selectOption('10');
   assert.equal(await page.getByLabel(ulabel).inputValue(),'10, 20');
   assert.equal('untagged' in await savePort(),false);
   assert.deepEqual((await state()).ports[sharedPort].untagged,[10,20]);
   await openPort();
   await page.getByLabel(ulabel).fill('');
-  await page.getByLabel('Port VLAN ID (PVID)').selectOption('20');
+  await page.getByRole('combobox',{name:'PVID',exact:true}).selectOption('20');
   assert.equal(await page.getByLabel(ulabel).inputValue(),'');
-  await page.getByLabel('Port VLAN ID (PVID)').selectOption('10');
+  await page.getByRole('combobox',{name:'PVID',exact:true}).selectOption('10');
   assert.deepEqual((await savePort()).untagged,[]);
   await openPort();
-  await page.getByLabel('Port VLAN ID (PVID)').selectOption('20');
+  await page.getByRole('combobox',{name:'PVID',exact:true}).selectOption('20');
   assert.equal(await page.getByLabel(ulabel).inputValue(),'20');
   assert.equal('untagged' in await savePort(),false);
   snapshot=await state();
@@ -941,10 +941,10 @@ const path = require('node:path');
   await page.locator('.form-error').filter({hasText:'forbidden VLANs cannot be admitted'}).waitFor();
   assert.deepEqual((await state()).ports[sharedPort],snapshot.ports[sharedPort]);
   await page.getByRole('button',{name:'Cancel',exact:true}).click();
-  await detail.getByText('Untagged VLANs',{exact:true}).waitFor();
-  await detail.getByText('Forbidden VLANs',{exact:true}).waitFor();
+  await detail.getByText('Untagged',{exact:true}).waitFor();
+  await detail.getByText('Forbidden',{exact:true}).waitFor();
   await page.locator('nav button[data-id=vlans]').click();
-  await page.getByRole('columnheader',{name:'Forbidden ports',exact:true}).waitFor();
+  await page.getByRole('columnheader',{name:'Forbidden',exact:true}).waitFor();
   const vlan20=page.locator('tbody tr').filter({has:page.locator('td:first-child .pill',{hasText:/^20$/})});
   assert.ok((await vlan20.locator('td').nth(4).textContent()).split(', ').includes(String(snapshot.ports[sharedPort].bridge_port)));
   await page.locator('nav button[data-id=snmp]').click();
@@ -1118,8 +1118,8 @@ const path = require('node:path');
   await radiusCard.locator('.setting-row').filter({hasText:'Browser collector'}).getByRole('button',{name:'Edit',exact:true}).click();assert.equal(await page.getByLabel('Shared secret',{exact:true}).inputValue(),'');await saveRadius();
   for(const [mode,interval] of [['local',120],['off',0],['server',null]]){
     await radiusCard.locator('#radius-accounting > .card-head button[data-action=accounting-settings]').click();await page.locator('dialog [name=interim_mode]').selectOption(mode);
-    await page.getByLabel('Local interim interval (simulation seconds)',{exact:true}).fill('120');
-    await page.getByLabel('RADIUS response timeout (real seconds)',{exact:true}).fill('4');await page.getByLabel('Attempts per server',{exact:true}).fill('2');await page.getByLabel('Retry backoff base (real seconds)',{exact:true}).fill('0');await saveRadius();
+    await page.getByLabel('Local interim (sim s)',{exact:true}).fill('120');
+    await page.getByLabel('Response timeout (s)',{exact:true}).fill('4');await page.getByLabel('Attempts per server',{exact:true}).fill('2');await page.getByLabel('Retry backoff (s)',{exact:true}).fill('0');await saveRadius();
     radiusState=await state();assert.equal(radiusState.radius.accounting.interim_seconds,interval);assert.equal(radiusState.radius.accounting.response_timeout_seconds,4);assert.equal(radiusState.radius.accounting.attempts,2);assert.equal(radiusState.radius.accounting.retry_backoff_seconds,0);
     assert.equal(radiusState.radius.accounting.enabled,false);assert.equal(radiusState.radius.response_timeout_seconds,3);assert.equal(radiusState.radius.attempts,3);
   }
@@ -1161,8 +1161,8 @@ const path = require('node:path');
   try{
     await page.reload();await page.locator(`button[data-action=select-port][data-id="${sharedPort}"]`).click();
     assert.equal(await page.locator('.port-detail').count(),1);
-    for(const heading of ['Link','Configured VLANs','Attached endpoints','Port access'])await detail.getByRole('heading',{name:new RegExp('^'+heading)}).waitFor();
-    for(const label of ['Admin / carrier','Mode','Shared link partner','Forced link fault','Port VLAN ID (PVID)','Allowed VLANs (configured)','Untagged VLANs','Forbidden VLANs'])await detail.getByText(label,{exact:true}).waitFor();
+    for(const heading of ['Link','VLANs','Attached endpoints','Port access'])await detail.getByRole('heading',{name:new RegExp('^'+heading)}).waitFor();
+    for(const label of ['Admin / carrier','Mode','Shared link partner','Forced link fault','PVID','Allowed','Untagged','Forbidden'])await detail.getByText(label,{exact:true}).waitFor();
     await detail.getByRole('button',{name:'Configure port',exact:true}).waitFor();await detail.getByRole('button',{name:'Attach endpoint',exact:true}).waitFor();
     await detail.getByRole('button',{name:'Reauthenticate',exact:true}).waitFor();await detail.getByRole('button',{name:'Restart authentication',exact:true}).waitFor();
     assert.ok((await detail.locator('.port-meta').textContent()).includes('ifIndex '+(await state()).ports[sharedPort].if_index));
@@ -1193,7 +1193,7 @@ const path = require('node:path');
     assert.match((await effectiveVlan.innerText()).trim(),/^20\s*RADIUS-assigned$/);
     await authorizedRow.getByText('Session timeout at 00:01:00 (simulation time) · Idle timeout at 00:00:30 (simulation time)',{exact:true}).waitFor();
     await detail.locator('.access-policy').getByText('Multi-auth',{exact:true}).waitFor();
-    await detail.locator('.access-policy').getByText('Auto (authentication required)',{exact:true}).waitFor();
+    await detail.locator('.access-policy').getByText('Auto',{exact:true}).waitFor();
     const recentMove=page.locator('.overview-columns .event-list [data-event-id="900013"]');
     await recentMove.locator('summary').click();
     assert.equal(await recentMove.locator('dt').filter({hasText:/^Previous port ID$/}).locator('..').locator('dd').textContent(),'77');
@@ -1388,7 +1388,7 @@ const path = require('node:path');
   const portsURL=new URL('/api/v1/ports',fixtureURL).href;
   await page.getByRole('button',{name:'Add port',exact:true}).click();
   await page.getByLabel('Name',{exact:true}).fill('Browser added port');
-  await page.getByLabel('Speed (bits/s)',{exact:true}).fill('2500000000');await page.getByLabel('MTU',{exact:true}).fill('9000');
+  await page.getByLabel('Speed (bps)',{exact:true}).fill('2500000000');await page.getByLabel('MTU',{exact:true}).fill('9000');
   const addResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/ports'&&r.request().method()==='POST');
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();
   const addedResponse=await addResponse;assert.equal(addedResponse.status(),200);
@@ -1454,7 +1454,7 @@ const path = require('node:path');
   assert.equal(await page.locator('dialog').getByRole('button',{name:'Connect endpoint',exact:true}).isEnabled(),false);
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();
   assert.equal(await page.getByLabel('Name',{exact:true}).inputValue(),'');
-  assert.equal(await page.getByLabel('Speed (bits/s)',{exact:true}).inputValue(),'1000000000');assert.equal(await page.getByLabel('MTU',{exact:true}).inputValue(),'1500');
+  assert.equal(await page.getByLabel('Speed (bps)',{exact:true}).inputValue(),'1000000000');assert.equal(await page.getByLabel('MTU',{exact:true}).inputValue(),'1500');
   const restoreResponse=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/ports'&&r.request().method()==='POST');
   await page.locator('dialog').getByRole('button',{name:'Add port',exact:true}).click();assert.equal((await restoreResponse).status(),200);
   const restoredID=(await (await restoreResponse).json()).id;

@@ -160,7 +160,7 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.equal(await dialog.locator('[name=csr_profile]').inputValue(), 'machine');
   assert.equal(await dialog.locator('[name=csr_domain]').inputValue(), '');
   assert.equal(await dialog.getByLabel('Label', {exact: true}).inputValue(), 'workstation-01');
-  assert.equal(await dialog.getByLabel('Common Name (CN)', {exact: true}).inputValue(), 'workstation-01');
+  assert.equal(await dialog.getByLabel('Common Name', {exact: true}).inputValue(), 'workstation-01');
   assert.equal(await dialog.getByLabel('DNS SANs', {exact: true}).inputValue(), 'workstation-01');
   assert.equal(await dialog.getByLabel('UPN', {exact: true}).inputValue(), '');
   assert.equal(await dialog.getByLabel('Email SAN', {exact: true}).inputValue(), '');
@@ -169,19 +169,19 @@ module.exports = async function csrChecks({page, screenshot}) {
 
   // Typing Domain updates CN and DNS SANs while keeping Label as the endpoint Display name.
   await dialog.locator('[name=csr_domain]').fill('corp.example');
-  assert.equal(await dialog.getByLabel('Common Name (CN)', {exact: true}).inputValue(), 'workstation-01.corp.example');
+  assert.equal(await dialog.getByLabel('Common Name', {exact: true}).inputValue(), 'workstation-01.corp.example');
   assert.equal(await dialog.getByLabel('DNS SANs', {exact: true}).inputValue(), 'workstation-01.corp.example');
   assert.equal(await dialog.getByLabel('Label', {exact: true}).inputValue(), 'workstation-01');
 
   // Editing the domain directly in DNS SANs cross-syncs Domain and CN!
   await dialog.getByLabel('DNS SANs', {exact: true}).fill('workstation-01.lab.example');
   assert.equal(await dialog.locator('[name=csr_domain]').inputValue(), 'lab.example');
-  assert.equal(await dialog.getByLabel('Common Name (CN)', {exact: true}).inputValue(), 'workstation-01.lab.example');
+  assert.equal(await dialog.getByLabel('Common Name', {exact: true}).inputValue(), 'workstation-01.lab.example');
 
   await dialog.locator('[name=key_type]').selectOption('ec256');
   await dialog.locator('.csr-subject-drawer summary').click();
-  await dialog.getByLabel('Organization (O)', {exact: true}).fill('Lab');
-  await dialog.getByLabel('Country (C)', {exact: true}).fill('DE');
+  await dialog.getByLabel('Organization', {exact: true}).fill('Lab');
+  await dialog.getByLabel('Country', {exact: true}).fill('DE');
   await dialog.getByRole('button', {name: 'Generate CSR', exact: true}).click();
 
   // Verify CSR ready view, remembered domain in localStorage, Copy CSR, and Download .csr.
@@ -309,7 +309,7 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.equal(await dialog.locator('[name=csr_profile]').inputValue(), 'user');
   assert.equal(await dialog.locator('[name=csr_domain]').inputValue(), 'ad.example');
   assert.equal(await dialog.getByLabel('Label', {exact: true}).inputValue(), 'alice@ad.example');
-  assert.equal(await dialog.getByLabel('Common Name (CN)', {exact: true}).inputValue(), 'alice');
+  assert.equal(await dialog.getByLabel('Common Name', {exact: true}).inputValue(), 'alice');
   assert.equal(await dialog.getByLabel('UPN', {exact: true}).inputValue(), 'alice@ad.example');
   assert.equal(await dialog.getByLabel('Email SAN', {exact: true}).inputValue(), 'alice@ad.example');
   assert.equal(await dialog.getByLabel('DNS SANs', {exact: true}).inputValue(), '');
@@ -381,7 +381,7 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.equal(await dialog.locator('[name=csr_profile]').inputValue(), 'machine');
   assert.equal(await dialog.locator('[name=csr_domain]').inputValue(), 'corp.example');
   assert.equal(await dialog.getByLabel('Label', {exact: true}).inputValue(), 'workstation-02');
-  assert.equal(await dialog.getByLabel('Common Name (CN)', {exact: true}).inputValue(), 'workstation-02.corp.example');
+  assert.equal(await dialog.getByLabel('Common Name', {exact: true}).inputValue(), 'workstation-02.corp.example');
   assert.equal(await dialog.getByLabel('DNS SANs', {exact: true}).inputValue(), 'workstation-02.corp.example');
   await dialog.locator('.dialog-head .close').click();
   await dialog.getByRole('heading', {name: /Supplicant profiles/}).waitFor();
@@ -408,7 +408,7 @@ module.exports = async function csrChecks({page, screenshot}) {
   await assertDialogHeadingClearsClose('mobile-generate-csr');
   await dialog.locator('[name=csr_profile]').selectOption('custom');
   await dialog.getByLabel('Label', {exact: true}).fill('workstation-mobile-long-label');
-  await dialog.getByLabel('Common Name (CN)', {exact: true}).fill('workstation-mobile-long-label');
+  await dialog.getByLabel('Common Name', {exact: true}).fill('workstation-mobile-long-label');
   await dialog.locator('[name=key_type]').selectOption('ec256');
   await dialog.getByRole('button', {name: 'Generate CSR', exact: true}).click();
   await dialog.getByRole('heading', {name: 'CSR ready · workstation-mobile-long-label', exact: true}).waitFor();
@@ -453,7 +453,7 @@ module.exports = async function csrChecks({page, screenshot}) {
     await dialog.getByRole('heading', {name: 'Generate CSR', exact: true}).waitFor();
     await dialog.locator('[name=csr_profile]').selectOption('custom');
     await dialog.getByLabel('Label', {exact: true}).fill('zero-sw-client');
-    await dialog.getByLabel('Common Name (CN)', {exact: true}).fill('zero-sw-client.lab.example');
+    await dialog.getByLabel('Common Name', {exact: true}).fill('zero-sw-client.lab.example');
     await dialog.locator('[name=key_type]').selectOption('ec256');
     await dialog.getByRole('button', {name: 'Generate CSR', exact: true}).click();
     await dialog.getByRole('heading', {name: 'CSR ready · zero-sw-client', exact: true}).waitFor();

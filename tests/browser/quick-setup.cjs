@@ -38,7 +38,7 @@ module.exports = async ({page}) => {
     const dialog = page.getByRole('dialog');
     const submit = () => dialog.getByRole('button',{name:'Set up SNMP',exact:true}).click();
     await open();
-    await dialog.getByLabel('System object ID (sysObjectID)').fill('2.999.123');
+    await dialog.getByLabel('sysObjectID').fill('2.999.123');
     await dialog.getByLabel('Read-only community').fill('synthetic-quick-setup');
     await submit();
     await dialog.getByRole('alert').filter({hasText:'Could not bind the SNMP listener'}).waitFor();

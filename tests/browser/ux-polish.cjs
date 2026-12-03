@@ -130,7 +130,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   try {
     await page.locator('#snmp-quick-setup').getByRole('button', {name: 'Set up SNMP', exact: true}).click();
     await dialog.locator('select[name=quick_version]').selectOption('3');
-    await dialog.getByLabel('System object ID (sysObjectID)').fill('1.3.6.1.4.1.55555.1');
+    await dialog.getByLabel('sysObjectID').fill('1.3.6.1.4.1.55555.1');
     await dialog.getByLabel('Username', {exact: true}).fill('quickv3');
     await dialog.getByLabel('Authentication passphrase (SHA-256)', {exact: true}).fill('quickv3-auth-pass');
     await dialog.getByLabel('Privacy passphrase (AES-128)', {exact: true}).fill('quickv3-priv-pass');
@@ -761,7 +761,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   assert.equal((await state()).radius.accept_non_rfc_attributes, true);
   assert.equal((await page.locator('#radius-accounting h2').textContent()).trim(), 'Accounting');
   assert.equal((await page.locator('#radius-accounting .card-title-row .pill').textContent()).trim(), 'Disabled');
-  assert.equal((await page.locator('#radius-dynamic h2').textContent()).trim(), 'Dynamic authorization clients (CoA / Disconnect)');
+  assert.equal((await page.locator('#radius-dynamic h2').textContent()).trim(), 'Dynamic authorization (CoA)');
   assert.equal((await page.locator('#radius-dynamic .card-title-row .pill').textContent()).trim(), 'Disabled');
   const radiusRowMax = await page.locator('#radius-config .setting-row .row-buttons').evaluateAll(cells => Math.max(0, ...cells.map(c => c.querySelectorAll('button').length)));
   assert.ok(radiusRowMax <= 1, `RADIUS rows must stay calm (<=1 button), got ${radiusRowMax}`);
