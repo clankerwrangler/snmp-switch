@@ -477,3 +477,50 @@ def verify_certificate_matches_key(
     key_password: str | None = None,
 ) -> bool:
     return private_key_spki(private_key_pem, key_password) == public_key_spki(leaf_cert.public_key())
+
+
+def adcs_subject_override_warning(
+    *,
+    issued_cert: x509.Certificate,
+    csr_pem: str | None = None,
+    requested_subject: str | None = None,
+) -> str | None:
+    """Return an actionable warning if AD CS issued a certificate with a different CN than requested."""
+    requested_cn: str | None = None
+    if csr_pem:
+        try:
+            csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
+            cns = [
+                str(attr.value).strip()
+                for attr in csr.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+                if str(attr.value).strip()
+            ]
+            if cns:
+                requested_cn = cns[0]
+        except Exception:
+            requested_cn = None
+    if not requested_cn and requested_subject:
+        m = re.search(r"(?:^|,\s*)CN=([^,]+)", requested_subject, re.IGNORECASE)
+        if m:
+            requested_cn = m.group(1).strip() or None
+    if not requested_cn:
+        return None
+
+    issued_cns = [
+        str(attr.value).strip()
+        for attr in issued_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if str(attr.value).strip()
+    ]
+    issued_cn = issued_cns[0] if issued_cns else ""
+    if issued_cn.lower() == requested_cn.lower():
+        return None
+    issued_display = (
+        f"CN={issued_cn}"
+        if issued_cn
+        else (issued_cert.subject.rfc4514_string() or "(empty subject)")
+    )
+    return (
+        f"AD CS issued '{issued_display}' instead of requested 'CN={requested_cn}'. "
+        "This template likely uses 'Build from this Active Directory information' instead of "
+        "'Supply in the request' under Subject Name in Certificate Templates (certtmpl.msc)."
+    )

@@ -210,10 +210,12 @@ def apply_access(engine, s, action, d):
             require(False, str(exc), 422)
         matched = verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password)
         require(matched, "Certificate public key does not match the stored private key", 422)
+        actual_subject = certs[0].subject.rfc4514_string()[:512]
         record = RadiusMaterial.model_validate({
             **previous.model_dump(),
             "certificate": normalized_pem,
             "csr": None,
+            "csr_subject": actual_subject,
             "enrollment_ca_id": None,
             "enrollment_request_id": None,
             "enrollment_template": None,

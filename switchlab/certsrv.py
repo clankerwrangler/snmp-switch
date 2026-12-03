@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+import ipaddress
 import re
 import ssl
 from typing import Literal
@@ -45,7 +46,8 @@ _HRESULT_MESSAGES: dict[str, str] = {
         "Verify the template name or run Test & Discover to list available templates."
     ),
     "0x80094801": (
-        "The certificate request did not specify a valid certificate template (0x80094801)."
+        "The certificate request did not specify a valid certificate template (0x80094801). "
+        "Enterprise AD CS requires selecting a published certificate template."
     ),
     "0x80094012": (
         "Enrollment permissions denied for the requested certificate template (0x80094012). "
@@ -117,7 +119,7 @@ class CertSrvConfig:
     auth_mode: Literal["ntlm", "basic"]
     username: str
     password: str = field(repr=False)
-    tls_verify: Literal["system", "trust_bundle", "insecure"] = "system"
+    tls_verify: Literal["system", "trust_bundle", "insecure", "none"] = "system"
     tls_trust_pem: str | None = field(default=None, repr=False)
     timeout_seconds: float = 15.0
 
@@ -130,11 +132,23 @@ class DiscoveredTemplate:
 
 
 @dataclass(frozen=True)
+class TlsPeerInfo:
+    subject: str
+    issuer: str
+    san_dns: list[str]
+    san_ips: list[str]
+    self_signed: bool
+    issued_by_ca: bool | None
+    matches_host: bool | None
+
+
+@dataclass(frozen=True)
 class DiscoveryResult:
     ca_type: Literal["enterprise", "standalone"]
     templates: list[DiscoveredTemplate]
     ca_certificate_pem: str | None = field(default=None, repr=False)
     ca_certificate_summary: dict | None = None
+    tls_peer: TlsPeerInfo | None = None
 
 
 @dataclass(frozen=True)
@@ -146,19 +160,67 @@ class EnrollmentOutcome:
     subject: str | None = None
 
 
-def normalize_certsrv_url(value: str) -> str:
-    """Validate and normalize an AD CS /certsrv base URL."""
+def extract_certsrv_scheme(value: str) -> Literal["http", "https"] | None:
+    """Return 'http' or 'https' when value explicitly specifies that scheme, else None."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if "://" in cleaned:
+        scheme = cleaned.split("://", 1)[0].lower()
+        if scheme in ("http", "https"):
+            return scheme  # type: ignore[return-value]
+    return None
+
+
+def normalize_certsrv_url(
+    value: str,
+    *,
+    default_scheme: Literal["http", "https"] = "https",
+) -> str:
+    """Validate and normalize an AD CS /certsrv base URL or bare host/FQDN."""
+    if default_scheme not in ("http", "https"):
+        raise ValueError("Default CA URL scheme must be http or https")
     if not isinstance(value, str):
         raise ValueError("CA URL must be a string")
     cleaned = value.strip()
     if not cleaned:
-        raise ValueError("CA URL is required")
+        raise ValueError("CA server or URL is required")
     if len(cleaned) > 512:
         raise ValueError("CA URL must be at most 512 characters")
     if any(ord(ch) <= 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError("CA URL cannot contain spaces or control characters")
+    if "\\" in cleaned:
+        raise ValueError("CA URL cannot contain backslashes")
+    if cleaned.startswith("/") or cleaned.startswith("//"):
+        raise ValueError("CA URL must include a hostname or IP address")
 
-    parsed = urlsplit(cleaned)
+    if "://" in cleaned:
+        candidate = cleaned
+    else:
+        try:
+            bare_ip = ipaddress.ip_address(cleaned)
+        except ValueError:
+            bare_ip = None
+        if isinstance(bare_ip, ipaddress.IPv6Address):
+            candidate = f"{default_scheme}://[{cleaned}]"
+        else:
+            authority = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+            if authority.startswith("["):
+                close_idx = authority.find("]")
+                if close_idx < 0:
+                    raise ValueError("CA URL contains an invalid IPv6 address")
+                rest = authority[close_idx + 1 :]
+                if rest and (not rest.startswith(":") or len(rest) == 1 or not rest[1:].isdigit()):
+                    raise ValueError("CA URL contains an invalid port")
+            elif ":" in authority:
+                if authority.count(":") > 1:
+                    raise ValueError("CA URL must bracket IPv6 addresses (e.g. [2001:db8::1]:8443)")
+                _, port_part = authority.split(":", 1)
+                if not port_part or not port_part.isdigit():
+                    raise ValueError("CA URL must be a hostname/IP (with optional :port) or http(s):// URL")
+            candidate = f"{default_scheme}://{cleaned}"
+
+    parsed = urlsplit(candidate)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError("CA URL must use http:// or https://")
@@ -166,6 +228,13 @@ def normalize_certsrv_url(value: str) -> str:
         raise ValueError("Do not include credentials in the CA URL; use Username and Password fields")
     if not parsed.hostname:
         raise ValueError("CA URL must include a hostname or IP address")
+    raw_netloc = parsed.netloc
+    if raw_netloc.startswith("["):
+        close_idx = raw_netloc.find("]")
+        if close_idx >= 0 and raw_netloc[close_idx + 1 :] == ":":
+            raise ValueError("CA URL contains an invalid port")
+    elif raw_netloc.endswith(":"):
+        raise ValueError("CA URL contains an invalid port")
     try:
         port = parsed.port
     except ValueError:
@@ -188,7 +257,10 @@ def normalize_certsrv_url(value: str) -> str:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     netloc = f"{host}:{port}" if port is not None else host
-    return f"{scheme}://{netloc}{path}"
+    result = f"{scheme}://{netloc}{path}"
+    if len(result) > 512:
+        raise ValueError("CA URL must be at most 512 characters")
+    return result
 
 
 def normalize_template_name(value: str | None) -> str | None:
@@ -233,20 +305,40 @@ def _parse_www_authenticate_schemes(headers: list[str]) -> dict[str, str | None]
     return schemes
 
 
-def _channel_bindings_from_response(response: httpx.Response) -> GssChannelBindings | None:
-    """Build RFC 5929 tls-server-end-point channel bindings from the active TLS peer cert."""
+def _extract_peer_chain_der(response: httpx.Response) -> list[bytes]:
+    """Extract DER-encoded peer certificate(s) from the active TLS socket, leaf first."""
     stream = response.extensions.get("network_stream")
     if stream is None:
-        return None
+        return []
     ssl_obj = stream.get_extra_info("ssl_object")
     if ssl_obj is None:
+        return []
+    chain: list[bytes] = []
+    get_unverified = getattr(ssl_obj, "get_unverified_chain", None)
+    if callable(get_unverified):
+        try:
+            raw_chain = get_unverified() or ()
+            for item in raw_chain:
+                if isinstance(item, (bytes, bytearray)) and item:
+                    chain.append(bytes(item))
+        except Exception:
+            pass
+    if not chain:
+        try:
+            der_cert = ssl_obj.getpeercert(binary_form=True)
+        except Exception:
+            der_cert = None
+        if der_cert:
+            chain.append(bytes(der_cert))
+    return chain
+
+
+def _channel_bindings_from_response(response: httpx.Response) -> GssChannelBindings | None:
+    """Build RFC 5929 tls-server-end-point channel bindings from the active TLS peer cert."""
+    chain = _extract_peer_chain_der(response)
+    if not chain:
         return None
-    try:
-        der_cert = ssl_obj.getpeercert(binary_form=True)
-    except Exception:
-        return None
-    if not der_cert:
-        return None
+    der_cert = chain[0]
     cert = x509.load_der_x509_certificate(der_cert)
     sig_alg = cert.signature_hash_algorithm
     if sig_alg is None or sig_alg.name.lower() in ("md5", "sha1"):
@@ -256,6 +348,127 @@ def _channel_bindings_from_response(response: httpx.Response) -> GssChannelBindi
     digest = hashes.Hash(digest_alg)
     digest.update(der_cert)
     return GssChannelBindings(application_data=b"tls-server-end-point:" + digest.finalize())
+
+
+def _directly_issued_by(cert: x509.Certificate, issuer: x509.Certificate) -> bool:
+    try:
+        cert.verify_directly_issued_by(issuer)
+        return True
+    except Exception:
+        return False
+
+
+def _match_dns_san(hostname: str, pattern: str) -> bool:
+    host_l = hostname.rstrip(".").lower()
+    pat_l = pattern.rstrip(".").lower()
+    if not host_l or not pat_l:
+        return False
+    if host_l == pat_l:
+        return True
+    if pat_l.startswith("*.") and pat_l.count("*") == 1:
+        suffix = pat_l[1:]  # ".example.local"
+        if suffix.count(".") >= 2 and host_l.endswith(suffix):
+            prefix = host_l[: -len(suffix)]
+            return bool(prefix) and "." not in prefix
+    return False
+
+
+def _host_matches_cert(
+    target_host: str | None,
+    san_dns: list[str],
+    san_ips: list[str],
+) -> bool | None:
+    if not target_host:
+        return None
+    cleaned = target_host.strip("[]").strip()
+    if not cleaned:
+        return None
+    try:
+        target_ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        target_ip = None
+    if target_ip is not None:
+        for ip_text in san_ips:
+            try:
+                if ipaddress.ip_address(ip_text) == target_ip:
+                    return True
+            except ValueError:
+                continue
+        return False
+    return any(_match_dns_san(cleaned, dns) for dns in san_dns)
+
+
+def _inspect_tls_peer(
+    peer_chain_der: list[bytes],
+    *,
+    target_host: str | None,
+    ca_pem: str | None,
+) -> TlsPeerInfo | None:
+    if not peer_chain_der:
+        return None
+    try:
+        leaf = x509.load_der_x509_certificate(peer_chain_der[0])
+    except Exception:
+        return None
+
+    san_dns: list[str] = []
+    san_ips: list[str] = []
+    try:
+        san_ext = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        san_dns = list(san_ext.get_values_for_type(x509.DNSName))
+        san_ips = [str(ip) for ip in san_ext.get_values_for_type(x509.IPAddress)]
+    except x509.ExtensionNotFound:
+        pass
+
+    self_signed = leaf.subject == leaf.issuer and _directly_issued_by(leaf, leaf)
+
+    issued_by_ca: bool | None = None
+    if ca_pem:
+        try:
+            ca_certs = x509.load_pem_x509_certificates(ca_pem.encode("utf-8"))
+        except Exception:
+            ca_certs = []
+        if ca_certs:
+            peer_intermediates: list[x509.Certificate] = []
+            for raw in peer_chain_der[1:]:
+                try:
+                    peer_intermediates.append(x509.load_der_x509_certificate(raw))
+                except Exception:
+                    continue
+            # Walk leaf -> verified peer intermediates -> downloaded CA trust chain.
+            verified_chain = [leaf]
+            visited_fps = {leaf.fingerprint(hashes.SHA256())}
+            cur = leaf
+            while True:
+                if any(_directly_issued_by(cur, ca_cert) for ca_cert in ca_certs):
+                    issued_by_ca = True
+                    break
+                nxt = next(
+                    (
+                        cand
+                        for cand in peer_intermediates
+                        if cand.fingerprint(hashes.SHA256()) not in visited_fps
+                        and _directly_issued_by(cur, cand)
+                    ),
+                    None,
+                )
+                if nxt is None:
+                    issued_by_ca = False
+                    break
+                verified_chain.append(nxt)
+                visited_fps.add(nxt.fingerprint(hashes.SHA256()))
+                cur = nxt
+
+    matches_host = _host_matches_cert(target_host, san_dns, san_ips)
+    return TlsPeerInfo(
+        subject=leaf.subject.rfc4514_string(),
+        issuer=leaf.issuer.rfc4514_string(),
+        san_dns=san_dns,
+        san_ips=san_ips,
+        self_signed=self_signed,
+        issued_by_ca=issued_by_ca,
+        matches_host=matches_host,
+    )
 
 
 class _BasicAuth(httpx.Auth):
@@ -384,31 +597,58 @@ def _build_ssl_context(config: CertSrvConfig) -> ssl.SSLContext:
     if config.tls_verify == "trust_bundle":
         if not config.tls_trust_pem or not config.tls_trust_pem.strip():
             raise CertSrvError(
-                "Configured TLS trust bundle is missing or empty.",
+                "Configured trusted CA certificate is missing or empty.",
                 code="tls_error",
             )
         try:
-            return ssl.create_default_context(cadata=config.tls_trust_pem)
+            ctx = ssl.create_default_context(cadata=config.tls_trust_pem)
         except ssl.SSLError as exc:
             raise CertSrvError(
-                f"Configured TLS trust bundle could not be loaded: {exc}",
+                f"Configured trusted CA certificate could not be loaded: {exc}",
                 code="tls_error",
             ) from None
+        # Python 3.13 enables VERIFY_X509_STRICT by default, which rejects valid
+        # Windows Server AD CS root CAs (e.g. missing AKI or non-critical
+        # BasicConstraints). Clear only the strict-extension flag while keeping
+        # full chain, signature, expiry, and hostname verification.
+        ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        return ctx
     if config.tls_verify == "insecure":
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
+    if config.tls_verify == "none":
+        return ssl.create_default_context()
     raise CertSrvError("Unsupported TLS verification mode", code="tls_error")
 
 
-def _build_client(config: CertSrvConfig) -> tuple[httpx.AsyncClient, httpx.Auth]:
+def _build_client(
+    config: CertSrvConfig,
+    *,
+    peer_capture: list[list[bytes]] | None = None,
+) -> tuple[httpx.AsyncClient, httpx.Auth]:
+    scheme = urlsplit(config.url).scheme.lower()
+    if config.tls_verify == "none" and scheme != "http":
+        raise CertSrvError(
+            "Plaintext HTTP (no TLS) cannot be used with an https:// URL.",
+            code="tls_error",
+        )
     ssl_ctx = _build_ssl_context(config)
     auth: httpx.Auth = (
         _NtlmAuth(config.username, config.password)
         if config.auth_mode == "ntlm"
         else _BasicAuth(config.username, config.password)
     )
+    event_hooks: dict[str, list] | None = None
+    if peer_capture is not None:
+        async def _capture_peer(response: httpx.Response) -> None:
+            if not peer_capture:
+                chain = _extract_peer_chain_der(response)
+                if chain:
+                    peer_capture.append(chain)
+
+        event_hooks = {"response": [_capture_peer]}
     client = httpx.AsyncClient(
         auth=auth,
         verify=ssl_ctx,
@@ -418,21 +658,107 @@ def _build_client(config: CertSrvConfig) -> tuple[httpx.AsyncClient, httpx.Auth]
         limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
         timeout=httpx.Timeout(config.timeout_seconds),
         headers={"User-Agent": "SwitchLab/1.0"},
+        event_hooks=event_hooks,
     )
     return client, auth
 
 
-def _is_tls_exception(exc: BaseException) -> bool:
+_SSL_C_LINE_RE = re.compile(r"\s*\(_ssl\.c:\d+\)")
+
+
+def _extract_ssl_error(exc: BaseException) -> tuple[ssl.SSLError | None, str | None]:
+    """Walk an exception chain and return (ssl_exc, clean_detail) if TLS-related."""
     cur: BaseException | None = exc
     seen: set[int] = set()
+    first_ssl: ssl.SSLError | None = None
+    fallback_text: str | None = None
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if isinstance(cur, ssl.SSLError):
-            return True
-        if "CERTIFICATE_VERIFY_FAILED" in str(cur) or "SSL:" in str(cur):
-            return True
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            first_ssl = cur
+            break
+        if isinstance(cur, ssl.SSLError) and first_ssl is None:
+            first_ssl = cur
+        text = str(cur)
+        if fallback_text is None and ("CERTIFICATE_VERIFY_FAILED" in text or "SSL:" in text):
+            fallback_text = text
         cur = cur.__cause__ or cur.__context__
-    return False
+
+    if first_ssl is not None:
+        if isinstance(first_ssl, ssl.SSLCertVerificationError):
+            verify_msg = getattr(first_ssl, "verify_message", None)
+            reason = getattr(first_ssl, "reason", None)
+            raw = verify_msg or (f"{reason}: {first_ssl}" if reason else str(first_ssl))
+        else:
+            reason = getattr(first_ssl, "reason", None)
+            raw = str(first_ssl)
+            if reason and reason.lower() not in raw.lower():
+                raw = f"{reason}: {raw}"
+    elif fallback_text is not None:
+        raw = fallback_text
+    else:
+        return None, None
+
+    cleaned = _SSL_C_LINE_RE.sub("", raw)
+    cleaned = "".join(ch if 32 <= ord(ch) != 127 else " " for ch in cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if len(cleaned) > 240:
+        cleaned = cleaned[:237] + "..."
+    return first_ssl, cleaned or None
+
+
+def _is_tls_exception(exc: BaseException) -> bool:
+    ssl_exc, detail = _extract_ssl_error(exc)
+    return ssl_exc is not None or detail is not None
+
+
+def _format_tls_error(exc: BaseException) -> str:
+    ssl_exc, detail = _extract_ssl_error(exc)
+    reason = str(getattr(ssl_exc, "reason", "") or "").lower()
+    lower = f"{reason} {detail or ''}".lower()
+    suffix = f" (OpenSSL: {detail})" if detail else ""
+
+    if any(
+        tok in lower
+        for tok in ("wrong_version_number", "wrong version number", "http_request", "http request", "record layer failure", "not ssl")
+    ):
+        return (
+            "The CA server did not speak TLS on this port — it may be serving plain HTTP. "
+            "Switch Connection to 'HTTP — Plaintext (no TLS)' or verify the IIS HTTPS port"
+            f"{suffix}."
+        )
+    if any(
+        tok in lower
+        for tok in ("hostname mismatch", "ip address mismatch", "no subjectaltname", "doesn't match")
+    ):
+        return (
+            "The IIS HTTPS certificate does not match the entered server hostname or IP. "
+            "Check FQDN vs IP and ensure the IIS certificate includes a matching Subject Alternative Name"
+            f"{suffix}."
+        )
+    if any(tok in lower for tok in ("certificate has expired", "certificate is not yet valid")):
+        return (
+            "The CA server's TLS certificate is expired or not yet valid. "
+            "Check the IIS certificate validity dates and system clocks"
+            f"{suffix}."
+        )
+    if any(
+        tok in lower
+        for tok in (
+            "self-signed",
+            "self signed",
+            "unable to get local issuer",
+            "unable to verify the first certificate",
+            "unknown ca",
+        )
+    ):
+        return (
+            "TLS certificate verification failed: the IIS HTTPS certificate is not trusted by the selected CA store. "
+            "IIS may still be bound to a self-signed certificate rather than a Web Server certificate issued by this AD CS CA, "
+            "or an intermediate CA may be missing"
+            f"{suffix}."
+        )
+    return f"TLS certificate verification or handshake failed for the CA server{suffix}."
 
 
 async def _send_checked(
@@ -456,13 +782,9 @@ async def _send_checked(
         ) from None
     except httpx.HTTPError as exc:
         if _is_tls_exception(exc):
-            raise CertSrvError(
-                "TLS certificate verification failed for the CA server. "
-                "Import the CA trust bundle and select 'Trust bundle', or use 'Insecure' for self-signed lab servers.",
-                code="tls_error",
-            ) from None
+            raise CertSrvError(_format_tls_error(exc), code="tls_error") from None
         raise CertSrvError(
-            "Could not connect to the CA server. Check the URL, hostname or IP, port, and network reachability.",
+            "Could not connect to the CA server. Check the server address, port, TLS mode, and network reachability.",
             code="connection_error",
         ) from None
 
@@ -747,11 +1069,16 @@ async def _fetch_ca_chain(
 
 async def test_connection(config: CertSrvConfig) -> DiscoveryResult:
     """Authenticate to AD CS /certsrv, discover CA type & templates, and fetch the CA trust chain."""
-    client, auth = _build_client(config)
+    peer_capture: list[list[bytes]] = []
+    client, auth = _build_client(config, peer_capture=peer_capture)
     async with client:
         rqxt = await _send_checked(
             client, auth, config, "GET", f"{config.url}/certrqxt.asp", allow_not_found=True
         )
+        if not peer_capture:
+            chain = _extract_peer_chain_der(rqxt)
+            if chain:
+                peer_capture.append(chain)
         is_adcs = False
         is_enterprise = False
         templates: list[DiscoveredTemplate] = []
@@ -778,11 +1105,21 @@ async def test_connection(config: CertSrvConfig) -> DiscoveryResult:
                 )
 
         ca_pem, ca_summary = await _fetch_ca_chain(client, auth, config, latest_renewal)
+        tls_peer = (
+            _inspect_tls_peer(
+                peer_capture[0],
+                target_host=urlsplit(config.url).hostname,
+                ca_pem=ca_pem,
+            )
+            if peer_capture
+            else None
+        )
         return DiscoveryResult(
             ca_type="enterprise" if is_enterprise else "standalone",
             templates=templates,
             ca_certificate_pem=ca_pem,
             ca_certificate_summary=ca_summary,
+            tls_peer=tls_peer,
         )
 
 

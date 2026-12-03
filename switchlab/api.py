@@ -186,7 +186,7 @@ class CertificateAuthorityTest(Record):
     username: str | None = Field(default=None, max_length=256)
     password: str | None = Field(default=None, max_length=1024, repr=False)
     default_template: str | None = Field(default=None, max_length=128)
-    tls_verify: Literal["system", "trust_bundle", "insecure"] | None = None
+    tls_verify: Literal["system", "trust_bundle", "insecure", "none"] | None = None
     tls_trust_id: str | None = Field(default=None, max_length=128)
     timeout_seconds: float | None = Field(default=None, ge=3.0, le=60.0, allow_inf_nan=False)
     import_trust_bundle: bool = False
@@ -754,6 +754,19 @@ def create_app(store=None, configuration=None):
                 for t in discovery.templates
             ],
             "ca_certificate": discovery.ca_certificate_summary,
+            "tls_peer": (
+                {
+                    "subject": discovery.tls_peer.subject,
+                    "issuer": discovery.tls_peer.issuer,
+                    "san_dns": discovery.tls_peer.san_dns,
+                    "san_ips": discovery.tls_peer.san_ips,
+                    "self_signed": discovery.tls_peer.self_signed,
+                    "issued_by_ca": discovery.tls_peer.issued_by_ca,
+                    "matches_host": discovery.tls_peer.matches_host,
+                }
+                if discovery.tls_peer is not None
+                else None
+            ),
             "revision": topology.revision,
             "configuration_revision": topology.configuration_revision,
         }

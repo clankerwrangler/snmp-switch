@@ -11,7 +11,7 @@ from typing import Annotated, Iterable, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pysnmp.proto.rfc1902 import ObjectIdentifier
 
-from .certsrv import normalize_certsrv_url, normalize_template_name
+from .certsrv import extract_certsrv_scheme, normalize_certsrv_url, normalize_template_name
 
 
 def configuration_error(message):
@@ -271,7 +271,7 @@ class CertificateAuthority(Record):
     username: str = Field(min_length=1, max_length=256)
     password: str | None = Field(default=None, max_length=1024, repr=False)
     default_template: str | None = Field(default=None, max_length=128)
-    tls_verify: Literal["system", "trust_bundle", "insecure"] = "system"
+    tls_verify: Literal["system", "trust_bundle", "insecure", "none"] = "system"
     tls_trust_id: str | None = Field(default=None, max_length=128)
     timeout_seconds: float = Field(default=15.0, ge=3.0, le=60.0, allow_inf_nan=False)
 
@@ -288,7 +288,10 @@ class CertificateAuthority(Record):
     @field_validator("url")
     @classmethod
     def valid_url(cls, value: str) -> str:
-        return normalize_certsrv_url(value)
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("CA server or URL is required")
+        return cleaned
 
     @field_validator("username")
     @classmethod
@@ -339,9 +342,27 @@ class CertificateAuthority(Record):
 
     @model_validator(mode="after")
     def valid_tls_policy(self):
+        explicit_scheme = extract_certsrv_scheme(self.url)
+        if explicit_scheme == "https" and self.tls_verify == "none":
+            raise ValueError(
+                "Plaintext HTTP (no TLS) cannot be combined with an https:// URL; "
+                "choose an HTTPS TLS mode or enter an http:// URL or bare hostname."
+            )
+        if explicit_scheme == "http":
+            if self.tls_verify == "trust_bundle":
+                raise ValueError(
+                    "Trusted CA TLS verification cannot be used with a plaintext http:// URL; "
+                    "switch to HTTPS or select HTTP (no TLS)."
+                )
+            self.tls_verify = "none"
+            self.tls_trust_id = None
+
+        default_scheme: Literal["http", "https"] = "http" if self.tls_verify == "none" else "https"
+        self.url = normalize_certsrv_url(self.url, default_scheme=default_scheme)
+
         if self.tls_verify == "trust_bundle":
             if not self.tls_trust_id:
-                raise ValueError("Select a CA trust bundle when TLS verification is set to Trust bundle")
+                raise ValueError("Select a trusted CA certificate when TLS verification uses an imported CA")
         else:
             self.tls_trust_id = None
         return self

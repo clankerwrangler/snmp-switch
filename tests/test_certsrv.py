@@ -3,16 +3,20 @@ from __future__ import annotations
 
 import base64
 import json
+import ssl
 
 from cryptography import x509
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs7
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 import pytest
 
 from switchlab.api import create_app
 from switchlab.certsrv import (
+    CertSrvConfig,
+    _build_ssl_context,
     classify_certfnsh_response,
     normalize_certsrv_url,
     normalize_template_name,
@@ -37,17 +41,41 @@ def test_url_and_template_normalization_and_validation():
     assert normalize_certsrv_url("https://ca.example.local") == "https://ca.example.local/certsrv"
     assert normalize_certsrv_url("http://192.0.2.50:8080/pki/") == "http://192.0.2.50:8080/pki"
 
+    # Bare FQDN / IP / IPv6 inputs adopt default_scheme cleanly.
+    assert normalize_certsrv_url("ca.example.local") == "https://ca.example.local/certsrv"
+    assert normalize_certsrv_url("ca.example.local:8443") == "https://ca.example.local:8443/certsrv"
+    assert normalize_certsrv_url("ca.example.local:8443/custom/") == "https://ca.example.local:8443/custom"
+    assert normalize_certsrv_url("192.0.2.50", default_scheme="http") == "http://192.0.2.50/certsrv"
+    assert normalize_certsrv_url("[2001:db8::1]:8443", default_scheme="https") == "https://[2001:db8::1]:8443/certsrv"
+    assert normalize_certsrv_url("2001:db8::1", default_scheme="http") == "http://[2001:db8::1]/certsrv"
+
     for bad_url in (
         "",
         "   ",
         "file:///etc/passwd",
+        "file:/etc/passwd",
         "ftp://ca.example.local/certsrv",
+        "javascript:alert(1)",
+        "mailto:user@example.local",
+        "http:ca.example.local",
+        "//ca.example.local/certsrv",
+        "/certsrv",
         "https://user:pass@ca.example.local/certsrv",
         "https://user@ca.example.local/certsrv",
+        "user@ca.example.local",
         "https://ca.example.local/certsrv?foo=bar",
+        "ca.example.local?foo=bar",
         "https://ca.example.local/certsrv#frag",
+        "ca.example.local#frag",
         "https://ca.example.local/cert srv",
+        "ca.example.local\\certsrv",
+        "ca.example.local:",
+        "ca.example.local:/certsrv",
+        "ca.example.local:0",
+        "ca.example.local:70000",
+        "ca.example.local:abc",
         "https://",
+        "https://ca.example.local:",
     ):
         with pytest.raises(ValueError):
             normalize_certsrv_url(bad_url)
@@ -57,6 +85,63 @@ def test_url_and_template_normalization_and_validation():
     for bad_tpl in ("User:Admin", "User\r\nInject:1", "Bad\x00Name"):
         with pytest.raises(ValueError):
             normalize_template_name(bad_tpl)
+
+
+def test_ca_model_bare_fqdn_scheme_and_tls_validation():
+    # Bare FQDN + tls_verify='none' -> http://.../certsrv
+    http_ca = CertificateAuthority(
+        label="HTTP Lab CA",
+        url="ca.example.local:8080",
+        username="LAB\\enroll-svc",
+        tls_verify="none",
+    )
+    assert http_ca.url == "http://ca.example.local:8080/certsrv"
+    assert http_ca.tls_verify == "none"
+    assert http_ca.tls_trust_id is None
+
+    # Bare FQDN + HTTPS modes -> https://.../certsrv
+    for mode, trust in (("system", None), ("insecure", None), ("trust_bundle", "ca-trust-1")):
+        https_ca = CertificateAuthority(
+            label=f"HTTPS {mode}",
+            url="[2001:db8::1]:8443",
+            username="LAB\\enroll-svc",
+            tls_verify=mode,
+            tls_trust_id=trust,
+        )
+        assert https_ca.url == "https://[2001:db8::1]:8443/certsrv"
+        assert https_ca.tls_verify == mode
+        assert https_ca.tls_trust_id == trust
+
+    # Explicit https:// + tls_verify='none' MUST be rejected cleanly.
+    with pytest.raises(ValidationError):
+        CertificateAuthority(
+            label="Bad Mismatch",
+            url="https://ca.example.local/certsrv",
+            username="LAB\\enroll-svc",
+            tls_verify="none",
+        )
+
+    # Explicit http:// + tls_verify='trust_bundle' MUST be rejected cleanly.
+    with pytest.raises(ValidationError):
+        CertificateAuthority(
+            label="Bad HTTP Trust",
+            url="http://ca.example.local/certsrv",
+            username="LAB\\enroll-svc",
+            tls_verify="trust_bundle",
+            tls_trust_id="ca-trust-1",
+        )
+
+    # Backward compatibility: explicit http:// with omitted/'system'/'insecure' normalizes to tls_verify='none'.
+    for legacy_mode in ("system", "insecure", "none"):
+        legacy = CertificateAuthority(
+            label="Legacy HTTP",
+            url="http://192.0.2.50/certsrv",
+            username="LAB\\enroll-svc",
+            tls_verify=legacy_mode,
+        )
+        assert legacy.url == "http://192.0.2.50/certsrv"
+        assert legacy.tls_verify == "none"
+        assert legacy.tls_trust_id is None
 
 
 def test_locale_independent_certfnsh_classifier():
@@ -107,6 +192,7 @@ def test_https_ntlm_cbt_tls_modes_discovery_and_trust_bundle_import(store):
             fail_sys = client.post("/api/v1/radius/cas/test", json={"ca_id": ca_id})
             assert fail_sys.status_code == 502
             assert "TLS certificate verification failed" in fail_sys.json()["detail"]
+            assert "OpenSSL:" in fail_sys.json()["detail"]
 
             # 2. Switch to insecure mode -> NTLMv2 + strict RFC 5929 CBT over HTTPS succeeds!
             upd_insec = change(client, "/radius/cas", {
@@ -129,6 +215,10 @@ def test_https_ntlm_cbt_tls_modes_discovery_and_trust_bundle_import(store):
             assert [t["id"] for t in body["templates"]] == ["User", "Machine", "WorkstationAuth"]
             assert body["ca_certificate"]["chain_length"] == 2
             assert "CN=Lab Issuing CA" in body["ca_certificate"]["subject"]
+            assert body["tls_peer"] is not None
+            assert body["tls_peer"]["self_signed"] is False
+            assert body["tls_peer"]["issued_by_ca"] is True
+            assert body["tls_peer"]["matches_host"] is True
             assert body["imported_material"]["created"] is True
             assert body["imported_material"]["label"] == "Lab AD CS Chain"
             trust_id = body["imported_material"]["id"]
@@ -650,3 +740,324 @@ def test_legacy_v5_and_v2_db_without_ca_fields_loads_cleanly(tmp_path):
         assert loaded.radius.materials[ca_mat.id].enrollment_status is None
     finally:
         store.close()
+
+
+def test_legacy_http_db_record_normalizes_to_tls_verify_none(tmp_path):
+    db_path = str(tmp_path / "legacy-http-ca.db")
+    key = Fernet.generate_key()
+    cfg = initial_configuration(2)
+    lab, startup = split_configuration(cfg)
+    lab["radius"]["certificate_authorities"] = {
+        "ca-legacy-http": {
+            "id": "ca-legacy-http",
+            "label": "Legacy HTTP CA",
+            "kind": "adcs_certsrv",
+            "url": "http://192.0.2.50/certsrv",
+            "auth_mode": "ntlm",
+            "username": "LAB\\enroll-svc",
+            "password": None,
+            "default_template": None,
+            "tls_verify": "system",
+            "tls_trust_id": None,
+            "timeout_seconds": 15.0,
+        }
+    }
+    store = Store(db_path, key)
+    try:
+        with store.transaction():
+            store.put("configuration_format", 2)
+            store.put("lab_configuration", lab)
+            store.put("startup_configuration", startup)
+            store.put("startup_revision", 1)
+        loaded = store.load()
+        ca = loaded.radius.certificate_authorities["ca-legacy-http"]
+        assert ca.url == "http://192.0.2.50/certsrv"
+        assert ca.tls_verify == "none"
+        assert ca.tls_trust_id is None
+    finally:
+        store.close()
+
+
+def test_bare_host_http_enrollment_and_api_mismatch_rejections(store):
+    cfg = initial_configuration(2)
+    cfg.paused = True
+    with MockCertSrvServer(use_tls=False, auth_mode="ntlm") as mock_ca:
+        with TestClient(create_app(store, cfg)) as client:
+            sign_in(client, store)
+            bare_host = f"127.0.0.1:{mock_ca.port}"
+
+            # 1. Explicit https:// + tls_verify='none' -> 422
+            bad_https = change(client, "/radius/cas", {
+                "label": "Bad Mismatch",
+                "url": f"https://{bare_host}/certsrv",
+                "username": "LAB\\enroll-svc",
+                "tls_verify": "none",
+            })
+            assert bad_https.status_code == 422
+
+            # 2. Explicit http:// + tls_verify='trust_bundle' -> 422
+            bad_http_trust = change(client, "/radius/cas", {
+                "label": "Bad HTTP Trust",
+                "url": f"http://{bare_host}/certsrv",
+                "username": "LAB\\enroll-svc",
+                "tls_verify": "trust_bundle",
+                "tls_trust_id": "missing-id",
+            })
+            assert bad_http_trust.status_code == 422
+
+            # 3. Bare host + HTTPS mode against plain HTTP server -> actionable plain-HTTP TLS error with OpenSSL reason!
+            wrong_tls = client.post("/api/v1/radius/cas/test", json={
+                "url": bare_host,
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_ca.password,
+                "tls_verify": "insecure",
+            })
+            assert wrong_tls.status_code == 502
+            detail = wrong_tls.json()["detail"]
+            assert "did not speak TLS" in detail
+            assert "OpenSSL:" in detail
+
+            # 4. Bare host + tls_verify='none' -> resolves to http://.../certsrv, tls_peer is None, enrolls cleanly!
+            created = change(client, "/radius/cas", {
+                "label": "HTTP Lab CA",
+                "url": bare_host,
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_ca.password,
+                "default_template": "Machine",
+                "tls_verify": "none",
+            })
+            assert created.status_code == 200, created.text
+            ca_data = created.json()["ca"]
+            assert ca_data["url"] == f"http://{bare_host}/certsrv"
+            assert ca_data["tls_verify"] == "none"
+
+            tested = client.post("/api/v1/radius/cas/test", json={"ca_id": ca_data["id"]})
+            assert tested.status_code == 200, tested.text
+            assert tested.json()["tls_peer"] is None
+
+            enrolled = change(client, "/radius/materials/enroll", {
+                "label": "http-host-01",
+                "common_name": "http-host-01.corp.example",
+                "key_type": "ec256",
+                "ca_id": ca_data["id"],
+            })
+            assert enrolled.status_code == 200, enrolled.text
+            assert enrolled.json()["status"] == "ready"
+            assert enrolled.json()["subject_warning"] is None
+
+
+def test_verify_x509_strict_cleared_for_legacy_adcs_ca_and_tls_diagnostics(store, monkeypatch):
+    # Simulate Python 3.13 default where ssl.create_default_context enables VERIFY_X509_STRICT.
+    strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    real_create_default_context = ssl.create_default_context
+
+    def py313_default_context(*args, **kwargs):
+        ctx = real_create_default_context(*args, **kwargs)
+        ctx.verify_flags |= strict_flag
+        return ctx
+
+    monkeypatch.setattr(ssl, "create_default_context", py313_default_context)
+
+    cfg = initial_configuration(2)
+    cfg.paused = True
+    # Legacy AD CS CA omits AKI and uses non-critical BasicConstraints (which VERIFY_X509_STRICT rejects!).
+    with MockCertSrvServer(use_tls=True, auth_mode="ntlm", legacy_adcs_ca=True) as mock_ca:
+        # Confirm our helper clears VERIFY_X509_STRICT while keeping hostname & cert verification intact.
+        trust_ctx = _build_ssl_context(
+            CertSrvConfig(
+                url=mock_ca.base_url,
+                auth_mode="ntlm",
+                username="LAB\\enroll-svc",
+                password=mock_ca.password,
+                tls_verify="trust_bundle",
+                tls_trust_pem=mock_ca.ca_chain_pem,
+            )
+        )
+        assert (trust_ctx.verify_flags & strict_flag) == 0
+        assert trust_ctx.check_hostname is True
+        assert trust_ctx.verify_mode == ssl.CERT_REQUIRED
+
+        with TestClient(create_app(store, cfg)) as client:
+            sign_in(client, store)
+            bare_host = f"127.0.0.1:{mock_ca.port}"
+            ca_id = change(client, "/radius/cas", {
+                "label": "Legacy AD CS",
+                "url": bare_host,
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_ca.password,
+                "tls_verify": "insecure",
+            }).json()["id"]
+
+            imp = change(client, "/radius/cas/test", {
+                "ca_id": ca_id,
+                "import_trust_bundle": True,
+            })
+            assert imp.status_code == 200, imp.text
+            trust_id = imp.json()["imported_material"]["id"]
+
+            # Switch to trust_bundle -> MUST succeed even with Python 3.13 VERIFY_X509_STRICT simulated!
+            upd = change(client, "/radius/cas", {
+                "id": ca_id,
+                "tls_verify": "trust_bundle",
+                "tls_trust_id": trust_id,
+            })
+            assert upd.status_code == 200, upd.text
+            verified = client.post("/api/v1/radius/cas/test", json={"ca_id": ca_id})
+            assert verified.status_code == 200, verified.text
+            assert verified.json()["tls_peer"]["issued_by_ca"] is True
+            assert verified.json()["tls_peer"]["matches_host"] is True
+
+
+def test_tls_peer_self_signed_and_san_mismatch_diagnostics(store):
+    cfg = initial_configuration(2)
+    cfg.paused = True
+
+    with TestClient(create_app(store, cfg)) as client:
+        sign_in(client, store)
+
+        # 1. Self-signed IIS cert not issued by AD CS CA
+        with MockCertSrvServer(use_tls=True, auth_mode="ntlm", self_signed_tls=True) as mock_ss:
+            res = client.post("/api/v1/radius/cas/test", json={
+                "url": f"127.0.0.1:{mock_ss.port}",
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_ss.password,
+                "tls_verify": "insecure",
+            })
+            assert res.status_code == 200, res.text
+            peer = res.json()["tls_peer"]
+            assert peer["self_signed"] is True
+            assert peer["issued_by_ca"] is False
+            assert peer["matches_host"] is True
+
+            # Importing the CA and verifying HTTPS against the self-signed IIS cert surfaces the exact OpenSSL error!
+            imp = change(client, "/radius/cas/test", {
+                "url": f"127.0.0.1:{mock_ss.port}",
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_ss.password,
+                "tls_verify": "insecure",
+                "import_trust_bundle": True,
+            })
+            trust_id = imp.json()["imported_material"]["id"]
+            fail = client.post("/api/v1/radius/cas/test", json={
+                "url": f"127.0.0.1:{mock_ss.port}",
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_ss.password,
+                "tls_verify": "trust_bundle",
+                "tls_trust_id": trust_id,
+            })
+            assert fail.status_code == 502
+            assert "self-signed" in fail.json()["detail"].lower()
+            assert "OpenSSL:" in fail.json()["detail"]
+
+        # 2. AD CS-issued IIS cert whose SAN does not match the target host/IP
+        with MockCertSrvServer(
+            use_tls=True,
+            auth_mode="ntlm",
+            tls_dns_name="other-ca.example.local",
+            tls_ip="192.0.2.99",
+        ) as mock_san:
+            imp = change(client, "/radius/cas/test", {
+                "url": f"127.0.0.1:{mock_san.port}",
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_san.password,
+                "tls_verify": "insecure",
+                "import_trust_bundle": True,
+            })
+            assert imp.status_code == 200, imp.text
+            peer = imp.json()["tls_peer"]
+            assert peer["self_signed"] is False
+            assert peer["issued_by_ca"] is True
+            assert peer["matches_host"] is False
+            assert peer["san_dns"] == ["other-ca.example.local"]
+            assert peer["san_ips"] == ["192.0.2.99"]
+
+            trust_id = imp.json()["imported_material"]["id"]
+            mismatch = client.post("/api/v1/radius/cas/test", json={
+                "url": f"127.0.0.1:{mock_san.port}",
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_san.password,
+                "tls_verify": "trust_bundle",
+                "tls_trust_id": trust_id,
+            })
+            assert mismatch.status_code == 502
+            detail = mismatch.json()["detail"]
+            assert "does not match" in detail
+            assert "OpenSSL:" in detail
+
+
+def test_adcs_subject_override_records_actual_subject_and_warns(store):
+    cfg = initial_configuration(2)
+    cfg.paused = True
+    with MockCertSrvServer(
+        use_tls=False,
+        auth_mode="ntlm",
+        override_subject_cn="enroll-svc",
+    ) as mock_ca:
+        with TestClient(create_app(store, cfg)) as client:
+            sign_in(client, store)
+            ca_id = change(client, "/radius/cas", {
+                "label": "AD-Built Subject CA",
+                "url": f"127.0.0.1:{mock_ca.port}",
+                "auth_mode": "ntlm",
+                "username": "LAB\\enroll-svc",
+                "password": mock_ca.password,
+                "default_template": "User",
+                "tls_verify": "none",
+            }).json()["id"]
+
+            # 1. One-step Generate & Enroll: AD CS overrides CN=alice -> CN=enroll-svc
+            enrolled = change(client, "/radius/materials/enroll", {
+                "label": "alice-cert",
+                "common_name": "alice",
+                "upn": "alice@corp.example",
+                "key_type": "ec256",
+                "ca_id": ca_id,
+            })
+            assert enrolled.status_code == 200, enrolled.text
+            ebody = enrolled.json()
+            assert ebody["subject"] == "CN=enroll-svc"
+            assert ebody["subject_warning"] is not None
+            assert "CN=enroll-svc" in ebody["subject_warning"]
+            assert "CN=alice" in ebody["subject_warning"]
+            assert "Supply in the request" in ebody["subject_warning"]
+            # Stored material metadata MUST show actual signed subject, not ignored requested subject!
+            st = client.get("/api/v1/state").json()
+            assert st["radius"]["materials"][ebody["id"]]["csr_subject"] == "CN=enroll-svc"
+
+            # 2. Existing pending CSR -> Enroll with CA also updates subject and warns!
+            csr_id = change(client, "/radius/materials/csr", {
+                "label": "bob-cert",
+                "common_name": "bob",
+                "key_type": "ec256",
+            }).json()["id"]
+            enr2 = change(client, f"/radius/materials/{csr_id}/enroll", {
+                "ca_id": ca_id,
+                "template": "User",
+            })
+            assert enr2.status_code == 200, enr2.text
+            assert enr2.json()["subject"] == "CN=enroll-svc"
+            assert "CN=bob" in (enr2.json()["subject_warning"] or "")
+            assert client.get("/api/v1/state").json()["radius"]["materials"][csr_id]["csr_subject"] == "CN=enroll-svc"
+
+            # 3. Pending approval -> Check / Fetch also updates subject and warns!
+            mock_ca.default_disposition = "pending"
+            pend = change(client, "/radius/materials/enroll", {
+                "label": "carol-cert",
+                "common_name": "carol",
+                "key_type": "ec256",
+                "ca_id": ca_id,
+            }).json()
+            mock_ca.approve(pend["enrollment_request_id"])
+            chk = change(client, f"/radius/materials/{pend['id']}/check-enrollment", {})
+            assert chk.status_code == 200, chk.text
+            assert chk.json()["subject"] == "CN=enroll-svc"
+            assert "CN=carol" in (chk.json()["subject_warning"] or "")
+            assert client.get("/api/v1/state").json()["radius"]["materials"][pend["id"]]["csr_subject"] == "CN=enroll-svc"

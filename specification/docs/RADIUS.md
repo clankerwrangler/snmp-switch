@@ -64,26 +64,47 @@ pending CSRs cannot be deleted.
 ### Automated Windows AD CS (`/certsrv`) enrollment
 
 Under **RADIUS → Trusted CA certificates → Certificate authorities (AD CS)**,
-configure one or more Windows AD CS Web Enrollment endpoints (for example,
-`https://ca.example.local/certsrv`) using NTLMv2 (with TLS Channel Binding
-Tokens over HTTPS for IIS Extended Protection) or HTTP Basic authentication.
-Passwords can be saved encrypted at rest or omitted to prompt for a one-shot
-password on each test, enrollment, or fetch. TLS verification supports the
-system trust store, an imported Switch Lab CA trust bundle, or an explicit
-insecure mode for self-signed lab IIS certificates.
+configure one or more Windows AD CS Web Enrollment endpoints by entering the
+server FQDN or IP (for example, `ca.example.local` or `192.0.2.50:8443`, with an
+optional custom path when `/certsrv` is relocated; pasting a full `http://` or
+`https://` URL strips the scheme and selects the matching transport).
+Authentication supports NTLMv2 (with TLS Channel Binding Tokens over HTTPS for
+IIS Extended Protection) or HTTP Basic. Passwords can be saved encrypted at
+rest or omitted to prompt for a one-shot password on each test, enrollment, or
+fetch.
+
+**Connection / TLS** controls both scheme and certificate verification in one
+setting so transport and TLS options cannot conflict:
+
+- **HTTPS — Verify using imported CA** (`trust_bundle`): verifies HTTPS against
+  a CA from **Trusted CA certificates** (shared with EAP-TLS).
+- **HTTPS — Verify using OS default CAs** (`system`): verifies HTTPS against
+  the container's OS CA store.
+- **HTTPS — Skip certificate verification** (`insecure`): disables TLS
+  verification for self-signed lab IIS servers.
+- **HTTP — Plaintext (no TLS)** (`none`): connects over `http://` with no
+  encryption; use only on a trusted lab network.
 
 - **Test & discover** authenticates to `/certsrv`, detects Enterprise versus
   Standalone CA mode, lists published certificate templates (such as `User` or
-  `Machine`), and offers one-click **Import CA trust bundle** to save the CA
-  chain under **Trusted CA certificates**.
-- **Generate & enroll** generates the private key and CSR locally (the private
-  key never leaves Switch Lab), submits only the public CSR to `/certsrv`, and
-  either installs the returned leaf-first certificate chain immediately or
-  records the AD CS `ReqID` as **Pending CA approval**.
-- Existing pending CSRs can be submitted with **Enroll with CA**, and requests
-  held for CA manager approval can be polled and installed with **Check / Fetch**
-  once approved. CA credentials are redacted from API reads and omitted from
-  scenario exports.
+  `Machine`), inspects the live IIS TLS certificate for self-signed, issuer, or
+  Subject Alternative Name mismatches, and offers one-click **Import CA
+  certificate** to save the CA chain under **Trusted CA certificates**.
+- **Generate CSR** places CA and template selection at the top when one or more
+  CAs are configured: selecting an Enterprise CA switches the preset control to
+  a single **Certificate template** selector (with automatic template loading
+  and CSR field prefilling), while **Manual CSR (sign offline)** and Standalone
+  CAs keep **CSR preset** (`Machine`, `User`, `Custom`). Private keys are
+  generated locally and never leave Switch Lab; only the public CSR is
+  submitted to `/certsrv`.
+- Issued certificates install leaf-first chains immediately, record the actual
+  signed certificate subject, and warn if AD CS overrode the requested Common
+  Name (for example, when an Enterprise template uses **Build from this Active
+  Directory information** instead of **Supply in the request**). Requests held
+  for CA manager approval record their `ReqID` as **Pending CA approval** and
+  can be polled with **Check / Fetch**. Existing pending CSRs can be submitted
+  with **Enroll with CA**. CA credentials are redacted from API reads and
+  omitted from scenario exports.
 
 Template application and cloning copy settings; later template edits do not
 change copies. A clone can retain the same credential identity even when its

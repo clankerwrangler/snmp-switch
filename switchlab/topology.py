@@ -16,7 +16,12 @@ from pydantic import ValidationError
 
 from .access_commands import merge_supplicant
 from .common import CommandError, event_resource_label, fixed_port, require
-from .csr import parse_signed_certificate_bundle, private_key_spki, verify_certificate_matches_key
+from .csr import (
+    adcs_subject_override_warning,
+    parse_signed_certificate_bundle,
+    private_key_spki,
+    verify_certificate_matches_key,
+)
 from .engine import Engine
 from .models import (
     CertificateAuthority,
@@ -1138,10 +1143,12 @@ class Topology:
                 require(False, str(exc), 422)
             matched = verify_certificate_matches_key(certs[0], previous.private_key, previous.key_password)
             require(matched, "Certificate public key does not match the stored private key", 422)
+            actual_subject = certs[0].subject.rfc4514_string()[:512]
             record = RadiusMaterial.model_validate({
                 **previous.model_dump(),
                 "certificate": normalized_pem,
                 "csr": None,
+                "csr_subject": actual_subject,
                 "enrollment_ca_id": None,
                 "enrollment_request_id": None,
                 "enrollment_template": None,
@@ -1192,10 +1199,17 @@ class Topology:
                         "Certificate public key does not match the stored private key",
                         422,
                     )
+                    actual_subject = certs[0].subject.rfc4514_string()[:512]
+                    subject_warning = adcs_subject_override_warning(
+                        issued_cert=certs[0],
+                        csr_pem=previous.csr,
+                        requested_subject=previous.csr_subject,
+                    )
                     record = RadiusMaterial.model_validate({
                         **previous.model_dump(),
                         "certificate": normalized_pem,
                         "csr": None,
+                        "csr_subject": actual_subject,
                         "enrollment_ca_id": None,
                         "enrollment_request_id": None,
                         "enrollment_template": None,
@@ -1218,7 +1232,8 @@ class Topology:
                         "status": "ready",
                         "enrollment_status": "issued",
                         "request_id": payload.get("request_id"),
-                        "subject": certs[0].subject.rfc4514_string(),
+                        "subject": actual_subject,
+                        "subject_warning": subject_warning,
                         "chain_length": len(certs),
                         "endpoint_id": record.endpoint_id,
                     }
@@ -1272,13 +1287,19 @@ class Topology:
                         "Certificate public key does not match the generated private key",
                         422,
                     )
+                    actual_subject = certs[0].subject.rfc4514_string()[:512]
+                    subject_warning = adcs_subject_override_warning(
+                        issued_cert=certs[0],
+                        csr_pem=payload.get("csr"),
+                        requested_subject=payload.get("csr_subject"),
+                    )
                     record = RadiusMaterial.model_validate({
                         "label": payload["label"],
                         "kind": "client",
                         "certificate": normalized_pem,
                         "private_key": payload["private_key"],
                         "csr": None,
-                        "csr_subject": payload.get("csr_subject"),
+                        "csr_subject": actual_subject,
                         "key_type": payload.get("key_type"),
                         "endpoint_id": payload.get("endpoint_id"),
                     })
@@ -1296,7 +1317,8 @@ class Topology:
                         "status": "ready",
                         "enrollment_status": "issued",
                         "request_id": payload.get("request_id"),
-                        "subject": certs[0].subject.rfc4514_string(),
+                        "subject": actual_subject,
+                        "subject_warning": subject_warning,
                         "chain_length": len(certs),
                         "key_type": record.key_type,
                         "endpoint_id": record.endpoint_id,
@@ -1365,10 +1387,17 @@ class Topology:
                 "Certificate public key does not match the stored private key",
                 422,
             )
+            actual_subject = certs[0].subject.rfc4514_string()[:512]
+            subject_warning = adcs_subject_override_warning(
+                issued_cert=certs[0],
+                csr_pem=previous.csr,
+                requested_subject=previous.csr_subject,
+            )
             record = RadiusMaterial.model_validate({
                 **previous.model_dump(),
                 "certificate": normalized_pem,
                 "csr": None,
+                "csr_subject": actual_subject,
                 "enrollment_ca_id": None,
                 "enrollment_request_id": None,
                 "enrollment_template": None,
@@ -1391,7 +1420,8 @@ class Topology:
                 "status": "ready",
                 "enrollment_status": "issued",
                 "request_id": payload.get("request_id"),
-                "subject": certs[0].subject.rfc4514_string(),
+                "subject": actual_subject,
+                "subject_warning": subject_warning,
                 "chain_length": len(certs),
                 "endpoint_id": record.endpoint_id,
             }

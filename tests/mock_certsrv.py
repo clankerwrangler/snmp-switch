@@ -28,7 +28,7 @@ from spnego.channel_bindings import GssChannelBindings
 from spnego.exceptions import SpnegoError
 
 
-def make_ca_cert(common_name: str, *, issuer_key=None, issuer_cert=None):
+def make_ca_cert(common_name: str, *, issuer_key=None, issuer_cert=None, critical_basic_constraints: bool = True):
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -40,7 +40,7 @@ def make_ca_cert(common_name: str, *, issuer_key=None, issuer_cert=None):
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=3650))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=critical_basic_constraints)
         .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
@@ -53,53 +53,70 @@ def make_ca_cert(common_name: str, *, issuer_key=None, issuer_cert=None):
                 encipher_only=False,
                 decipher_only=False,
             ),
-            critical=True,
+            critical=critical_basic_constraints,
         )
         .sign(issuer_key or key, hashes.SHA256())
     )
     return key, cert
 
 
-def make_server_cert(ca_key, ca_cert, *, dns_name: str = "localhost", ip_str: str = "127.0.0.1"):
+def make_server_cert(
+    ca_key,
+    ca_cert,
+    *,
+    dns_name: str = "localhost",
+    ip_str: str | None = "127.0.0.1",
+    self_signed: bool = False,
+):
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, dns_name)])
     now = datetime.datetime.now(datetime.timezone.utc)
+    sans: list[x509.GeneralName] = [x509.DNSName(dns_name)]
+    if ip_str is not None:
+        sans.append(x509.IPAddress(ipaddress.ip_address(ip_str)))
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
-        .issuer_name(ca_cert.subject)
+        .issuer_name(subject if self_signed else ca_cert.subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=365))
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .add_extension(
-            x509.SubjectAlternativeName(
-                [x509.DNSName(dns_name), x509.IPAddress(ipaddress.ip_address(ip_str))]
-            ),
-            critical=False,
-        )
+        .add_extension(x509.SubjectAlternativeName(sans), critical=False)
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-        .sign(ca_key, hashes.SHA256())
+        .sign(key if self_signed else ca_key, hashes.SHA256())
     )
     return key, cert
 
 
-def sign_csr_with_ca(csr_pem: str, ca_key, ca_cert) -> x509.Certificate:
+def sign_csr_with_ca(
+    csr_pem: str,
+    ca_key,
+    ca_cert,
+    *,
+    override_subject_cn: str | None = None,
+) -> x509.Certificate:
     csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
     assert csr.is_signature_valid
     now = datetime.datetime.now(datetime.timezone.utc)
+    subject = (
+        x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, override_subject_cn)])
+        if override_subject_cn
+        else csr.subject
+    )
     builder = (
         x509.CertificateBuilder()
-        .subject_name(csr.subject)
+        .subject_name(subject)
         .issuer_name(ca_cert.subject)
         .public_key(csr.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(hours=1))
         .not_valid_after(now + datetime.timedelta(days=365))
     )
-    for ext in csr.extensions:
-        builder = builder.add_extension(ext.value, critical=ext.critical)
+    if not override_subject_cn:
+        for ext in csr.extensions:
+            builder = builder.add_extension(ext.value, critical=ext.critical)
     return builder.sign(ca_key, hashes.SHA256())
 
 
@@ -134,6 +151,11 @@ class MockCertSrvServer:
         shuffle_p7b: bool = True,
         return_wrong_key: bool = False,
         enable_control_api: bool = False,
+        legacy_adcs_ca: bool = False,
+        self_signed_tls: bool = False,
+        tls_dns_name: str = "localhost",
+        tls_ip: str | None = "127.0.0.1",
+        override_subject_cn: str | None = None,
     ):
         self.use_tls = use_tls
         self.auth_mode = auth_mode
@@ -155,12 +177,24 @@ class MockCertSrvServer:
         self.shuffle_p7b = shuffle_p7b
         self.return_wrong_key = return_wrong_key
         self.enable_control_api = enable_control_api
+        self.self_signed_tls = self_signed_tls
+        self.override_subject_cn = override_subject_cn
 
-        self.root_key, self.root_cert = make_ca_cert("Lab Root CA")
+        critical_bc = not legacy_adcs_ca
+        self.root_key, self.root_cert = make_ca_cert("Lab Root CA", critical_basic_constraints=critical_bc)
         self.issuing_key, self.issuing_cert = make_ca_cert(
-            "Lab Issuing CA", issuer_key=self.root_key, issuer_cert=self.root_cert
+            "Lab Issuing CA",
+            issuer_key=self.root_key,
+            issuer_cert=self.root_cert,
+            critical_basic_constraints=critical_bc,
         )
-        self.tls_key, self.tls_cert = make_server_cert(self.issuing_key, self.issuing_cert)
+        self.tls_key, self.tls_cert = make_server_cert(
+            self.issuing_key,
+            self.issuing_cert,
+            dns_name=tls_dns_name,
+            ip_str=tls_ip,
+            self_signed=self_signed_tls,
+        )
         self.server_cbt = _cbt_for_cert(self.tls_cert) if use_tls else None
 
         self._lock = threading.Lock()
@@ -206,7 +240,12 @@ class MockCertSrvServer:
             entry = self.requests[str(req_id)]
             entry["status"] = "issued"
             if entry["cert"] is None:
-                entry["cert"] = sign_csr_with_ca(entry["csr"], self.issuing_key, self.issuing_cert)
+                entry["cert"] = sign_csr_with_ca(
+                    entry["csr"],
+                    self.issuing_key,
+                    self.issuing_cert,
+                    override_subject_cn=self.override_subject_cn,
+                )
 
     def deny(self, req_id: str, hresult: str = "0x80094011") -> None:
         with self._lock:
@@ -592,7 +631,12 @@ class MockCertSrvServer:
                             "cert": None,
                         }
                     else:
-                        signed = sign_csr_with_ca(csr_pem, owner.issuing_key, owner.issuing_cert)
+                        signed = sign_csr_with_ca(
+                            csr_pem,
+                            owner.issuing_key,
+                            owner.issuing_cert,
+                            override_subject_cn=owner.override_subject_cn,
+                        )
                         owner.requests[req_id] = {
                             "csr": csr_pem,
                             "template": template,
@@ -609,10 +653,10 @@ class MockCertSrvServer:
         if self.use_tls:
             cert_path = Path(self._tmpdir.name) / "server.pem"
             key_path = Path(self._tmpdir.name) / "server.key"
-            cert_path.write_bytes(
-                self.tls_cert.public_bytes(serialization.Encoding.PEM)
-                + self.issuing_cert.public_bytes(serialization.Encoding.PEM)
-            )
+            cert_bytes = self.tls_cert.public_bytes(serialization.Encoding.PEM)
+            if not self.self_signed_tls:
+                cert_bytes += self.issuing_cert.public_bytes(serialization.Encoding.PEM)
+            cert_path.write_bytes(cert_bytes)
             key_path.write_bytes(
                 self.tls_key.private_bytes(
                     serialization.Encoding.PEM,
