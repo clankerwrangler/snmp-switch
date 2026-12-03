@@ -1458,21 +1458,26 @@ function showCsrResultDialog(result:{id:string;label:string;csr:string;subject?:
   dialog.querySelector('#csr-result-import')?.addEventListener('click',()=>importSignedCertDialog(result.id,returnTo));
   if(!dialog.open)dialog.showModal();
 }
-function renderTlsPeerHint(peer:TlsPeerInfo|null|undefined,targetHost?:string):string{
+function renderTlsPeerHint(peer:TlsPeerInfo|null|undefined,targetHost?:string,kind?:string):string{
   if(!peer)return '';
+  const isRpc=kind==='adcs_rpc';
+  const serverLabel=isRpc?'The AD LDAP server':'IIS';
+  const certKindLabel=isRpc?'an AD CS-signed Domain Controller / LDAPS certificate':'an AD CS-signed Web Server certificate in IIS';
+  const verifiedLabel=isRpc?'verified LDAPS / StartTLS':'verified HTTPS';
+  const skipAdvice=isRpc?'keep "Skip verify" or use LDAP 389 SASL encrypted':'keep "Skip certificate verification"';
   const issues:string[]=[];
   if(peer.self_signed&&peer.issued_by_ca===false){
-    issues.push(`IIS is serving a self-signed certificate (${peer.subject}) not signed by this AD CS CA. Bind an AD CS-signed Web Server certificate in IIS for verified HTTPS, or keep "Skip certificate verification".`);
+    issues.push(`${serverLabel} is serving a self-signed certificate (${peer.subject}) not signed by this AD CS CA. Install ${certKindLabel} for ${verifiedLabel}, or ${skipAdvice}.`);
   }else if(peer.self_signed){
-    issues.push(`IIS is serving a self-signed certificate (${peer.subject}). Bind an AD CS-signed Web Server certificate in IIS for verified HTTPS, or keep "Skip certificate verification".`);
+    issues.push(`${serverLabel} is serving a self-signed certificate (${peer.subject}). Install ${certKindLabel} for ${verifiedLabel}, or ${skipAdvice}.`);
   }else if(peer.issued_by_ca===false){
-    issues.push(`IIS is serving a certificate (${peer.subject}, issued by ${peer.issuer}) not signed by this AD CS CA. Verified HTTPS with the imported CA will reject it unless IIS uses a certificate from this CA.`);
+    issues.push(`${serverLabel} is serving a certificate (${peer.subject}, issued by ${peer.issuer}) not signed by this AD CS CA. Verified ${isRpc?'LDAPS / StartTLS':'HTTPS'} with the imported CA will reject it unless ${isRpc?'the Domain Controller':'IIS'} uses a certificate from this CA.`);
   }
   if(peer.matches_host===false){
     const sans=[...peer.san_dns,...peer.san_ips];
     const sanText=sans.length?sans.join(', '):'none';
     const hostText=targetHost?`"${targetHost}"`:'this server address';
-    issues.push(`IIS certificate SANs (${sanText}) do not match ${hostText}. Verified HTTPS requires a matching DNS or IP Subject Alternative Name.`);
+    issues.push(`${isRpc?'The AD LDAP':'IIS'} certificate SANs (${sanText}) do not match ${hostText}. Verified ${isRpc?'LDAPS / StartTLS':'HTTPS'} requires a matching DNS or IP Subject Alternative Name.`);
   }
   if(!issues.length)return '';
   return `<div class="ca-tls-warning ca-peer-hint">${uiIcon('alert-triangle')}<span><strong>Heads-up:</strong> ${esc(issues.join(' '))}</span></div>`;
@@ -1526,7 +1531,7 @@ function renderCaDiscoverySummary(res:DiscoveredCaInfo,opts:{allowImport:boolean
   const importStatus=opts.imported
     ?`<span class="ca-import-status">${pill(opts.imported.created?`Imported: ${opts.imported.label}`:`Already trusted: ${opts.imported.label}`,'green')}</span>`
     :(opts.allowImport&&cert?`<button type="button" id="ca-import-bundle-btn" class="primary btn-with-icon ca-import-btn">${uiIcon('shield')} Import CA certificate</button>`:'');
-  const peerHint=renderTlsPeerHint(res.tls_peer,opts.targetHost);
+  const peerHint=renderTlsPeerHint(res.tls_peer,opts.targetHost,res.kind);
   const casList=res.discovered_cas??[];
   const casBlock=casList.length
     ?`<div class="ca-discovered-cas"><div class="ca-template-head"><strong>Discovered CAs (${casList.length})</strong>${opts.allowTemplatePick?'<small class="muted">Click to select CA name</small>':''}</div><div class="ca-template-chips">${casList.map(item=>{
@@ -1828,9 +1833,11 @@ function editCaDialog(id?:string){
         btn.addEventListener('click',()=>{tplInp.value=btn.dataset.pickTemplate??'';toast(`Default template set to ${tplInp.value}`);});
       });
       testOut.querySelector('#ca-import-bundle-btn')?.addEventListener('click',()=>{void runDraftTest(true);});
+      testOut.scrollIntoView({block:'nearest'});
     }catch(err){
       testOut.className='ca-test-box ca-test-error';
       testOut.innerHTML=`<p class="ca-err-msg">${uiIcon('alert-triangle')} <span>${esc((err as Error).message)}</span></p>`;
+      testOut.scrollIntoView({block:'nearest'});
     }finally{
       if(testBtn.isConnected)testBtn.disabled=false;
     }

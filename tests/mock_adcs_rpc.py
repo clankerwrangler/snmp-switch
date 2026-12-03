@@ -803,6 +803,7 @@ class MockAdcsRpcServer:
         self.requests: dict[int, dict] = {}
         self.rpc_binds = 0
         self.rpc_calls = 0
+        self.signed_smb_requests = 0
         self.last_authority: str | None = None
         self.last_template: str | None = None
         self.last_error: str | None = None
@@ -1107,6 +1108,9 @@ class MockAdcsRpcServer:
                 req_hdr.unpack(pkt)
                 cmd = req_hdr["command"].get_value()
                 body = req_hdr["data"].get_value()
+                if req_hdr["flags"].has_flag(Smb2Flags.SMB2_FLAGS_SIGNED):
+                    with self._lock:
+                        self.signed_smb_requests += 1
 
                 if cmd == Commands.SMB2_NEGOTIATE:
                     neg_resp = SMB2NegotiateResponse()
@@ -1145,7 +1149,14 @@ class MockAdcsRpcServer:
                     st = NtStatus.STATUS_SUCCESS if smb_ntlm.complete else NtStatus.STATUS_MORE_PROCESSING_REQUIRED
                     if smb_ntlm.complete and smb_ntlm.session_key:
                         smb_signing_key = smb_ntlm.session_key[:16].ljust(16, b"\x00")
-                    self._send_smb_response(sock, req_hdr, ss_resp.pack(), status=st, session_id=session_id)
+                    self._send_smb_response(
+                        sock,
+                        req_hdr,
+                        ss_resp.pack(),
+                        status=st,
+                        session_id=session_id,
+                        signing_key=smb_signing_key if smb_ntlm.complete else None,
+                    )
 
                 elif cmd == Commands.SMB2_TREE_CONNECT:
                     tc_resp = SMB2TreeConnectResponse()
@@ -1153,7 +1164,13 @@ class MockAdcsRpcServer:
                     tc_resp["share_flags"] = 0
                     tc_resp["capabilities"] = 0
                     tc_resp["maximal_access"] = 0x001F01FF
-                    self._send_smb_response(sock, req_hdr, tc_resp.pack(), tree_id=tree_id)
+                    self._send_smb_response(
+                        sock,
+                        req_hdr,
+                        tc_resp.pack(),
+                        tree_id=tree_id,
+                        signing_key=smb_signing_key,
+                    )
 
                 elif cmd == Commands.SMB2_IOCTL:
                     ioctl_req = SMB2IOCTLRequest()
@@ -1189,12 +1206,13 @@ class MockAdcsRpcServer:
                             req_hdr,
                             err_payload,
                             status=NtStatus.STATUS_OBJECT_NAME_NOT_FOUND,
+                            signing_key=smb_signing_key,
                         )
                         continue
                     pipe_open = True
                     cr_resp = SMB2CreateResponse()
                     cr_resp["file_id"] = pipe_file_id
-                    self._send_smb_response(sock, req_hdr, cr_resp.pack())
+                    self._send_smb_response(sock, req_hdr, cr_resp.pack(), signing_key=smb_signing_key)
 
                 elif cmd == Commands.SMB2_WRITE:
                     wr_req = SMB2WriteRequest()
@@ -1210,7 +1228,7 @@ class MockAdcsRpcServer:
                         handle_rpc_pdu(pdu)
                     wr_resp = SMB2WriteResponse()
                     wr_resp["count"] = len(written)
-                    self._send_smb_response(sock, req_hdr, wr_resp.pack())
+                    self._send_smb_response(sock, req_hdr, wr_resp.pack(), signing_key=smb_signing_key)
 
                 elif cmd == Commands.SMB2_READ:
                     rd_req = SMB2ReadRequest()
@@ -1224,18 +1242,34 @@ class MockAdcsRpcServer:
                         st = NtStatus.STATUS_BUFFER_OVERFLOW
                     rd_resp = SMB2ReadResponse()
                     rd_resp["buffer"] = data
-                    self._send_smb_response(sock, req_hdr, rd_resp.pack(), status=st)
+                    self._send_smb_response(
+                        sock,
+                        req_hdr,
+                        rd_resp.pack(),
+                        status=st,
+                        signing_key=smb_signing_key,
+                    )
 
                 elif cmd == Commands.SMB2_CLOSE:
                     pipe_open = False
                     cl_resp = SMB2CloseResponse()
-                    self._send_smb_response(sock, req_hdr, cl_resp.pack())
+                    self._send_smb_response(sock, req_hdr, cl_resp.pack(), signing_key=smb_signing_key)
 
                 elif cmd == Commands.SMB2_TREE_DISCONNECT:
-                    self._send_smb_response(sock, req_hdr, SMB2TreeDisconnect().pack())
+                    self._send_smb_response(
+                        sock,
+                        req_hdr,
+                        SMB2TreeDisconnect().pack(),
+                        signing_key=smb_signing_key,
+                    )
 
                 elif cmd == Commands.SMB2_LOGOFF:
-                    self._send_smb_response(sock, req_hdr, SMB2Logoff().pack())
+                    self._send_smb_response(
+                        sock,
+                        req_hdr,
+                        SMB2Logoff().pack(),
+                        signing_key=smb_signing_key,
+                    )
                     break
         except Exception:
             self.last_error = traceback.format_exc()

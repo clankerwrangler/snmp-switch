@@ -443,6 +443,28 @@ def decode_cert_server_response(stub: bytes) -> CertServerResponse:
 # ---------------------------------------------------------------------------
 
 
+def _smb_unc_host(host: str) -> str:
+    """Format a hostname, IPv4, or IPv6 literal for a Windows SMB UNC path (\\\\<host>\\IPC$).
+
+    Windows UNC paths cannot contain raw IPv6 colons and instead use the
+    ``*.ipv6-literal.net`` encoding (``:`` -> ``-``, optional ``%zone`` -> ``s<zone>``).
+    """
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    addr_part, sep, zone = cleaned.partition("%")
+    try:
+        ip = ipaddress.ip_address(addr_part)
+    except ValueError:
+        return cleaned
+    if isinstance(ip, ipaddress.IPv6Address):
+        literal = ip.compressed.replace(":", "-")
+        if sep and zone:
+            literal = f"{literal}s{zone}"
+        return f"{literal}.ipv6-literal.net"
+    return ip.compressed
+
+
 class _PipeTransport(Protocol):
     def write(self, data: bytes) -> None: ...
     def read(self, max_bytes: int) -> bytes: ...
@@ -462,11 +484,11 @@ class _SmbNamedPipeTransport:
 
     def connect(self) -> None:
         cfg = self._config
-        conn = Connection(uuid.uuid4(), cfg.host, cfg.port, require_signing=False)
+        conn = Connection(uuid.uuid4(), cfg.host, cfg.port, require_signing=True)
         conn._receive_timeout = max(3, int(cfg.timeout_seconds))
+        self._conn = conn
         try:
             conn.connect(timeout=cfg.timeout_seconds)
-            self._conn = conn
             session = Session(
                 conn,
                 username=cfg.username,
@@ -476,7 +498,8 @@ class _SmbNamedPipeTransport:
             )
             session.connect()
             self._session = session
-            tree = TreeConnect(session, f"\\\\{cfg.host}\\IPC$")
+            unc_host = _smb_unc_host(cfg.host)
+            tree = TreeConnect(session, f"\\\\{unc_host}\\IPC$")
             tree.connect()
             self._tree = tree
             pipe = Open(tree, "cert")
@@ -511,14 +534,32 @@ class _SmbNamedPipeTransport:
                 f"SMB connection to \\pipe\\cert was rejected by the server ({exc.status.name if hasattr(exc, 'status') else exc}).",
                 code="connection_error",
             ) from None
-        except socket.timeout:
+        except (socket.timeout, TimeoutError):
             self.close()
             raise AdcsRpcError(
                 f"Timed out connecting to AD CS SMB/RPC at {cfg.host}:{cfg.port} after {cfg.timeout_seconds:g}s.",
                 code="timeout",
             ) from None
+        except ValueError as exc:
+            self.close()
+            lower_msg = str(exc).lower()
+            if "timed out" in lower_msg or "timeout" in lower_msg or isinstance(exc.__cause__, (socket.timeout, TimeoutError)):
+                raise AdcsRpcError(
+                    f"Timed out connecting to AD CS SMB/RPC at {cfg.host}:{cfg.port} after {cfg.timeout_seconds:g}s.",
+                    code="timeout",
+                ) from None
+            raise AdcsRpcError(
+                f"Could not connect to AD CS SMB/RPC at {cfg.host}:{cfg.port}: {exc}",
+                code="connection_error",
+            ) from None
         except (SMBException, OSError) as exc:
             self.close()
+            lower_msg = str(exc).lower()
+            if "timed out" in lower_msg or "timeout" in lower_msg:
+                raise AdcsRpcError(
+                    f"Timed out connecting to AD CS SMB/RPC at {cfg.host}:{cfg.port} after {cfg.timeout_seconds:g}s.",
+                    code="timeout",
+                ) from None
             raise AdcsRpcError(
                 f"Could not connect to AD CS SMB/RPC at {cfg.host}:{cfg.port}: {exc}",
                 code="connection_error",

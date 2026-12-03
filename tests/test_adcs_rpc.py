@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+import threading
+import time
 
 from cryptography import x509
 from cryptography.fernet import Fernet
@@ -15,6 +18,8 @@ from switchlab.adcs_ldap import AdcsLdapConfig, discover_adcs_via_ldap_sync
 from switchlab.adcs_rpc import (
     AdcsRpcConfig,
     AdcsRpcError,
+    _SmbNamedPipeTransport,
+    _smb_unc_host,
     decode_cert_server_response,
     encode_cert_server_request,
     fetch_issued as adcs_rpc_fetch_issued,
@@ -324,6 +329,7 @@ def test_rpc_ms_icpr_roundtrip_header_sign_and_fragmentation(header_sign: bool, 
         assert public_key_spki(certs[0].public_key()) == key_spki
         assert suite.rpc.last_authority == "corp-DC01-CA"
         assert suite.rpc.last_template == "WorkstationEapTls"
+        assert suite.rpc.signed_smb_requests > 0
 
 
 def test_api_adcs_rpc_end_to_end_lifecycle_and_security(tmp_path):
@@ -679,3 +685,103 @@ def test_api_adcs_rpc_enroll_existing_csr_with_auto_discovered_ca_name_and_bad_p
         assert ok.json()["status"] == "ready"
         assert ok.json()["chain_length"] == 3
         assert suite.rpc.last_authority == "corp-DC01-CA"
+        assert suite.rpc.signed_smb_requests > 0
+
+
+def test_smb_unc_host_formatting():
+    """Windows UNC paths must encode IPv6 literals via *.ipv6-literal.net while preserving hostnames/IPv4."""
+    assert _smb_unc_host("ca.example.local") == "ca.example.local"
+    assert _smb_unc_host("192.0.2.50") == "192.0.2.50"
+    assert _smb_unc_host("2001:db8::50") == "2001-db8--50.ipv6-literal.net"
+    assert _smb_unc_host("[2001:db8::50]") == "2001-db8--50.ipv6-literal.net"
+    assert _smb_unc_host("::1") == "--1.ipv6-literal.net"
+    assert _smb_unc_host("[2001:0db8:0000:0000:0000:0000:0000:0050]") == "2001-db8--50.ipv6-literal.net"
+    assert _smb_unc_host("fe80::1%eth0") == "fe80--1seth0.ipv6-literal.net"
+    assert _smb_unc_host("[fe80::1%12]") == "fe80--1s12.ipv6-literal.net"
+
+
+def test_api_adcs_rpc_refused_smb_port_returns_502(store):
+    """Refused SMB port (smbprotocol ValueError) must return HTTP 502, never unhandled HTTP 500."""
+    # Allocate and close a loopback port so connect() gets ECONNREFUSED immediately.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+
+    cfg = initial_configuration(2)
+    cfg.paused = True
+    with MockAdcsNativeSuite(ldap_mode="sasl") as suite, TestClient(create_app(store, cfg)) as client:
+        sign_in(client, store)
+        r = change(
+            client,
+            "/radius/cas/test",
+            {
+                "kind": "adcs_rpc",
+                "url": f"127.0.0.1:{closed_port}",
+                "username": "LAB\\enroll-svc",
+                "password": suite.rpc.password,
+                "ldap_host": "127.0.0.1",
+                "ldap_port": suite.ldap.port,
+                "ldap_transport": "sasl",
+                "timeout_seconds": 3,
+            },
+        )
+        assert r.status_code == 502, r.text
+        detail = r.json()["detail"]
+        assert "SMB/RPC" in detail
+        assert str(closed_port) in detail
+
+
+def test_smb_hanging_negotiate_timeout_does_not_leak_msg_worker_thread():
+    """Hanging SMB2_NEGOTIATE timeout must disconnect transport and reap msg_worker thread cleanly."""
+    accepted: list[socket.socket] = []
+    stop_evt = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(0.2)
+    hang_port = srv.getsockname()[1]
+
+    def _accept_and_hang():
+        while not stop_evt.is_set():
+            try:
+                conn, _ = srv.accept()
+                accepted.append(conn)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    t = threading.Thread(target=_accept_and_hang, daemon=True)
+    t.start()
+    try:
+        cfg = AdcsRpcConfig(
+            host="127.0.0.1",
+            port=hang_port,
+            username="LAB\\enroll-svc",
+            password="SyntheticLabPass!99",
+            timeout_seconds=1.5,
+        )
+        pipe = _SmbNamedPipeTransport(cfg)
+        with pytest.raises(AdcsRpcError) as exc_info:
+            pipe.connect()
+        assert exc_info.value.code == "timeout"
+
+        # Give the OS a brief moment if needed and assert zero leaked msg_worker threads for hang_port.
+        worker_name = f"msg_worker-127.0.0.1:{hang_port}"
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not any(th.name == worker_name and th.is_alive() for th in threading.enumerate()):
+                break
+            time.sleep(0.05)
+        leaked = [th.name for th in threading.enumerate() if th.name == worker_name and th.is_alive()]
+        assert leaked == [], f"Leaked smbprotocol worker thread(s): {leaked}"
+    finally:
+        stop_evt.set()
+        srv.close()
+        for c in accepted:
+            try:
+                c.close()
+            except OSError:
+                pass
+        t.join(timeout=2)
