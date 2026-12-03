@@ -113,20 +113,27 @@ const path = require('node:path');
   // Close, reopen and navigation preserve paused state and never issue a write.
   await page.getByRole('heading',{name:'Switch overview',exact:true}).click();
   assert.equal(await isOpen(),false);
-  for(const nav of ['endpoints','vlans','fdb','events','snmp','radius','settings','overview']){
+  for(const nav of ['endpoints','vlans','fdb','events','snmp','radius','certificates','settings','overview']){
     await openSimulation();await page.locator(`nav button[data-id="${nav}"]`).click();
     assert.equal(await isOpen(),false);
     assert.equal(await simulationSummary.textContent(),'Simulation');
     assert.equal(await page.locator('.page-heading .clock').count(),0);
   }
   for(const [destination,heading,present,absent] of [
-    ['snmp','SNMP','SNMP service','Trusted CA certificates'],['radius','RADIUS','Trusted CA certificates','SNMP service'],['settings','Settings','Switch settings','SNMP service']]){
+    ['snmp','SNMP','SNMP service','Trusted CA certificates'],
+    ['radius','RADIUS','RADIUS access','Trusted CA certificates'],
+    ['certificates','Certificates','Trusted CA certificates','RADIUS access'],
+    ['settings','Settings','Switch settings','SNMP service']]){
     const nav=page.locator(`nav button[data-id=${destination}]`);await nav.focus();await page.keyboard.press('Enter');
     await page.getByRole('heading',{name:heading,exact:true,level:1}).waitFor();
     assert.equal(await nav.getAttribute('aria-current'),'page');
     await page.getByRole('heading',{name:present,exact:true}).waitFor();
     assert.equal(await page.getByRole('heading',{name:absent,exact:true}).count(),0);
   }
+  await page.locator('nav button[data-id=radius]').click();
+  await page.locator('.page-heading button[data-action=nav][data-id=certificates]').click();
+  assert.equal(await page.locator('nav button[data-id=certificates]').getAttribute('aria-current'),'page');
+  await page.locator('nav button[data-id=settings]').click();
   await page.getByRole('button',{name:'Configure SNMP',exact:true}).click();
   assert.equal(await page.locator('nav button[data-id=snmp]').getAttribute('aria-current'),'page');
   await page.locator('nav button[data-id=overview]').click();
@@ -230,29 +237,44 @@ const path = require('node:path');
   for(const viewport of [{width:1440,height:1100},{width:1920,height:1080},{width:390,height:844}]){
     await page.setViewportSize(viewport);
     const frames=[];
-    for(const destination of ['overview','endpoints','vlans','fdb','events','snmp','radius','settings','overview']){
+    for(const destination of ['overview','endpoints','vlans','fdb','events','snmp','radius','certificates','settings','overview']){
       await page.locator(`nav button[data-id="${destination}"]`).click();
       await page.evaluate(()=>window.scrollTo(0,0));
       await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       if(destination==='radius'){
-        assert.equal(await page.locator('#radius-config.settings-grid > .card').count(),6);
+        assert.equal(await page.locator('#radius-config.settings-grid > .card').count(),4);
         assert.equal(await page.locator('#radius-config summary').count(),0);
         for(const body of await page.locator('#radius-config > .card > .detail-body').all())assert.equal(await body.isVisible(),true);
         assert.equal(await page.locator('#radius-servers button[data-action=radius-server]').isVisible(),true);
         const layout=await page.locator('#radius-config').evaluate(el=>{
           const box=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};};
-          return {container:box(el),access:box(el.querySelector('#radius-access')),ca:box(el.querySelector('#radius-ca-materials')),templates:box(el.querySelector('#radius-templates')),client:box(el.querySelector('#radius-client-materials')),accounting:box(el.querySelector('#radius-accounting')),dynamic:box(el.querySelector('#radius-dynamic'))};
+          return {container:box(el),access:box(el.querySelector('#radius-access')),templates:box(el.querySelector('#radius-templates')),accounting:box(el.querySelector('#radius-accounting')),dynamic:box(el.querySelector('#radius-dynamic'))};
         });
         if(viewport.width>1180){
           assert.ok(layout.access.width<layout.container.width);
-          assert.ok(layout.ca.x>layout.access.x&&Math.abs(layout.ca.y-layout.access.y)<2);
-          assert.ok(Math.abs(layout.ca.height-layout.access.height)<2);
-          assert.ok(layout.client.x>layout.templates.x&&Math.abs(layout.client.y-layout.templates.y)<2);
-          assert.ok(Math.abs(layout.client.height-layout.templates.height)<2);
+          assert.ok(layout.templates.x>layout.access.x&&Math.abs(layout.templates.y-layout.access.y)<2);
+          assert.ok(Math.abs(layout.templates.height-layout.access.height)<2);
           assert.ok(layout.dynamic.x>layout.accounting.x&&Math.abs(layout.dynamic.y-layout.accounting.y)<2);
           assert.ok(Math.abs(layout.dynamic.height-layout.accounting.height)<2);
         }else{
-          assert.ok(Math.abs(layout.access.x-layout.ca.x)<1);assert.ok(Math.abs(layout.access.width-layout.container.width)<1);
+          assert.ok(Math.abs(layout.access.x-layout.templates.x)<1);assert.ok(Math.abs(layout.access.width-layout.container.width)<1);
+        }
+      }
+      if(destination==='certificates'){
+        assert.equal(await page.locator('#certificates-config.settings-grid > .card').count(),3);
+        assert.equal(await page.locator('#certificates-config summary').count(),0);
+        for(const body of await page.locator('#certificates-config > .card > .detail-body').all())assert.equal(await body.isVisible(),true);
+        const layout=await page.locator('#certificates-config').evaluate(el=>{
+          const box=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};};
+          return {container:box(el),cas:box(el.querySelector('#radius-cas')),ca:box(el.querySelector('#radius-ca-materials')),client:box(el.querySelector('#radius-client-materials'))};
+        });
+        assert.ok(Math.abs(layout.cas.width-layout.container.width)<2);
+        if(viewport.width>1180){
+          assert.ok(layout.ca.width<layout.container.width);
+          assert.ok(layout.client.x>layout.ca.x&&Math.abs(layout.client.y-layout.ca.y)<2);
+          assert.ok(Math.abs(layout.client.height-layout.ca.height)<2);
+        }else{
+          assert.ok(Math.abs(layout.ca.x-layout.client.x)<1);assert.ok(Math.abs(layout.ca.width-layout.container.width)<1);
         }
       }
       frames.push(await page.evaluate(destination=>{
@@ -833,7 +855,15 @@ const path = require('node:path');
 
   await page.locator('nav button[data-id=radius]').click();
   const radiusBeforeCancel=await state();
-  for(const [section,action] of [['radius-access','radius-settings'],['radius-ca-materials','radius-material-ca'],['radius-templates','radius-template'],['radius-client-materials','radius-material-client'],['radius-accounting','accounting-settings'],['radius-dynamic','dynamic-settings']]){
+  for(const [section,action] of [['radius-access','radius-settings'],['radius-templates','radius-template'],['radius-accounting','accounting-settings'],['radius-dynamic','dynamic-settings']]){
+    const card=page.locator('#'+section),control=card.locator(`:scope > .card-head button[data-action=${action}]`);
+    assert.equal(await card.locator(':scope > .detail-body').isVisible(),true);
+    await control.focus();await page.keyboard.press('Enter');await page.locator('dialog[open]').waitFor();
+    await page.getByRole('button',{name:'Cancel',exact:true}).click();
+    assert.equal(await card.locator(':scope > .detail-body').isVisible(),true);
+  }
+  await page.locator('nav button[data-id=certificates]').click();
+  for(const [section,action] of [['radius-cas','ca-edit'],['radius-ca-materials','radius-material-ca'],['radius-client-materials','radius-material-client']]){
     const card=page.locator('#'+section),control=card.locator(`:scope > .card-head button[data-action=${action}]`);
     assert.equal(await card.locator(':scope > .detail-body').isVisible(),true);
     await control.focus();await page.keyboard.press('Enter');await page.locator('dialog[open]').waitFor();
@@ -923,6 +953,7 @@ const path = require('node:path');
   // RADIUS uses the existing source/selected-port owners. No server or
   // listener is enabled here; protocol interoperability is tested separately.
   const radiusCard=page.locator('#radius-config');
+  const certCard=page.locator('#certificates-config');
   const saveRadius=async()=>{await page.locator('dialog button[type=submit]').click();await page.locator('dialog[open]').waitFor({state:'hidden'});};
   const addServer=radiusCard.locator('#radius-servers button[data-action=radius-server]');
   await addServer.focus();
@@ -938,7 +969,8 @@ const path = require('node:path');
   let radiusState=await state();const radiusServer=radiusState.radius.servers[0];assert.ok(radiusServer.has_secret);assert.equal(radiusServer.enabled,false);
   await radiusCard.locator('.setting-row').filter({hasText:'Browser RADIUS'}).getByRole('button',{name:'Edit',exact:true}).click();
   assert.equal(await page.getByLabel('Shared secret',{exact:true}).inputValue(),'');await page.getByLabel('Label',{exact:true}).fill('Browser RADIUS renamed');await saveRadius();
-  await radiusCard.getByRole('button',{name:'Add CA certificate',exact:true}).click();
+  await page.locator('nav button[data-id=certificates]').click();
+  await certCard.getByRole('button',{name:'Add CA certificate',exact:true}).click();
   assert.equal(await page.locator('dialog [name=kind]').count(),0);
   assert.equal(await page.locator('dialog #client-key-fields').count(),0);
   await page.getByLabel('Label',{exact:true}).fill('Browser trust');
@@ -948,7 +980,7 @@ const path = require('node:path');
   assert.equal(await page.locator('dialog textarea[name=certificate]').inputValue(),'');
   await saveRadius();
   radiusState=await state();const trust=Object.values(radiusState.radius.materials).find(m=>m.label==='Browser trust');
-  const certRow=label=>radiusCard.locator('#radius-ca-materials .setting-row, #radius-client-materials .setting-row').filter({has:page.locator('b').filter({hasText:label})});
+  const certRow=label=>certCard.locator('#radius-ca-materials .setting-row, #radius-client-materials .setting-row').filter({has:page.locator('b').filter({hasText:label})});
   await certRow('Browser trust').getByRole('button',{name:'Edit',exact:true}).click();
   assert.equal(await page.locator('dialog textarea[name=certificate]').inputValue(),'');
   assert.equal(await page.locator('dialog [name=certificate_file]').inputValue(),'');
@@ -956,7 +988,7 @@ const path = require('node:path');
   assert.equal(await page.locator('dialog').textContent(),'');
   assert.ok((await state()).radius.materials[trust.id].has_certificate);
   // Client certificate/key files stay draft-only; saved bytes are never redisplayed.
-  await radiusCard.getByRole('button',{name:'Add certificate',exact:true}).click();
+  await certCard.getByRole('button',{name:'Add certificate',exact:true}).click();
   assert.equal(await page.locator('dialog [name=kind]').count(),0);
   assert.equal(await page.locator('dialog #client-key-fields').isVisible(),true);
   await page.getByLabel('Label',{exact:true}).fill('Browser client');
@@ -1033,12 +1065,12 @@ const path = require('node:path');
   assert.deepEqual((await state()).radius.materials,beforeInvalidMaterial);
   assert.equal(await page.locator('dialog textarea[name=certificate]').inputValue(),'not a certificate');await page.getByRole('button',{name:'Cancel',exact:true}).click();
   // A canceled asynchronous file read cannot submit or close the next dialog.
-  await radiusCard.getByRole('button',{name:'Add CA certificate',exact:true}).click();await page.getByLabel('Label',{exact:true}).fill('Canceled read');
+  await certCard.getByRole('button',{name:'Add CA certificate',exact:true}).click();await page.getByLabel('Label',{exact:true}).fill('Canceled read');
   await page.locator('dialog [name=certificate_file]').setInputFiles(process.env.SWITCHLAB_TEST_RADIUS_CA_FILE);
   await page.evaluate(()=>{window.originalFileRead=File.prototype.arrayBuffer;File.prototype.arrayBuffer=function(){return new Promise(resolve=>{window.releaseFileRead=()=>window.originalFileRead.call(this).then(resolve);});};});
   const beforeCanceledRead=mutations.length;await page.getByRole('button',{name:'Save changes',exact:true}).click();
   await page.waitForFunction(()=>!!window.releaseFileRead);await page.getByRole('button',{name:'Cancel',exact:true}).click();
-  await radiusCard.getByRole('button',{name:'Add CA certificate',exact:true}).click();await page.getByLabel('Label',{exact:true}).fill('Next dialog');
+  await certCard.getByRole('button',{name:'Add CA certificate',exact:true}).click();await page.getByLabel('Label',{exact:true}).fill('Next dialog');
   await page.evaluate(async()=>{await window.releaseFileRead();File.prototype.arrayBuffer=window.originalFileRead;delete window.originalFileRead;delete window.releaseFileRead;});
   await page.waitForTimeout(80);assert.equal(mutations.length,beforeCanceledRead);assert.equal(await page.getByLabel('Label',{exact:true}).inputValue(),'Next dialog');
   await page.getByRole('button',{name:'Cancel',exact:true}).click();assert.equal(await page.locator('dialog').textContent(),'');
@@ -1049,6 +1081,7 @@ const path = require('node:path');
   await page.getByRole('button',{name:'Save changes',exact:true}).click();await page.locator('dialog .form-error').filter({hasText:'Configuration changed while editing'}).waitFor();
   assert.deepEqual((await state()).radius.materials,staleMaterialBefore.radius.materials);await page.getByRole('button',{name:'Cancel',exact:true}).click();
   await clockRefresh(); // The next form must open after the deliberate stale case settles.
+  await page.locator('nav button[data-id=radius]').click();
   await radiusCard.getByRole('button',{name:'Add supplicant template',exact:true}).click();
   assert.equal(await page.locator('dialog [name=client_identity_id]').inputValue(),'');assert.ok((await page.locator('dialog [name=client_identity_id]').textContent()).includes('Browser client renamed'));assert.equal(await page.getByLabel('Expected server DNS name',{exact:true}).getAttribute('required'),null);
   await page.getByLabel('Template label',{exact:true}).fill('Browser supplicant');await page.locator('dialog [name=method]').selectOption('peap');
@@ -1067,7 +1100,7 @@ const path = require('node:path');
   radiusState=await state();assert.equal(radiusState.endpoints[endpoint.id].sources[0].supplicant.username,'custom-browser-inner');
   assert.equal(radiusState.endpoints[second.id].sources[0].supplicant.username,'inner-'+ 'x'.repeat(64));
   assert.ok(radiusState.endpoints[endpoint.id].sources[0].supplicant.has_password);
-  await page.locator('nav button[data-id=radius]').click();
+  await page.locator('nav button[data-id=certificates]').click();
   await certRow('Browser trust renamed').getByText('1 template · 2 copied source profiles',{exact:true}).waitFor();
   await certRow('Browser trust renamed').getByRole('button',{name:'Edit',exact:true}).click();
   await page.locator('dialog').getByRole('button',{name:'Delete',exact:true}).click();
@@ -1075,6 +1108,7 @@ const path = require('node:path');
   await page.locator('dialog').getByRole('button',{name:'Delete',exact:true}).click();
   await page.waitForFunction(()=>!!document.querySelector('dialog .form-error')?.textContent);
   assert.deepEqual((await state()).radius.materials,beforeReferencedDelete);await page.getByRole('button',{name:'Cancel',exact:true}).click();
+  await page.locator('nav button[data-id=radius]').click();
   await radiusCard.locator('.setting-row').filter({hasText:'Browser supplicant'}).getByRole('button',{name:'Edit',exact:true}).click();
   await page.getByLabel('Inner username',{exact:true}).fill('changed-template-only');await saveRadius();
   radiusState=await state();assert.equal(radiusState.endpoints[endpoint.id].sources[0].supplicant.username,'custom-browser-inner');assert.equal(radiusState.endpoints[second.id].sources[0].supplicant.username,'inner-'+ 'x'.repeat(64));
@@ -1232,7 +1266,7 @@ const path = require('node:path');
   assert.equal(radiusState.radius.accounting.targets.length,0);assert.equal(radiusState.radius.dynamic_authorization.senders.length,0);
   assert.equal(radiusState.radius.servers.length,1);assert.equal(radiusState.radius.servers[0].enabled,false);
   const radiusText=JSON.stringify(radiusState);for(const privateValue of ['synthetic-browser-radius-secret','synthetic-browser-peap-password','synthetic-browser-accounting-secret','synthetic-browser-das-secret','BEGIN CERTIFICATE'])assert.equal(radiusText.includes(privateValue),false);
-  await page.locator('nav button[data-id=radius]').click();
+  await page.locator('nav button[data-id=certificates]').click();
   console.log('RADIUS browser passed: independent disabled destinations, captured retry policy, sparse secrets, copied profiles/templates, unchanged carrier/colors, selected-port successful/pending/failed presentation, escaped unmerged authentication history, safe on-demand attributes, focus/disclosure/scroll refresh and mobile. Presentation samples do not authorize backend sessions.');
   // Import and PEM reads share the opening form's revision/lifetime boundary.
   // Canceled and replaced are distinct: neither may dispatch an import, while
@@ -1256,7 +1290,7 @@ const path = require('node:path');
       assert.equal((await page.request.post(new URL('/api/v1/clock/pause',fixtureURL).href,{headers:{'X-CSRF-Token':auth.csrf_token},data:{expected_configuration_revision:opened.configuration_revision}})).status(),200);
       if(outcome==='replaced'){
         await clockRefresh();
-        await radiusCard.getByRole('button',{name:'Add CA certificate',exact:true}).click();
+        await certCard.getByRole('button',{name:'Add CA certificate',exact:true}).click();
         await page.getByLabel('Label',{exact:true}).fill('Replacement import draft');
       }
     }
@@ -1448,7 +1482,7 @@ const path = require('node:path');
   await page.waitForFunction(()=>!document.querySelector('#toast').classList.contains('show'));
   await screenshot('settings.png');
   await page.setViewportSize({width:390,height:844});
-  for(const destination of ['snmp','radius','settings']){
+  for(const destination of ['snmp','radius','certificates','settings']){
     await page.locator(`nav button[data-id=${destination}]`).click();
     assert.equal(await page.locator(`nav button[data-id=${destination}]`).getAttribute('aria-current'),'page');
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
@@ -1460,6 +1494,13 @@ const path = require('node:path');
       assert.ok(controlBounds.length>0);
       for(const box of controlBounds)assert.ok(box.visible&&box.width>0&&box.height>0&&box.x>=0&&box.x+box.width<=390);
       await screenshot('radius-mobile.png');
+    }
+    if(destination==='certificates'){
+      for(const body of await certCard.locator(':scope > .card > .detail-body').all())assert.equal(await body.isVisible(),true);
+      const controlBounds=await certCard.locator('.card-head button').evaluateAll(controls=>controls.map(control=>{const box=control.getBoundingClientRect();return {x:box.x,width:box.width,height:box.height,visible:getComputedStyle(control).visibility==='visible'};}));
+      assert.ok(controlBounds.length>0);
+      for(const box of controlBounds)assert.ok(box.visible&&box.width>0&&box.height>0&&box.x>=0&&box.x+box.width<=390);
+      await screenshot('certificates-mobile.png');
     }
   }
   await page.locator('nav button[data-id=overview]').click();

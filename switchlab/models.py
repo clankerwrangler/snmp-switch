@@ -11,6 +11,7 @@ from typing import Annotated, Iterable, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pysnmp.proto.rfc1902 import ObjectIdentifier
 
+from .adcs_rpc import normalize_adcs_rpc_url, normalize_ca_name, normalize_ldap_host_input
 from .certsrv import extract_certsrv_scheme, normalize_certsrv_url, normalize_template_name
 
 
@@ -265,7 +266,7 @@ class RadiusMaterial(Record):
 class CertificateAuthority(Record):
     id: str = Field(default_factory=uid)
     label: str = Field(min_length=1, max_length=80)
-    kind: Literal["adcs_certsrv"] = "adcs_certsrv"
+    kind: Literal["adcs_certsrv", "adcs_rpc"] = "adcs_certsrv"
     url: str = Field(min_length=1, max_length=512)
     auth_mode: Literal["ntlm", "basic"] = "ntlm"
     username: str = Field(min_length=1, max_length=256)
@@ -274,6 +275,10 @@ class CertificateAuthority(Record):
     tls_verify: Literal["system", "trust_bundle", "insecure", "none"] = "system"
     tls_trust_id: str | None = Field(default=None, max_length=128)
     timeout_seconds: float = Field(default=15.0, ge=3.0, le=60.0, allow_inf_nan=False)
+    ca_name: str | None = Field(default=None, max_length=128)
+    ldap_host: str | None = Field(default=None, max_length=256)
+    ldap_port: int | None = Field(default=None, ge=1, le=65535)
+    ldap_transport: Literal["sasl", "ldaps", "starttls"] | None = None
 
     @field_validator("label")
     @classmethod
@@ -342,6 +347,49 @@ class CertificateAuthority(Record):
 
     @model_validator(mode="after")
     def valid_tls_policy(self):
+        if self.kind == "adcs_rpc":
+            if self.auth_mode != "ntlm":
+                raise ValueError("Native AD CS (MS-ICPR) supports NTLM authentication only")
+            self.url = normalize_adcs_rpc_url(self.url)
+            self.ca_name = normalize_ca_name(self.ca_name)
+            norm_ldap_host, embedded_port, hinted_transport = normalize_ldap_host_input(self.ldap_host)
+            self.ldap_host = norm_ldap_host
+            if embedded_port is not None and self.ldap_port is None:
+                self.ldap_port = embedded_port
+            if hinted_transport is not None and self.ldap_transport is None:
+                self.ldap_transport = hinted_transport
+
+            if self.ldap_transport is None:
+                if "tls_verify" in self.model_fields_set and self.tls_verify != "none":
+                    self.ldap_transport = "ldaps"
+                else:
+                    self.ldap_transport = "sasl"
+                    self.tls_verify = "none"
+                    self.tls_trust_id = None
+
+            if self.ldap_transport == "sasl":
+                if "tls_verify" in self.model_fields_set and self.tls_verify == "trust_bundle":
+                    raise ValueError(
+                        "Trusted CA TLS verification cannot be combined with LDAP SASL (port 389); "
+                        "select LDAPS or StartTLS."
+                    )
+                self.tls_verify = "none"
+                self.tls_trust_id = None
+            else:
+                if self.tls_verify == "none":
+                    raise ValueError("LDAPS and StartTLS require a TLS verification mode (system, trust_bundle, or insecure)")
+                if self.tls_verify == "trust_bundle":
+                    if not self.tls_trust_id:
+                        raise ValueError("Select a trusted CA certificate when TLS verification uses an imported CA")
+                else:
+                    self.tls_trust_id = None
+            return self
+
+        self.ca_name = None
+        self.ldap_host = None
+        self.ldap_port = None
+        self.ldap_transport = None
+
         explicit_scheme = extract_certsrv_scheme(self.url)
         if explicit_scheme == "https" and self.tls_verify == "none":
             raise ValueError(

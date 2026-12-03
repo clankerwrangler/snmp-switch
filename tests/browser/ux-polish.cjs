@@ -745,8 +745,8 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await screenshot('ux-vlans-desktop.png');
 
   await page.locator('nav button[data-id=radius]').click();
-  await page.locator('#radius-ca-materials').waitFor();
-  await page.locator('#radius-client-materials').waitFor();
+  await page.locator('#radius-access').waitFor();
+  await page.locator('#radius-templates').waitFor();
   // Verify inline RADIUS attribute policy VSA toggle updates immediately via PATCH /radius/settings.
   const vsaToggle = page.locator('#radius-accept-non-rfc');
   await vsaToggle.waitFor();
@@ -766,6 +766,16 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   const radiusRowMax = await page.locator('#radius-config .setting-row .row-buttons').evaluateAll(cells => Math.max(0, ...cells.map(c => c.querySelectorAll('button').length)));
   assert.ok(radiusRowMax <= 1, `RADIUS rows must stay calm (<=1 button), got ${radiusRowMax}`);
   await screenshot('ux-radius-desktop.png');
+
+  // Verify 1-click shortcut from RADIUS to dedicated Certificates page with all 3 PKI cards.
+  await page.locator('.page-heading button[data-action=nav][data-id=certificates]').click();
+  assert.equal(await page.locator('nav button[data-id=certificates]').getAttribute('aria-current'), 'page');
+  await page.locator('#radius-cas').waitFor();
+  await page.locator('#radius-ca-materials').waitFor();
+  await page.locator('#radius-client-materials').waitFor();
+  const certRowMax = await page.locator('#certificates-config .setting-row .row-buttons').evaluateAll(cells => Math.max(0, ...cells.map(c => c.querySelectorAll('button').length)));
+  assert.ok(certRowMax <= 2, `Certificate rows must stay calm (<=2 buttons), got ${certRowMax}`);
+  await screenshot('ux-certificates-desktop.png');
 
   await page.locator('nav button[data-id=topology]').click();
   assert.equal(await page.locator('#topology-map button').count(), 0, 'Topology map header must not duplicate Add/Connect buttons');
@@ -798,7 +808,7 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
 
   // Verify mobile viewport stacks Overview cards cleanly without overlap or horizontal overflow.
   await page.setViewportSize({width: 390, height: 844});
-  for (const dest of ['overview', 'snmp', 'radius', 'topology']) {
+  for (const dest of ['overview', 'snmp', 'radius', 'certificates', 'topology']) {
     await page.locator(`nav button[data-id=${dest}]`).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
     if (dest === 'overview') {

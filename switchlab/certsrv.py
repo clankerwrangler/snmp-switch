@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
+from cryptography.x509.oid import NameOID
 import httpx
 import spnego
 from spnego.channel_bindings import GssChannelBindings
@@ -129,6 +130,10 @@ class DiscoveredTemplate:
     id: str
     name: str
     display_name: str
+    schema_version: int | None = None
+    enrollee_supplies_subject: bool | None = None
+    client_auth: bool | None = None
+    requires_manager_approval: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -149,6 +154,76 @@ class DiscoveryResult:
     ca_certificate_pem: str | None = field(default=None, repr=False)
     ca_certificate_summary: dict | None = None
     tls_peer: TlsPeerInfo | None = None
+    ad_domain: str | None = None
+    discovered_cas: list[dict] = field(default_factory=list)
+    resolved_ca_name: str | None = None
+    rpc_reachable: bool | None = None
+
+
+def derive_ad_domain_from_dn(dn: str | None) -> str | None:
+    """Extract DNS domain from an AD Distinguished Name (e.g. DC=corp,DC=example -> corp.example)."""
+    if not dn or not isinstance(dn, str):
+        return None
+    parts: list[str] = []
+    for segment in dn.split(","):
+        item = segment.strip()
+        if item.upper().startswith("DC="):
+            label = item[3:].strip()
+            if label:
+                parts.append(label.lower())
+    if not parts:
+        return None
+    return ".".join(parts)
+
+
+def derive_ad_domain_from_hostname(host: str | None) -> str | None:
+    """Derive a DNS domain from an FQDN (strip leftmost label when non-IP with >=2 dots)."""
+    if not host or not isinstance(host, str):
+        return None
+    cleaned = host.strip().strip("[]").rstrip(".").lower()
+    if not cleaned:
+        return None
+    try:
+        ipaddress.ip_address(cleaned)
+        return None
+    except ValueError:
+        pass
+    labels = [p for p in cleaned.split(".") if p]
+    if len(labels) < 3:
+        return None
+    return ".".join(labels[1:])
+
+
+def derive_ad_domain_from_username(username: str | None) -> str | None:
+    """Derive a DNS domain from a UPN username (e.g. enroll@corp.example -> corp.example)."""
+    if not username or not isinstance(username, str) or "@" not in username:
+        return None
+    _, domain = username.rsplit("@", 1)
+    cleaned = domain.strip().rstrip(".").lower()
+    if not cleaned or "." not in cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    return cleaned
+
+
+def derive_ad_domain_from_cert_pem(ca_pem: str | None) -> str | None:
+    """Extract AD DNS domain from DC= RDNs of a CA certificate PEM bundle."""
+    if not ca_pem:
+        return None
+    try:
+        certs = x509.load_pem_x509_certificates(ca_pem.encode("utf-8"))
+    except Exception:
+        return None
+    for cert in certs:
+        dcs = [
+            str(attr.value).strip().lower()
+            for attr in cert.subject.get_attributes_for_oid(NameOID.DOMAIN_COMPONENT)
+            if str(attr.value).strip()
+        ]
+        if dcs:
+            # ASN.1 Name stores most-general RDN first (DC=example, DC=corp);
+            # reverse to obtain RFC 4514 / DNS order (corp.example).
+            return ".".join(reversed(dcs))
+    return None
 
 
 @dataclass(frozen=True)
@@ -1105,14 +1180,20 @@ async def test_connection(config: CertSrvConfig) -> DiscoveryResult:
                 )
 
         ca_pem, ca_summary = await _fetch_ca_chain(client, auth, config, latest_renewal)
+        target_host = urlsplit(config.url).hostname
         tls_peer = (
             _inspect_tls_peer(
                 peer_capture[0],
-                target_host=urlsplit(config.url).hostname,
+                target_host=target_host,
                 ca_pem=ca_pem,
             )
             if peer_capture
             else None
+        )
+        ad_domain = (
+            derive_ad_domain_from_cert_pem(ca_pem)
+            or derive_ad_domain_from_hostname(target_host)
+            or derive_ad_domain_from_username(config.username)
         )
         return DiscoveryResult(
             ca_type="enterprise" if is_enterprise else "standalone",
@@ -1120,6 +1201,7 @@ async def test_connection(config: CertSrvConfig) -> DiscoveryResult:
             ca_certificate_pem=ca_pem,
             ca_certificate_summary=ca_summary,
             tls_peer=tls_peer,
+            ad_domain=ad_domain,
         )
 
 

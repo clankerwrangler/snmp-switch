@@ -12,11 +12,13 @@ RADIUS for web-administrator login. Link state remains independent of access.
    Leave **Local source IP address** blank for automatic source selection. An explicit
    address must exist in the application's network namespace—not just on the
    Docker host. This bind address is separate from the advertised NAS IPv4 identity.
-2. For EAP, add a CA trust bundle and client identity under **RADIUS → Trusted CA
-   certificates** and **Client certificates (EAP-TLS)**. Upload or paste existing PEM
-   files, or generate a client CSR (using the **Machine**, **User**, or **Custom**
-   profile from **RADIUS**, an endpoint, or **Supplicant profiles** / templates) and
-   import the signed PEM or DER certificate. EAP-TLS templates and profiles can be
+2. For EAP, open **Certificates** (or follow **Manage certificates** from the
+   **RADIUS** header) to manage **Certificate authorities (AD CS)**, **Trusted CA
+   certificates**, and **Client certificates (EAP-TLS)**. Upload or paste existing PEM
+   files, generate a client CSR (using the **Machine**, **User**, or **Custom**
+   profile from **Certificates**, an endpoint, or **Supplicant profiles** / templates)
+   and import the signed PEM or DER certificate, or enroll directly against Windows AD
+   CS. EAP-TLS templates and profiles can be
    saved with a pending CSR or no client certificate yet and completed later by
    importing the signed certificate; live EAP-TLS authentication requires both a CA
    trust bundle and a signed client certificate with its matching private key. Then
@@ -61,20 +63,40 @@ text remains readable for export. Editing without replacement inputs retains
 saved material, canceling discards the draft, and referenced certificates or
 pending CSRs cannot be deleted.
 
-### Automated Windows AD CS (`/certsrv`) enrollment
+### Automated Windows AD CS enrollment (Native RPC/LDAP & Web `/certsrv`)
 
-Under **RADIUS → Trusted CA certificates → Certificate authorities (AD CS)**,
-configure one or more Windows AD CS Web Enrollment endpoints by entering the
-server FQDN or IP (for example, `ca.example.local` or `192.0.2.50:8443`, with an
-optional custom path when `/certsrv` is relocated; pasting a full `http://` or
-`https://` URL strips the scheme and selects the matching transport).
-Authentication supports NTLMv2 (with TLS Channel Binding Tokens over HTTPS for
-IIS Extended Protection) or HTTP Basic. Passwords can be saved encrypted at
-rest or omitted to prompt for a one-shot password on each test, enrollment, or
-fetch.
+Under **Certificates → Certificate authorities (AD CS)**, configure one or more
+Windows AD CS enrollment endpoints using either protocol mode:
 
-**Connection / TLS** controls both scheme and certificate verification in one
-setting so transport and TLS options cannot conflict:
+- **Native Windows AD CS — RPC + AD LDAP (`adcs_rpc`, default)** — connects directly
+  to Enterprise AD CS without IIS or `/certsrv` Web Enrollment:
+  - Discovers the Active Directory DNS domain (`RootDSE`), Enterprise CAs
+    (`CN=Enrollment Services`), full CA certificate chains
+    (`CN=Certification Authorities` and `CN=AIA`), and **all V1–V4 published
+    certificate templates** (including `Client Auth`, `Custom CN/SAN` vs
+    `AD account CN`, and `Approval` requirements) over pure-Python LDAPv3.
+  - Supports **LDAP 389 with SASL `GSS-SPNEGO` NTLMv2 signing & sealing** (default,
+    works out of the box even when LDAP Signing is enforced and LDAPS is not
+    configured), **LDAPS 636** (`system`, `trust_bundle`, or `insecure` with RFC 5929
+    Channel Binding Tokens), and **LDAP 389 + StartTLS**. When the CA runs on a
+    member server separate from a Domain Controller, set **Directory server override**
+    (`ldap_host` / `ldap_port`) for LDAP discovery while enrolling over SMB2/SMB3
+    port 445 (`\pipe\cert`) to the CA host.
+  - Submits CSRs and polls pending requests natively via `[MS-ICPR]`
+    (`ICertPassage::CertServerRequest`) over SMB2/SMB3 named pipe `\pipe\cert` with
+    DCE/RPC `RPC_C_AUTHN_WINNT` + `PKT_PRIVACY` NTLMv2 encryption.
+- **AD CS Web Enrollment — `/certsrv` (`adcs_certsrv`)** — connects to Windows AD CS
+  Web Enrollment over HTTP/HTTPS by entering the server FQDN or IP (for example,
+  `ca.example.local` or `192.0.2.50:8443`, with an optional custom path when
+  `/certsrv` is relocated; pasting a full `http://` or `https://` URL strips the
+  scheme and selects the matching transport). Supports NTLMv2 (with TLS Channel
+  Binding Tokens over HTTPS for IIS Extended Protection) or HTTP Basic.
+
+Passwords for both modes can be saved encrypted at rest or omitted to prompt for a
+one-shot password on each test, enrollment, or fetch.
+
+For **Web Enrollment (`/certsrv`)**, **Connection / TLS** controls both scheme and
+certificate verification in one setting so transport and TLS options cannot conflict:
 
 - **HTTPS — Verify using imported CA** (`trust_bundle`): verifies HTTPS against
   a CA from **Trusted CA certificates** (shared with EAP-TLS).
@@ -85,18 +107,24 @@ setting so transport and TLS options cannot conflict:
 - **HTTP — Plaintext (no TLS)** (`none`): connects over `http://` with no
   encryption; use only on a trusted lab network.
 
-- **Test & discover** authenticates to `/certsrv`, detects Enterprise versus
-  Standalone CA mode, lists published certificate templates (such as `User` or
-  `Machine`), inspects the live IIS TLS certificate for self-signed, issuer, or
-  Subject Alternative Name mismatches, and offers one-click **Import CA
-  certificate** to save the CA chain under **Trusted CA certificates**.
+- **Test & discover** verifies AD LDAP discovery and `\pipe\cert` reachability
+  (for `adcs_rpc`) or `/certsrv` authentication and IIS TLS certificate health (for
+  `adcs_certsrv`), detects Enterprise versus Standalone CA mode, discovers the AD
+  DNS domain and available Enterprise CA names, lists published certificate templates
+  with metadata badges (`Client Auth`, `Custom CN/SAN` vs `AD account CN`, `V1`–`V4`,
+  `Approval`), and offers one-click **Import CA certificate** to save the CA chain
+  under **Trusted CA certificates**.
 - **Generate CSR** places CA and template selection at the top when one or more
-  CAs are configured: selecting an Enterprise CA switches the preset control to
-  a single **Certificate template** selector (with automatic template loading
-  and CSR field prefilling), while **Manual CSR (sign offline)** and Standalone
-  CAs keep **CSR preset** (`Machine`, `User`, `Custom`). Private keys are
-  generated locally and never leave Switch Lab; only the public CSR is
-  submitted to `/certsrv`.
+  CAs are configured: selecting an Enterprise CA automatically fills **Domain** from
+  the discovered AD DNS domain (or derived from the CA certificate/hostname for
+  `/certsrv`) unless manually edited, recomputes CN/DNS SANs/UPN/Email SAN, switches
+  the preset control to a **Certificate template** selector prioritized for
+  `Client Auth` + `Custom CN/SAN` templates, and displays an inline heads-up before
+  enrolling if the selected template overrides the requested subject (`AD account CN`),
+  lacks Client Authentication EKU, or requires CA manager approval. **Manual CSR
+  (sign offline)** and Standalone CAs keep **CSR preset** (`Machine`, `User`,
+  `Custom`). Private keys are generated locally and never leave Switch Lab; only the
+  public CSR is submitted to AD CS.
 - Issued certificates install leaf-first chains immediately, record the actual
   signed certificate subject, and warn if AD CS overrode the requested Common
   Name (for example, when an Enterprise template uses **Build from this Active

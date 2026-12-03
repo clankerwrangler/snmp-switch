@@ -92,7 +92,7 @@ module.exports = async function csrChecks({page, screenshot}) {
   await page.evaluate(() => localStorage.removeItem('switchlab:csr-domain'));
 
   // 0. Verify file upload auto-fills Label from filename basename when Label is blank.
-  await page.locator('nav button[data-id=radius]').click();
+  await page.locator('nav button[data-id=certificates]').click();
   await page.locator('#radius-ca-materials').getByRole('button', {name: 'Add CA certificate', exact: true}).click();
   await dialog.locator('[name=certificate_file]').setInputFiles({
     name: 'corp-root-ca.pem',
@@ -240,8 +240,8 @@ module.exports = async function csrChecks({page, screenshot}) {
   await epRow.getByText('CSR pending', {exact: true}).waitFor();
   assert.deepEqual(await epRow.locator('.row-actions button').evaluateAll(bs => bs.map(b => b.getAttribute('aria-label'))), ['Edit']);
 
-  // 3. RADIUS -> Client certificates: pending CSR row shows single calm Manage icon button opening full CSR management modal.
-  await page.locator('nav button[data-id=radius]').click();
+  // 3. Certificates -> Client certificates: pending CSR row shows single calm Manage icon button opening full CSR management modal.
+  await page.locator('nav button[data-id=certificates]').click();
   const clientCard = page.locator('#radius-client-materials');
   const pendingRow = clientCard.locator('.setting-row').filter({has: page.locator('b', {hasText: 'workstation-01'})});
   await pendingRow.getByText('CSR pending', {exact: true}).waitFor();
@@ -284,7 +284,8 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.equal(postImportState.endpoints[ws.id].sources[0].supplicant.client_identity_id, pendingMat1.id);
   assert.equal(postImportState.radius.materials[pendingMat1.id].status, 'ready');
 
-  // 4. Supplicant templates: save certless EAP-TLS template -> User CSR preset + cross-field domain sync + Custom mode -> pending CSR -> PEM chain import!
+  // 4. Supplicant templates (on RADIUS): save certless EAP-TLS template -> User CSR preset + cross-field domain sync + Custom mode -> pending CSR -> PEM chain import!
+  await page.locator('nav button[data-id=radius]').click();
   const tplCard = page.locator('#radius-templates');
   await tplCard.getByRole('button', {name: 'Add supplicant template', exact: true}).click();
   await dialog.getByLabel('Template label', {exact: true}).fill('User TLS template');
@@ -347,7 +348,8 @@ module.exports = async function csrChecks({page, screenshot}) {
   await dialog.waitFor({state: 'hidden'});
   await tplRow.getByText('CSR pending', {exact: true}).waitFor();
 
-  // Import signed PEM chain onto alice@corp.example via Manage -> Import signed cert -> template amber pill disappears!
+  // Import signed PEM chain onto alice@corp.example via Certificates -> Manage -> Import signed cert -> template amber pill disappears!
+  await page.locator('nav button[data-id=certificates]').click();
   const aliceRow = clientCard.locator('.setting-row').filter({has: page.locator('b', {hasText: 'alice@corp.example'})});
   await aliceRow.getByRole('button', {name: 'Manage', exact: true}).click();
   await dialog.getByRole('button', {name: 'Import signed cert', exact: true}).click();
@@ -356,6 +358,7 @@ module.exports = async function csrChecks({page, screenshot}) {
   await dialog.locator('textarea[name=signed_cert]').fill(signedPemChain);
   await dialog.getByRole('button', {name: 'Import certificate', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
+  await page.locator('nav button[data-id=radius]').click();
   assert.equal(await tplRow.getByText('CSR pending', {exact: true}).count(), 0);
   assert.equal(await tplRow.getByText('No client cert', {exact: true}).count(), 0);
 
@@ -393,10 +396,10 @@ module.exports = async function csrChecks({page, screenshot}) {
   assert.equal(exportText.includes('PRIVATE KEY'), false);
   assert.equal(exportText.includes('BEGIN CERTIFICATE REQUEST'), false);
 
-  // Verify mobile 390px layout has zero horizontal overflow across overview, endpoints, radius
+  // Verify mobile 390px layout has zero horizontal overflow across overview, endpoints, radius, certificates
   // and that long modal titles never collide with the top-right close button.
   await page.setViewportSize({width: 390, height: 844});
-  for (const dest of ['overview', 'endpoints', 'radius']) {
+  for (const dest of ['overview', 'endpoints', 'radius', 'certificates']) {
     await page.locator(`nav button[data-id=${dest}]`).click();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `Mobile overflow on ${dest}`);
   }
@@ -439,10 +442,9 @@ module.exports = async function csrChecks({page, screenshot}) {
     atZeroSwitches = true;
     await page.locator('#topology-switches').getByText('No virtual switches yet').waitFor();
 
-    // Navigate to RADIUS at 0 switches and create a Client CSR, a CA cert, and a Supplicant template.
-    await page.locator('nav button[data-id=radius]').click();
-    await page.locator('.radius-empty-notice').getByText('No virtual switches yet').waitFor();
-    assert.equal(await page.locator('#radius-access').count(), 0);
+    // Navigate to Certificates at 0 switches and create a Client CSR and a Trusted CA cert (no switch required).
+    await page.locator('nav button[data-id=certificates]').click();
+    await page.locator('#radius-cas').waitFor();
     const caCard = page.locator('#radius-ca-materials');
     const tplCard = page.locator('#radius-templates');
 
@@ -467,6 +469,11 @@ module.exports = async function csrChecks({page, screenshot}) {
     await dialog.getByRole('button', {name: 'Save changes', exact: true}).click();
     await dialog.waitFor({state: 'hidden'});
     await caCard.locator('.setting-row').filter({hasText: 'Zero-Switch-CA'}).waitFor();
+
+    // Navigate to RADIUS at 0 switches -> notice + Supplicant templates remain visible and editable.
+    await page.locator('nav button[data-id=radius]').click();
+    await page.locator('.radius-empty-notice').getByText('No virtual switches yet').waitFor();
+    assert.equal(await page.locator('#radius-access').count(), 0);
 
     // Create a Supplicant template at 0 switches referencing both -> immediately visible in #radius-templates.
     await tplCard.getByRole('button', {name: 'Add supplicant template', exact: true}).click();

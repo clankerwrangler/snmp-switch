@@ -1435,6 +1435,11 @@ class Topology:
                     fields["password"] = None
                 elif "password" not in fields or fields["password"] in (None, ""):
                     fields["password"] = previous.password
+                if fields.get("ldap_transport") == "sasl" and "tls_verify" not in fields:
+                    fields["tls_verify"] = "none"
+                    fields["tls_trust_id"] = None
+                if fields.get("kind") == "adcs_rpc" and previous.kind != "adcs_rpc" and "auth_mode" not in fields:
+                    fields["auth_mode"] = "ntlm"
             else:
                 if clear_password or fields.get("password") in (None, ""):
                     fields["password"] = None

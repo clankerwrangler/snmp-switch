@@ -4587,7 +4587,10 @@
             "anyOf": [
               {
                 "type": "string",
-                "const": "adcs_certsrv"
+                "enum": [
+                  "adcs_certsrv",
+                  "adcs_rpc"
+                ]
               },
               {
                 "type": "null"
@@ -4700,6 +4703,59 @@
             ],
             "title": "Timeout Seconds"
           },
+          "ca_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ca Name"
+          },
+          "ldap_host": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ldap Host"
+          },
+          "ldap_port": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 65535.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ldap Port"
+          },
+          "ldap_transport": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "sasl",
+                  "ldaps",
+                  "starttls"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ldap Transport"
+          },
           "import_trust_bundle": {
             "type": "boolean",
             "title": "Import Trust Bundle",
@@ -4798,7 +4854,10 @@
             "anyOf": [
               {
                 "type": "string",
-                "const": "adcs_certsrv"
+                "enum": [
+                  "adcs_certsrv",
+                  "adcs_rpc"
+                ]
               },
               {
                 "type": "null"
@@ -4903,6 +4962,55 @@
               }
             ],
             "title": "Timeout Seconds"
+          },
+          "ca_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ca Name"
+          },
+          "ldap_host": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ldap Host"
+          },
+          "ldap_port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ldap Port"
+          },
+          "ldap_transport": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "sasl",
+                  "ldaps",
+                  "starttls"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ldap Transport"
           },
           "clear_password": {
             "anyOf": [

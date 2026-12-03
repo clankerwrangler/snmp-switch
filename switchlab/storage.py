@@ -129,6 +129,13 @@ def compose_configuration(lab, startup, *, legacy=False):
                 material.setdefault("enrollment_request_id", None)
                 material.setdefault("enrollment_template", None)
                 material.setdefault("enrollment_status", None)
+    if isinstance(raw.get("radius"), dict) and isinstance(raw["radius"].get("certificate_authorities"), dict):
+        for ca in raw["radius"]["certificate_authorities"].values():
+            if isinstance(ca, dict):
+                ca.setdefault("ca_name", None)
+                ca.setdefault("ldap_host", None)
+                ca.setdefault("ldap_port", None)
+                ca.setdefault("ldap_transport", None)
     if isinstance(raw.get("vlans"), dict):
         for vlan in raw["vlans"].values():
             if isinstance(vlan, dict):

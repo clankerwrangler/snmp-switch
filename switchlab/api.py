@@ -21,6 +21,14 @@ from cryptography.fernet import Fernet
 from pydantic import Field, ValidationError, create_model, model_validator
 
 from .engine import CommandError
+from .adcs_rpc import (
+    AdcsRpcConfig,
+    AdcsRpcError,
+    fetch_issued as adcs_rpc_fetch_issued,
+    parse_adcs_rpc_host_port,
+    submit_csr as adcs_rpc_submit_csr,
+    test_connection as adcs_rpc_test_connection,
+)
 from .certsrv import (
     CertSrvConfig,
     CertSrvError,
@@ -180,7 +188,7 @@ CertificateAuthorityWrite = create_model(
 class CertificateAuthorityTest(Record):
     ca_id: str | None = Field(default=None, max_length=128)
     label: str | None = Field(default=None, max_length=80)
-    kind: Literal["adcs_certsrv"] | None = None
+    kind: Literal["adcs_certsrv", "adcs_rpc"] | None = None
     url: str | None = Field(default=None, max_length=512)
     auth_mode: Literal["ntlm", "basic"] | None = None
     username: str | None = Field(default=None, max_length=256)
@@ -189,6 +197,10 @@ class CertificateAuthorityTest(Record):
     tls_verify: Literal["system", "trust_bundle", "insecure", "none"] | None = None
     tls_trust_id: str | None = Field(default=None, max_length=128)
     timeout_seconds: float | None = Field(default=None, ge=3.0, le=60.0, allow_inf_nan=False)
+    ca_name: str | None = Field(default=None, max_length=128)
+    ldap_host: str | None = Field(default=None, max_length=256)
+    ldap_port: int | None = Field(default=None, ge=1, le=65535)
+    ldap_transport: Literal["sasl", "ldaps", "starttls"] | None = None
     import_trust_bundle: bool = False
     trust_bundle_label: str | None = Field(default=None, max_length=80)
     expected_revision: int | None = Field(default=None, ge=0)
@@ -683,12 +695,12 @@ def create_app(store=None, configuration=None):
     mutation("POST", "/radius/cas", CertificateAuthorityWrite, "ca-save")
     mutation("DELETE", "/radius/cas/{id}", Revision, "ca-delete", lambda d, p: {"id": p["id"]})
 
-    def _resolve_certsrv_config(
+    def _resolve_ca_runtime_config(
         topology: Topology,
         *,
         ca: CertificateAuthority,
         override_password: str | None = None,
-    ) -> CertSrvConfig:
+    ) -> CertSrvConfig | AdcsRpcConfig:
         password = override_password if override_password else ca.password
         if not password:
             raise HTTPException(
@@ -701,6 +713,21 @@ def create_app(store=None, configuration=None):
             if trust is None or trust.kind != "ca" or not trust.certificate:
                 raise HTTPException(422, "Configured TLS trust bundle was not found")
             trust_pem = trust.certificate
+        if ca.kind == "adcs_rpc":
+            host, port = parse_adcs_rpc_host_port(ca.url)
+            return AdcsRpcConfig(
+                host=host,
+                port=port,
+                username=ca.username,
+                password=password,
+                ca_name=ca.ca_name,
+                ldap_host=ca.ldap_host,
+                ldap_port=ca.ldap_port,
+                ldap_transport=ca.ldap_transport or "sasl",
+                tls_verify=ca.tls_verify,
+                tls_trust_pem=trust_pem,
+                timeout_seconds=ca.timeout_seconds,
+            )
         return CertSrvConfig(
             url=ca.url,
             auth_mode=ca.auth_mode,
@@ -729,6 +756,11 @@ def create_app(store=None, configuration=None):
             )
             if draft.get("password") in (None, ""):
                 draft.pop("password", None)
+            if draft.get("ldap_transport") == "sasl" and "tls_verify" not in draft:
+                draft["tls_verify"] = "none"
+                draft["tls_trust_id"] = None
+            if draft.get("kind") == "adcs_rpc" and merged.get("kind") != "adcs_rpc" and "auth_mode" not in draft:
+                draft["auth_mode"] = "ntlm"
             merged.update(draft)
             if not merged.get("label"):
                 merged["label"] = "Certificate Authority"
@@ -736,23 +768,37 @@ def create_app(store=None, configuration=None):
                 ca_obj = CertificateAuthority.model_validate(merged)
             except ValidationError:
                 raise
-            certsrv_cfg = _resolve_certsrv_config(topology, ca=ca_obj, override_password=body.password)
+            runtime_cfg = _resolve_ca_runtime_config(topology, ca=ca_obj, override_password=body.password)
             desired_label = (body.trust_bundle_label or "").strip() or f"{ca_obj.label} CA"
             if len(desired_label) > 80:
                 desired_label = desired_label[:80]
 
         try:
-            discovery = await certsrv_test_connection(certsrv_cfg)
-        except CertSrvError as exc:
+            if isinstance(runtime_cfg, AdcsRpcConfig):
+                discovery = await adcs_rpc_test_connection(runtime_cfg)
+            else:
+                discovery = await certsrv_test_connection(runtime_cfg)
+        except (CertSrvError, AdcsRpcError) as exc:
             raise HTTPException(502, exc.message) from None
+
+        def _serialize_template(t) -> dict[str, Any]:
+            item: dict[str, Any] = {"id": t.id, "name": t.name, "display_name": t.display_name}
+            if t.schema_version is not None:
+                item["schema_version"] = t.schema_version
+            if t.enrollee_supplies_subject is not None:
+                item["enrollee_supplies_subject"] = t.enrollee_supplies_subject
+            if t.client_auth is not None:
+                item["client_auth"] = t.client_auth
+            if t.requires_manager_approval is not None:
+                item["requires_manager_approval"] = t.requires_manager_approval
+            return item
 
         response: dict[str, Any] = {
             "ok": True,
+            "kind": ca_obj.kind,
             "ca_type": discovery.ca_type,
-            "templates": [
-                {"id": t.id, "name": t.name, "display_name": t.display_name}
-                for t in discovery.templates
-            ],
+            "ad_domain": discovery.ad_domain,
+            "templates": [_serialize_template(t) for t in discovery.templates],
             "ca_certificate": discovery.ca_certificate_summary,
             "tls_peer": (
                 {
@@ -767,6 +813,9 @@ def create_app(store=None, configuration=None):
                 if discovery.tls_peer is not None
                 else None
             ),
+            "discovered_cas": discovery.discovered_cas,
+            "resolved_ca_name": discovery.resolved_ca_name,
+            "rpc_reachable": discovery.rpc_reachable,
             "revision": topology.revision,
             "configuration_revision": topology.configuration_revision,
         }
@@ -871,19 +920,27 @@ def create_app(store=None, configuration=None):
                 raise HTTPException(404, "Certificate authority not found")
             if len(topology.materials) >= LAB_MATERIAL_LIMIT:
                 raise HTTPException(422, f"At most {LAB_MATERIAL_LIMIT} RADIUS materials")
-            certsrv_cfg = _resolve_certsrv_config(topology, ca=ca, override_password=body.password)
+            runtime_cfg = _resolve_ca_runtime_config(topology, ca=ca, override_password=body.password)
             effective_template = body.template or ca.default_template
 
         generated = await asyncio.to_thread(generate_csr, params)
         key_spki = private_key_spki(generated.private_key_pem)
         try:
-            outcome = await certsrv_submit_csr(
-                certsrv_cfg,
-                generated.csr_pem,
-                template=effective_template,
-                expected_public_key_spki=key_spki,
-            )
-        except CertSrvError as exc:
+            if isinstance(runtime_cfg, AdcsRpcConfig):
+                outcome = await adcs_rpc_submit_csr(
+                    runtime_cfg,
+                    generated.csr_pem,
+                    template=effective_template,
+                    expected_public_key_spki=key_spki,
+                )
+            else:
+                outcome = await certsrv_submit_csr(
+                    runtime_cfg,
+                    generated.csr_pem,
+                    template=effective_template,
+                    expected_public_key_spki=key_spki,
+                )
+        except (CertSrvError, AdcsRpcError) as exc:
             raise HTTPException(502, exc.message) from None
 
         payload: dict[str, Any] = {
@@ -929,7 +986,7 @@ def create_app(store=None, configuration=None):
             ca = topology.certificate_authorities.get(body.ca_id)
             if ca is None:
                 raise HTTPException(404, "Certificate authority not found")
-            certsrv_cfg = _resolve_certsrv_config(topology, ca=ca, override_password=body.password)
+            runtime_cfg = _resolve_ca_runtime_config(topology, ca=ca, override_password=body.password)
             effective_template = body.template or ca.default_template
             csr_pem = mat.csr
             try:
@@ -938,13 +995,21 @@ def create_app(store=None, configuration=None):
                 raise HTTPException(422, "Stored private key could not be loaded") from None
 
         try:
-            outcome = await certsrv_submit_csr(
-                certsrv_cfg,
-                csr_pem,
-                template=effective_template,
-                expected_public_key_spki=key_spki,
-            )
-        except CertSrvError as exc:
+            if isinstance(runtime_cfg, AdcsRpcConfig):
+                outcome = await adcs_rpc_submit_csr(
+                    runtime_cfg,
+                    csr_pem,
+                    template=effective_template,
+                    expected_public_key_spki=key_spki,
+                )
+            else:
+                outcome = await certsrv_submit_csr(
+                    runtime_cfg,
+                    csr_pem,
+                    template=effective_template,
+                    expected_public_key_spki=key_spki,
+                )
+        except (CertSrvError, AdcsRpcError) as exc:
             raise HTTPException(502, exc.message) from None
 
         payload: dict[str, Any] = {
@@ -990,7 +1055,7 @@ def create_app(store=None, configuration=None):
             ca = topology.certificate_authorities.get(ca_id)
             if ca is None:
                 raise HTTPException(404, "Certificate authority not found")
-            certsrv_cfg = _resolve_certsrv_config(topology, ca=ca, override_password=body.password)
+            runtime_cfg = _resolve_ca_runtime_config(topology, ca=ca, override_password=body.password)
             req_id = mat.enrollment_request_id
             try:
                 key_spki = private_key_spki(mat.private_key, mat.key_password)
@@ -998,12 +1063,19 @@ def create_app(store=None, configuration=None):
                 raise HTTPException(422, "Stored private key could not be loaded") from None
 
         try:
-            outcome = await certsrv_fetch_issued(
-                certsrv_cfg,
-                req_id,
-                expected_public_key_spki=key_spki,
-            )
-        except CertSrvError as exc:
+            if isinstance(runtime_cfg, AdcsRpcConfig):
+                outcome = await adcs_rpc_fetch_issued(
+                    runtime_cfg,
+                    req_id,
+                    expected_public_key_spki=key_spki,
+                )
+            else:
+                outcome = await certsrv_fetch_issued(
+                    runtime_cfg,
+                    req_id,
+                    expected_public_key_spki=key_spki,
+                )
+        except (CertSrvError, AdcsRpcError) as exc:
             raise HTTPException(502, exc.message) from None
 
         if outcome.status == "pending_approval":

@@ -30,14 +30,65 @@ type AdvanceOperation = {id:string;status:string;start_ms:number;target_ms:numbe
 type TopologyState = {switches:TopologySwitch[];links:TopologyLink[];endpoint_attachments?:Record<string,TopologyEndpointAttachment>;endpoint_communications?:Record<string,EndpointCommStatus>;paused:boolean;simulation_ms:number;revision:number;configuration_revision:number;advance?:AdvanceOperation|null;fixed_ports?:{snmp:number|null;coa:number|null};endpoints?:Record<string,Endpoint>;radius?:{materials?:Record<string,any>;templates?:Record<string,any>;certificate_authorities?:Record<string,any>};warning?:string|null};
 type State = {switch_id:string;powered_on:boolean;configuration_status:{unsaved:boolean;startup_revision:number};radius:any;advance:AdvanceOperation|null;authentication_sessions:AuthSession[];authentication_clients:AuthClient[];lldp_neighbors:LldpNeighbor[];lldp_stats:Record<string,number>;topology_summary:{switch_count:number;link_count:number};revision:number;configuration_revision:number;simulation_ms:number;uptime:number;paused:boolean;ports:Record<string,Port>;endpoints:Record<string,Endpoint>;vlans:Record<string,{vid:number;name:string;fdb_id:number;svi_ip?:string|null}>;attachments:Record<string,string>;fdb:any[];arp:ArpEntry[];l3_interfaces:L3Interface[];endpoint_communications:Record<string,EndpointCommStatus>;switch:any;snmp:any;snmp_status:any;credentials:Record<string,any>;groups:Record<string,any>;targets:Record<string,any>;views:Record<string,any>;counters:any;warning:string|null;fixed_ports:{snmp:number|null;coa:number|null}};
 type ManagementAuth = {authenticated:boolean;setup_required?:boolean;csrf_token:string|null;provider:'local-admin'|'local-viewer'|null;role:'admin'|'viewer'|null;permissions:string[];providers?:string[]};
-type DiscoveredCaTemplate = {id:string;name:string;display_name:string};
+type DiscoveredCaTemplate = {
+  id:string;
+  name:string;
+  display_name:string;
+  schema_version?:number|null;
+  enrollee_supplies_subject?:boolean|null;
+  client_auth?:boolean|null;
+  requires_manager_approval?:boolean|null;
+};
+type DiscoveredEnterpriseCa = {
+  name:string;
+  dns_hostname?:string|null;
+  template_count?:number;
+  has_ca_certificate?:boolean;
+};
 type TlsPeerInfo = {subject:string;issuer:string;san_dns:string[];san_ips:string[];self_signed:boolean;issued_by_ca:boolean|null;matches_host:boolean|null};
-type DiscoveredCaInfo = {ca_type:'enterprise'|'standalone';templates:DiscoveredCaTemplate[];ca_certificate?:{subject:string;issuer:string;not_before:string;not_after:string;sha256_fingerprint:string;chain_length:number}|null;tls_peer?:TlsPeerInfo|null};
+type DiscoveredCaInfo = {
+  kind?:'adcs_certsrv'|'adcs_rpc';
+  ca_type:'enterprise'|'standalone';
+  ad_domain?:string|null;
+  templates:DiscoveredCaTemplate[];
+  ca_certificate?:{subject:string;issuer:string;not_before:string;not_after:string;sha256_fingerprint:string;chain_length:number}|null;
+  tls_peer?:TlsPeerInfo|null;
+  discovered_cas?:DiscoveredEnterpriseCa[];
+  resolved_ca_name?:string|null;
+  rpc_reachable?:boolean|null;
+};
 const emptyTopology=():TopologyState=>({switches:[],links:[],endpoint_attachments:{},endpoint_communications:{},paused:false,simulation_ms:0,revision:0,configuration_revision:0,advance:null,fixed_ports:{snmp:null,coa:null},endpoints:{},radius:{materials:{},templates:{},certificate_authorities:{}},warning:null});
 let state:State|null=null, topology:TopologyState=emptyTopology(), activeSwitch:string|null=null, switchEpoch=0, csrf='', page='overview', selected='', events:any[]=[], search='', ready=false;
 const CA_DISCOVERY_CACHE_KEY='switchlab:ca-discovery';
 const discoveredCas=new Map<string,DiscoveredCaInfo>();
 let discoveryCacheLoaded=false;
+function normalizeDiscoveredTemplates(raw:any):DiscoveredCaTemplate[]{
+  if(!Array.isArray(raw))return [];
+  return raw
+    .filter((t:any)=>t&&typeof t.id==='string'&&typeof t.name==='string')
+    .map((t:any)=>({
+      id:t.id,
+      name:t.name,
+      display_name:typeof t.display_name==='string'?t.display_name:t.name,
+      ...(typeof t.schema_version==='number'?{schema_version:t.schema_version}:{}),
+      ...(typeof t.enrollee_supplies_subject==='boolean'?{enrollee_supplies_subject:t.enrollee_supplies_subject}:{}),
+      ...(typeof t.client_auth==='boolean'?{client_auth:t.client_auth}:{}),
+      ...(typeof t.requires_manager_approval==='boolean'?{requires_manager_approval:t.requires_manager_approval}:{}),
+    }));
+}
+function discoveryFromApiResponse(res:any):DiscoveredCaInfo{
+  return {
+    kind:res.kind==='adcs_rpc'?'adcs_rpc':'adcs_certsrv',
+    ca_type:res.ca_type==='enterprise'?'enterprise':'standalone',
+    ad_domain:typeof res.ad_domain==='string'&&res.ad_domain.trim()?res.ad_domain.trim().toLowerCase():null,
+    templates:normalizeDiscoveredTemplates(res.templates),
+    ca_certificate:res.ca_certificate??null,
+    tls_peer:res.tls_peer??null,
+    discovered_cas:Array.isArray(res.discovered_cas)?res.discovered_cas:[],
+    resolved_ca_name:typeof res.resolved_ca_name==='string'&&res.resolved_ca_name.trim()?res.resolved_ca_name.trim():null,
+    rpc_reachable:typeof res.rpc_reachable==='boolean'?res.rpc_reachable:null,
+  };
+}
 function ensureDiscoveryCacheLoaded(){
   if(discoveryCacheLoaded)return;
   discoveryCacheLoaded=true;
@@ -49,10 +100,15 @@ function ensureDiscoveryCacheLoaded(){
     for(const [cid,entry] of Object.entries(parsed as Record<string,any>)){
       if(!cid||discoveredCas.has(cid))continue;
       if(!entry||(entry.ca_type!=='enterprise'&&entry.ca_type!=='standalone')||!Array.isArray(entry.templates))continue;
-      const templates:DiscoveredCaTemplate[]=entry.templates
-        .filter((t:any)=>t&&typeof t.id==='string'&&typeof t.name==='string')
-        .map((t:any)=>({id:t.id,name:t.name,display_name:typeof t.display_name==='string'?t.display_name:t.name}));
-      discoveredCas.set(cid,{ca_type:entry.ca_type,templates});
+      discoveredCas.set(cid,{
+        kind:entry.kind==='adcs_rpc'?'adcs_rpc':'adcs_certsrv',
+        ca_type:entry.ca_type,
+        ad_domain:typeof entry.ad_domain==='string'&&entry.ad_domain.trim()?entry.ad_domain.trim().toLowerCase():null,
+        templates:normalizeDiscoveredTemplates(entry.templates),
+        discovered_cas:Array.isArray(entry.discovered_cas)?entry.discovered_cas:[],
+        resolved_ca_name:typeof entry.resolved_ca_name==='string'&&entry.resolved_ca_name.trim()?entry.resolved_ca_name.trim():null,
+        rpc_reachable:typeof entry.rpc_reachable==='boolean'?entry.rpc_reachable:null,
+      });
     }
   }catch{/* ignore malformed/unavailable storage */}
 }
@@ -60,10 +116,18 @@ function persistDiscoveryCache(){
   try{
     const activeCas=labCas();
     const hasActive=Object.keys(activeCas).length>0;
-    const out:Record<string,{ca_type:'enterprise'|'standalone';templates:DiscoveredCaTemplate[]}>={};
+    const out:Record<string,any>={};
     for(const [cid,info] of discoveredCas.entries()){
       if(hasActive&&!(cid in activeCas))continue;
-      out[cid]={ca_type:info.ca_type,templates:info.templates};
+      out[cid]={
+        kind:info.kind,
+        ca_type:info.ca_type,
+        ad_domain:info.ad_domain??null,
+        templates:info.templates,
+        discovered_cas:info.discovered_cas??[],
+        resolved_ca_name:info.resolved_ca_name??null,
+        rpc_reachable:info.rpc_reachable??null,
+      };
     }
     localStorage.setItem(CA_DISCOVERY_CACHE_KEY,JSON.stringify(out));
   }catch{/* ignore storage unavailability */}
@@ -473,7 +537,7 @@ function render(mode:'immediate'|'async'|'poll'='immediate'){
   }else{
     selected='';lastClickedPort='';selectedPorts.clear();
   }
-  const navigation:readonly [string,UiIconName,string][]=[['overview','nav-overview','Switch overview'],['topology','nav-topology','Topology'],['endpoints','nav-endpoints','Endpoint library'],['vlans','nav-vlans','VLANs'],['fdb','nav-fdb','MAC address table'],['arp','nav-arp','ARP table'],['events','nav-events','Event history'],['snmp','nav-snmp','SNMP'],['radius','nav-radius','RADIUS'],['settings','nav-settings','Settings']];
+  const navigation:readonly [string,UiIconName,string][]=[['overview','nav-overview','Switch overview'],['topology','nav-topology','Topology'],['endpoints','nav-endpoints','Endpoint library'],['vlans','nav-vlans','VLANs'],['fdb','nav-fdb','MAC address table'],['arp','nav-arp','ARP table'],['events','nav-events','Event history'],['snmp','nav-snmp','SNMP'],['radius','nav-radius','RADIUS'],['certificates','nav-certificates','Certificates'],['settings','nav-settings','Settings']];
   const switchCount=topology.switches.length;
   const multiSwitch=switchCount>1;
   const poweredOn=s?s.powered_on!==false:true;
@@ -490,7 +554,9 @@ function render(mode:'immediate'|'async'|'poll'='immediate'){
   const configActions=s
     ? `<div class="configuration-actions">${!poweredOn?'<span id="power-status" class="pill off" role="status">Powered off</span>':''}<span id="configuration-status" class="config-pill ${unsaved?'unsaved':'saved'}" role="status">${unsaved?'<i class="unsaved-dot" aria-hidden="true"></i>':''}${unsaved?'Unsaved changes':'Saved'}</span>${unsaved?iconBtn('save','save-configuration','Save configuration',{elId:'save-configuration',cls:'icon-btn-primary save-highlight',tooltip:'Save configuration to startup'}):''}${powerBtn}${iconBtn('rotate-ccw','reboot-top','Reboot switch',{elId:'reboot-switch',tooltip:poweredOn?'Reboot switch (restore startup config)':'Switch is powered off',disabled:!poweredOn})}</div>`
     : `<div class="configuration-actions">${button(`${uiIcon('plus')}<span>Add switch</span>`,'new-switch','','primary btn-with-icon')}</div>`;
-  const headingAction=multiSwitch&&(page==='snmp'||page==='radius'||page==='vlans')?iconBtn('copy-switch','copy-switch-settings',page==='vlans'?'Copy VLANs from switch':'Copy from switch',{id:page,tooltip:page==='vlans'?'Copy VLANs from another switch…':'Copy settings from another switch…'}):'';
+  const copyAction=multiSwitch&&(page==='snmp'||page==='radius'||page==='vlans')?iconBtn('copy-switch','copy-switch-settings',page==='vlans'?'Copy VLANs from switch':'Copy from switch',{id:page,tooltip:page==='vlans'?'Copy VLANs from another switch…':'Copy settings from another switch…'}):'';
+  const radiusCertShortcut=page==='radius'?button(`<span>Manage certificates</span>${uiIcon('arrow-right','ui-icon-sm')}`,'nav','certificates','subtle btn-with-icon'):'';
+  const headingAction=[radiusCertShortcut,copyAction].filter(Boolean).join('');
   const paused=labPaused(),adv=labAdvance();
   const miniStatus=!s
     ? pill('No switches','off')
@@ -505,7 +571,7 @@ function render(mode:'immediate'|'async'|'poll'='immediate'){
   ${s?.snmp_status.documentation_identity?'<div class="notice warning">Documentation-only identity selected. This example value is not an assigned operational identity.</div>':''}
   ${(s?.warning??topology.warning)?`<div class="notice warning">${esc((s?.warning??topology.warning)!)}</div>`:''}
   ${s&&(s.counters.notification_drops||s.counters.learning_discards)?`<div class="notice warning">Capacity warning: ${s.counters.notification_drops} notifications dropped; ${s.counters.learning_discards} learning attempts rejected.</div>`:''}
-  ${page==='overview'?(s?overview(ports,eps,up):noSwitchEmpty('No virtual switches yet','Add a virtual switch to configure ports, VLANs, SNMP, and traffic simulation. Shared endpoints, certificates, and the simulation clock stay available.')):page==='topology'?topologyView():page==='endpoints'?endpoints():page==='vlans'?(s?vlans():noSwitchEmpty('No virtual switches yet','Add a virtual switch to manage VLANs and SVI interfaces.')):page==='fdb'?(s?fdb():noSwitchEmpty('No virtual switches yet','Add a virtual switch to inspect learned MAC addresses.')):page==='arp'?(s?arpView():noSwitchEmpty('No virtual switches yet','Add a virtual switch to inspect dynamic and static ARP entries.')):page==='events'?(s?eventHistory():noSwitchEmpty('No virtual switches yet','Add a virtual switch to view per-switch event history.')):page==='snmp'?(s?snmpSettings():noSwitchEmpty('No virtual switches yet','Add a virtual switch to configure SNMP identity, access credentials, views, and traps.')):page==='radius'?radiusSettings():generalSettings()}
+  ${page==='overview'?(s?overview(ports,eps,up):noSwitchEmpty('No virtual switches yet','Add a virtual switch to configure ports, VLANs, SNMP, and traffic simulation. Shared endpoints, certificates, and the simulation clock stay available.')):page==='topology'?topologyView():page==='endpoints'?endpoints():page==='vlans'?(s?vlans():noSwitchEmpty('No virtual switches yet','Add a virtual switch to manage VLANs and SVI interfaces.')):page==='fdb'?(s?fdb():noSwitchEmpty('No virtual switches yet','Add a virtual switch to inspect learned MAC addresses.')):page==='arp'?(s?arpView():noSwitchEmpty('No virtual switches yet','Add a virtual switch to inspect dynamic and static ARP entries.')):page==='events'?(s?eventHistory():noSwitchEmpty('No virtual switches yet','Add a virtual switch to view per-switch event history.')):page==='snmp'?(s?snmpSettings():noSwitchEmpty('No virtual switches yet','Add a virtual switch to configure SNMP identity, access credentials, views, and traps.')):page==='radius'?radiusSettings():page==='certificates'?certificatesSettings():generalSettings()}
   <div class="page-foot"><span><span class="live-dot"></span> State revision <span id="state-revision"></span></span><span>${s?'Management uptime <span id="management-uptime"></span>':'Empty lab · <span id="management-uptime"></span>'}</span></div></div></main></div>`;
   if(nextShellTemplate===lastShellTemplate&&app.firstElementChild?.classList.contains('shell')){
     patchLiveMetrics();
@@ -513,7 +579,7 @@ function render(mode:'immediate'|'async'|'poll'='immediate'){
   }
   const openDetails=[...document.querySelectorAll<HTMLDetailsElement>('.port-detail details[open], #event-history details[open], .event-list details[open]')].map(el=>el.id);
   const disclosure=simulation(),open=disclosure?.open;
-  const focus=disclosure?.contains(document.activeElement)||document.activeElement?.closest('#radius-config,.port-detail,nav,.configuration-actions,#event-history,.event-list')?document.activeElement?.id:undefined;
+  const focus=disclosure?.contains(document.activeElement)||document.activeElement?.closest('#radius-config,#certificates-config,.port-detail,nav,.configuration-actions,#event-history,.event-list')?document.activeElement?.id:undefined;
   const position={x:scrollX,y:scrollY};
   const reading=page==='events'&&!historyView.follow?[...document.querySelectorAll<HTMLElement>('#event-history [data-event-id]')].find(el=>el.getBoundingClientRect().bottom>0):undefined;
   const anchor=reading?{id:reading.dataset.eventId,top:reading.getBoundingClientRect().top}:undefined;
@@ -1029,12 +1095,15 @@ function radiusSettings(){
   const templates=labTemplates();
   const templatesCard=`<section id="radius-templates" class="card"><div class="card-head"><h2>Supplicant templates <span class="count">${Object.keys(templates).length}</span></h2><span class="actions">${iconBtn('plus','radius-template','Add supplicant template')}</span></div><div class="detail-body">${values<any>(templates).map(t=>{const badge=profileCertBadge(t.profile);return `<div class="setting-row"><div><div class="material-title"><b>${esc(t.label)}</b>${badge?` ${badge}`:''}</div><small>${esc(authenticationMethodLabel(t.profile.method))} · Revision ${t.revision}</small></div><div class="row-buttons">${iconBtn('pencil','radius-template','Edit',{id:t.id,cls:'icon-btn-sm',tooltip:'Edit template'})}</div></div>`;}).join('')||'<p class="muted">No templates configured.</p>'}</div></section>`;
   if(!state){
-    return `<div class="notice radius-empty-notice"><span>${uiIcon('info','notice-icon')}</span><div><strong>No virtual switches yet</strong><small>Shared CA certificates, client certificates/CSRs, and supplicant templates stay available below. Add a switch to configure RADIUS authentication, accounting, and CoA servers.</small></div>${button(`${uiIcon('plus')}<span>Add switch</span>`,'new-switch','','primary btn-with-icon')}</div><div id="radius-config" class="settings-grid radius-config">${caCertificateCard()}${templatesCard}${clientCertificateCard()}</div>`;
+    return `<div class="notice radius-empty-notice"><span>${uiIcon('info','notice-icon')}</span><div><strong>No virtual switches yet</strong><small>Shared supplicant templates stay available below, and shared CAs, trusted CA certs, and client CSRs live on Certificates. Add a switch to configure RADIUS authentication, accounting, and CoA servers.</small></div>${button(`${uiIcon('plus')}<span>Add switch</span>`,'new-switch','','primary btn-with-icon')}</div><div id="radius-config" class="settings-grid radius-config">${templatesCard}</div>`;
   }
   const r=state.radius;
   const acceptNonRfc=r.accept_non_rfc_attributes!==false;
   const canEditRadius=can('security:write');
-  return `<div id="radius-config" class="settings-grid radius-config"><section id="radius-access" class="card"><div class="card-head"><div><h2>RADIUS access</h2></div>${iconBtn('sliders','radius-settings','RADIUS settings',{tooltip:'Configure RADIUS settings'})}</div><div class="detail-body">${!r.eap_capability.available?`<p class="hint">EAP helper: ${esc(r.eap_capability.reason)}. Requires the managed helper on Linux.</p>`:''}${!r.nas_identity_ready?'<p class="hint warning">The switch name cannot be used as a NAS identifier. Set an explicit 1–253-byte UTF-8 identifier.</p>':''}<div class="inline-toggle-row"><div class="inline-toggle-text"><label for="radius-accept-non-rfc">Accept non-RFC &amp; vendor attributes (VSAs)</label><small>${acceptNonRfc?'Accepts custom, unknown, and vendor attributes alongside RFC controls.':'Strict RFC controls only; non-RFC and vendor attributes are rejected.'}</small></div><input id="radius-accept-non-rfc" type="checkbox" class="toggle-switch" role="switch" aria-checked="${acceptNonRfc?'true':'false'}" ${acceptNonRfc?'checked':''} ${canEditRadius?'':'disabled'}></div><section id="radius-servers"><div class="subsection-head"><h3>Authentication servers <span class="count">${r.servers.length}</span></h3><div class="actions">${iconBtn('plus','radius-server','Add authentication server',{cls:'icon-btn-sm'})}</div></div>${r.servers.map((s:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(s.label)}</b><small>${esc(s.address)}:${s.port} · ${s.enabled?esc(r.server_status[s.id]?.status??'Not checked'):'Disabled'}</small></div><div class="row-buttons">${iconBtn('pencil','radius-server','Edit',{id:s.id,cls:'icon-btn-sm',tooltip:'Edit authentication server'})}</div></div>`).join('')||'<p class="muted">No authentication servers configured.</p>'}</section></div></section>${caCertificateCard()}${templatesCard}${clientCertificateCard()}${radiusServiceSettings()}</div>`;
+  return `<div id="radius-config" class="settings-grid radius-config"><section id="radius-access" class="card"><div class="card-head"><div><h2>RADIUS access</h2></div>${iconBtn('sliders','radius-settings','RADIUS settings',{tooltip:'Configure RADIUS settings'})}</div><div class="detail-body">${!r.eap_capability.available?`<p class="hint">EAP helper: ${esc(r.eap_capability.reason)}. Requires the managed helper on Linux.</p>`:''}${!r.nas_identity_ready?'<p class="hint warning">The switch name cannot be used as a NAS identifier. Set an explicit 1–253-byte UTF-8 identifier.</p>':''}<div class="inline-toggle-row"><div class="inline-toggle-text"><label for="radius-accept-non-rfc">Accept non-RFC &amp; vendor attributes (VSAs)</label><small>${acceptNonRfc?'Accepts custom, unknown, and vendor attributes alongside RFC controls.':'Strict RFC controls only; non-RFC and vendor attributes are rejected.'}</small></div><input id="radius-accept-non-rfc" type="checkbox" class="toggle-switch" role="switch" aria-checked="${acceptNonRfc?'true':'false'}" ${acceptNonRfc?'checked':''} ${canEditRadius?'':'disabled'}></div><section id="radius-servers"><div class="subsection-head"><h3>Authentication servers <span class="count">${r.servers.length}</span></h3><div class="actions">${iconBtn('plus','radius-server','Add authentication server',{cls:'icon-btn-sm'})}</div></div>${r.servers.map((s:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(s.label)}</b><small>${esc(s.address)}:${s.port} · ${s.enabled?esc(r.server_status[s.id]?.status??'Not checked'):'Disabled'}</small></div><div class="row-buttons">${iconBtn('pencil','radius-server','Edit',{id:s.id,cls:'icon-btn-sm',tooltip:'Edit authentication server'})}</div></div>`).join('')||'<p class="muted">No authentication servers configured.</p>'}</section></div></section>${templatesCard}${radiusServiceSettings()}</div>`;
+}
+function certificatesSettings(){
+  return `<div id="certificates-config" class="settings-grid certificates-config">${certificateAuthoritiesCard()}${caCertificateCard()}${clientCertificateCard()}</div>`;
 }
 function radiusServiceSettings(){const cur=state!,r=cur.radius,a=r.accounting,d=r.dynamic_authorization;return `<section id="radius-accounting" class="card"><div class="card-head"><div class="card-title-row"><h2>Accounting</h2>${pill(a.enabled?'Enabled':'Disabled',a.enabled?'green':'')}</div><span class="actions">${iconBtn('sliders','accounting-settings','Configure accounting')}${iconBtn('plus','accounting-target','Add accounting server')}</span></div><div class="detail-body"><p class="hint">${r.accounting_status.queued} queued · ${Object.values<number>(r.accounting_status.drops).reduce((a,b)=>a+b,0)} dropped.</p>${a.targets.map((target:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(target.label)}</b><small>${esc(target.address)}:${target.port} · ${target.enabled?'Enabled':'Disabled'}</small></div><div class="row-buttons">${iconBtn('pencil','accounting-target','Edit',{id:target.id,cls:'icon-btn-sm',tooltip:'Edit accounting server'})}</div></div>`).join('')}</div></section><section id="radius-dynamic" class="card"><div class="card-head"><div class="card-title-row"><h2>Dynamic authorization clients (CoA / Disconnect)</h2>${pill(r.dynamic_status.ready?'Listening':d.enabled?'Not ready':'Disabled',r.dynamic_status.ready?'green':d.enabled?'amber':'')}</div><span class="actions">${iconBtn('sliders','dynamic-settings','Configure dynamic authorization',{tooltip:'Configure CoA / Disconnect'})}${iconBtn('plus','dynamic-sender','Add dynamic authorization client',{tooltip:'Add CoA / Disconnect client'})}</span></div><div class="detail-body"><p class="hint">${esc(d.host)}:${cur.fixed_ports.coa??d.port} · ${r.dynamic_status.cached} replay decisions · ${r.dynamic_status.pending} pending.${!r.dynamic_status.clock_safe?' DAS is waiting for the real clock to reach its replay-safety watermark.':''}${r.dynamic_status.reason?' '+esc(r.dynamic_status.reason):''}</p>${d.senders.map((sender:any)=>`<div class="setting-row"><div><b>${esc(sender.label)}</b><small>${esc(sender.address)} · ${sender.enabled?'Enabled':'Disabled'}</small></div><div class="row-buttons">${iconBtn('pencil','dynamic-sender','Edit',{id:sender.id,cls:'icon-btn-sm',tooltip:'Edit client'})}</div></div>`).join('')}</div></section>`;}
 function editAccountingSettings(){const cur=state!,a=cur.radius.accounting;form('Accounting settings',`${check('Enable accounting','enabled',a.enabled)}${select('Interim updates','interim_mode',opt('server','Use valid server interval',a.interim_seconds===null)+opt('off','Disabled',a.interim_seconds===0)+opt('local','Local override',a.interim_seconds!==null&&a.interim_seconds>0))}${input('Local interim interval (simulation seconds)','interim_seconds',a.interim_seconds&&a.interim_seconds>0?a.interim_seconds:60,'number','min="60" max="1000000"')}<div class="form-grid">${input('RADIUS response timeout (real seconds)','response_timeout_seconds',a.response_timeout_seconds,'number','min="1" max="60" required')}${input('Attempts per server','attempts',a.attempts,'number','min="1" max="10" required')}${input('Retry backoff base (real seconds)','retry_backoff_seconds',a.retry_backoff_seconds,'number','min="0" max="30" required')}</div><p class="hint">Queued records expire after 300s.</p>`,async (f,commit)=>{const d=data(f);await commit('/radius/accounting','PATCH',{enabled:!!d.enabled,interim_seconds:d.interim_mode==='server'?null:d.interim_mode==='off'?0:Number(d.interim_seconds),response_timeout_seconds:Number(d.response_timeout_seconds),attempts:Number(d.attempts),retry_backoff_seconds:Number(d.retry_backoff_seconds)});});}
@@ -1161,7 +1230,11 @@ const ADCS_PAGE_SUFFIXES=[
   '/certfnsh.asp','/certrqxt.asp','/certrqus.asp','/certrqma.asp','/certrqad.asp',
   '/certcarc.asp','/certckpn.asp','/certnew.cer','/certnew.p7b','/default.asp',
 ];
+function isCaRpc(ca:any):boolean{
+  return ca?.kind==='adcs_rpc';
+}
 function isCaHttp(ca:any):boolean{
+  if(isCaRpc(ca))return false;
   return ca?.tls_verify==='none'||String(ca?.url??'').trim().toLowerCase().startsWith('http://');
 }
 function splitCaHostAndPath(rawAfterScheme:string):{authority:string;path:string}{
@@ -1184,8 +1257,11 @@ function stripDefaultCertsrvPath(rawAfterScheme:string):string{
   if(!path||path.toLowerCase()==='/certsrv')return authority;
   return `${authority}${path}`;
 }
-function serverInputFromCaUrl(url:string):string{
+function serverInputFromCaUrl(url:string,kind?:'adcs_certsrv'|'adcs_rpc'):string{
   const trimmed=String(url??'').trim();
+  if(kind==='adcs_rpc'||/^adcs:\/\//i.test(trimmed)){
+    return trimmed.replace(/^adcs:\/\//i,'').replace(/\/+$/,'');
+  }
   const m=trimmed.match(/^https?:\/\/(.*)$/i);
   return m?stripDefaultCertsrvPath(m[1]):stripDefaultCertsrvPath(trimmed);
 }
@@ -1195,21 +1271,30 @@ function detectAndStripPastedScheme(raw:string):{scheme:'http'|'https'|null;serv
   if(!m)return {scheme:null,server:raw};
   return {scheme:m[1].toLowerCase() as 'http'|'https',server:stripDefaultCertsrvPath(m[2])};
 }
-function buildCaEndpointPreview(rawServer:string,tlsMode:string):{url:string;isPlaceholder:boolean}{
+function buildCaEndpointPreview(rawServer:string,tlsMode:string,kind:'adcs_certsrv'|'adcs_rpc'='adcs_certsrv'):{label:string;url:string;isPlaceholder:boolean}{
+  if(kind==='adcs_rpc'){
+    const cleaned=rawServer.trim().replace(/^adcs:\/\//i,'').replace(/\/+$/,'');
+    if(!cleaned||cleaned.startsWith('/'))return {label:'SMB/RPC:',url:'ca.example.local:445 (\\pipe\\cert)',isPlaceholder:true};
+    const host=extractHostFromServer(cleaned);
+    let authority=cleaned;
+    if(!authority.startsWith('[')&&(authority.match(/:/g)?.length??0)>1)authority=`[${authority}]`;
+    const hasPort=/:\d+$/.test(authority)&&(!authority.startsWith('[')||authority.includes(']:'));
+    return {label:'SMB/RPC:',url:`${hasPort?authority:`${authority}:445`} (\\pipe\\cert)`,isPlaceholder:!host};
+  }
   const scheme=tlsMode==='none'?'http':'https';
   const trimmed=rawServer.trim();
-  if(!trimmed)return {url:`${scheme}://ca.example.local/certsrv`,isPlaceholder:true};
+  if(!trimmed)return {label:'Endpoint:',url:`${scheme}://ca.example.local/certsrv`,isPlaceholder:true};
   const m=trimmed.match(/^(https?):\/\/(.*)$/i);
   const effectiveScheme=m?m[1].toLowerCase():scheme;
   const rest=m?m[2]:trimmed;
-  if(!rest||rest.startsWith('/'))return {url:`${effectiveScheme}://ca.example.local/certsrv`,isPlaceholder:true};
+  if(!rest||rest.startsWith('/'))return {label:'Endpoint:',url:`${effectiveScheme}://ca.example.local/certsrv`,isPlaceholder:true};
   let {authority,path}=splitCaHostAndPath(rest);
-  if(!authority)return {url:`${effectiveScheme}://ca.example.local/certsrv`,isPlaceholder:true};
+  if(!authority)return {label:'Endpoint:',url:`${effectiveScheme}://ca.example.local/certsrv`,isPlaceholder:true};
   if(!authority.startsWith('[')&&(authority.match(/:/g)?.length??0)>1)authority=`[${authority}]`;
-  return {url:`${effectiveScheme}://${authority}${path||'/certsrv'}`,isPlaceholder:false};
+  return {label:'Endpoint:',url:`${effectiveScheme}://${authority}${path||'/certsrv'}`,isPlaceholder:false};
 }
 function extractHostFromServer(rawServer:string):string{
-  const trimmed=rawServer.trim().replace(/^https?:\/\//i,'');
+  const trimmed=rawServer.trim().replace(/^(?:https?|adcs|ldaps?):\/\//i,'');
   const authority=trimmed.split('/')[0];
   if(authority.startsWith('[')){
     const end=authority.indexOf(']');
@@ -1218,8 +1303,52 @@ function extractHostFromServer(rawServer:string):string{
   const colon=authority.lastIndexOf(':');
   return colon>0&&/^\d+$/.test(authority.slice(colon+1))?authority.slice(0,colon):authority;
 }
+function deriveDomainFromHost(rawHost?:string|null):string{
+  if(!rawHost)return '';
+  const host=extractHostFromServer(rawHost).replace(/\.+$/,'').toLowerCase();
+  if(!host||host.includes(':')||/^\d+(?:\.\d+){3}$/.test(host))return '';
+  const labels=host.split('.').filter(Boolean);
+  if(labels.length<3)return '';
+  return labels.slice(1).join('.');
+}
+function deriveDomainFromUpn(username?:string|null):string{
+  if(!username||!username.includes('@'))return '';
+  const dom=username.split('@').pop()!.trim().replace(/\.+$/,'').toLowerCase();
+  return dom.includes('.')&&!/\s/.test(dom)?dom:'';
+}
+function inferDomainForCa(ca:any,info?:DiscoveredCaInfo):string{
+  const discovered=(info?.ad_domain??'').trim().replace(/^\.+|\.+$/g,'').toLowerCase();
+  if(discovered)return discovered;
+  if(!ca)return '';
+  return deriveDomainFromHost(ca.ldap_host)||deriveDomainFromHost(ca.url)||deriveDomainFromUpn(ca.username);
+}
+function rpcLdapModeValue(ca?:any):string{
+  const tr=ca?.ldap_transport??'sasl';
+  if(tr==='sasl')return 'sasl';
+  const tv=ca?.tls_verify&&ca.tls_verify!=='none'?ca.tls_verify:'system';
+  return `${tr}:${tv}`;
+}
+function parseRpcLdapMode(mode:string):{ldap_transport:'sasl'|'ldaps'|'starttls';tls_verify:'none'|'system'|'trust_bundle'|'insecure'}{
+  if(mode==='sasl')return {ldap_transport:'sasl',tls_verify:'none'};
+  const [tr,tv]=mode.split(':');
+  return {
+    ldap_transport:(tr==='starttls'?'starttls':'ldaps'),
+    tls_verify:(tv==='trust_bundle'||tv==='insecure'?'trust_bundle'===tv?'trust_bundle':'insecure':'system'),
+  };
+}
 function materialUsage(id:string){return {templates:values<any>(labTemplates()).filter(t=>t.profile.trust_id===id||t.profile.client_identity_id===id).length,copies:values(labEndpoints()).flatMap(e=>e.sources).filter(s=>s.supplicant?.trust_id===id||s.supplicant?.client_identity_id===id).length,cas:values<any>(labCas()).filter(ca=>ca.tls_trust_id===id).length};}
 function caTlsLabel(ca:any){
+  if(isCaRpc(ca)){
+    const tr=ca.ldap_transport??'sasl';
+    if(tr==='sasl')return 'LDAP SASL sign & seal';
+    const prefix=tr==='starttls'?'StartTLS':'LDAPS';
+    if(ca.tls_verify==='insecure')return `${prefix} unverified`;
+    if(ca.tls_verify==='trust_bundle'){
+      const trust=ca.tls_trust_id?labMaterials()[ca.tls_trust_id]:undefined;
+      return trust?`${prefix}: ${trust.label}`:`${prefix}: Imported CA`;
+    }
+    return `${prefix}: OS CAs`;
+  }
   if(isCaHttp(ca))return 'HTTP (no TLS)';
   if(ca.tls_verify==='insecure')return 'TLS unverified';
   if(ca.tls_verify==='trust_bundle'){
@@ -1228,22 +1357,31 @@ function caTlsLabel(ca:any){
   }
   return 'TLS: OS CAs';
 }
-function certificateAuthoritiesSection(){
+function certificateAuthoritiesCard(){
   const cas=values<any>(labCas());
   const rows=cas.map(ca=>{
-    const authPill=pill(ca.auth_mode==='ntlm'?'NTLM':'Basic');
+    const rpc=isCaRpc(ca);
+    const kindPill=rpc?pill('Native RPC / LDAP','green'):pill('/certsrv');
+    const authPill=rpc?'':pill(ca.auth_mode==='ntlm'?'NTLM':'Basic');
     const pwPill=ca.has_password?pill('Password saved','green'):pill('Prompt on enroll','amber');
     const isHttp=isCaHttp(ca);
     const isInsecure=!isHttp&&ca.tls_verify==='insecure';
-    const tlsPill=isHttp?pill('HTTP (no TLS)','amber'):isInsecure?pill('TLS unverified','amber'):'';
+    const tlsPill=rpc
+      ?(ca.ldap_transport==='sasl'||!ca.ldap_transport?pill('LDAP SASL'):isInsecure?pill(ca.ldap_transport==='starttls'?'StartTLS unverified':'LDAPS unverified','amber'):pill(ca.ldap_transport==='starttls'?'StartTLS':'LDAPS'))
+      :(isHttp?pill('HTTP (no TLS)','amber'):isInsecure?pill('TLS unverified','amber'):'');
     const discovered=getDiscoveredCa(ca.id);
-    const modeLabel=discovered?(discovered.ca_type==='enterprise'?'Enterprise CA':'Standalone CA'):(ca.default_template?`Template: ${ca.default_template}`:'Default / Standalone');
-    const metaParts=[ca.username,modeLabel];
-    if(!isHttp&&!isInsecure)metaParts.push(caTlsLabel(ca));
-    if(discovered&&ca.default_template)metaParts.push(`Template: ${ca.default_template}`);
-    return `<div class="setting-row ca-profile-row" data-ca-id="${esc(ca.id)}"><div class="ca-profile-main"><div class="material-title"><b>${esc(ca.label)}</b> ${authPill} ${pwPill}${tlsPill?` ${tlsPill}`:''}</div><small class="ca-url-line"><code>${esc(ca.url)}</code></small><small>${esc(metaParts.join(' · '))}</small></div><div class="row-buttons">${iconBtn('zap','ca-test','Test & discover',{id:ca.id,cls:'icon-btn-sm',text:'Test',tooltip:'Test connection, discover templates & import CA certificate'})}${iconBtn('pencil','ca-edit','Edit',{id:ca.id,cls:'icon-btn-sm',tooltip:'Edit certificate authority'})}</div></div>`;
-  }).join('')||'<p class="muted">No AD CS certificate authorities configured.</p>';
-  return `<section id="radius-cas" class="ca-subsection"><div class="subsection-head"><h3>Certificate authorities (AD CS) <span class="count">${cas.length}</span></h3><div class="actions">${iconBtn('plus','ca-edit','Add certificate authority',{cls:'icon-btn-sm'})}</div></div>${rows}</section>`;
+    const modeLabel=discovered?(discovered.ca_type==='enterprise'?'Enterprise CA':'Standalone CA'):(rpc?'Enterprise AD CS':(ca.default_template?`Template: ${ca.default_template}`:'Default / Standalone'));
+    const domain=discovered?.ad_domain??'';
+    const metaParts=[ca.username,domain?`Domain: ${domain}`:'',modeLabel];
+    if(!isHttp&&!isInsecure&&!rpc)metaParts.push(caTlsLabel(ca));
+    if(rpc&&(ca.tls_verify==='trust_bundle'||ca.tls_verify==='system'))metaParts.push(caTlsLabel(ca));
+    if(ca.default_template)metaParts.push(`Template: ${ca.default_template}`);
+    const urlBits=[`<code>${esc(ca.url)}</code>`];
+    if(rpc&&ca.ca_name)urlBits.push(`CA: <code>${esc(ca.ca_name)}</code>`);
+    if(rpc&&ca.ldap_host)urlBits.push(`LDAP: <code>${esc(ca.ldap_host)}${ca.ldap_port?`:${ca.ldap_port}`:''}</code>`);
+    return `<div class="setting-row ca-profile-row" data-ca-id="${esc(ca.id)}"><div class="ca-profile-main"><div class="material-title"><b>${esc(ca.label)}</b> ${kindPill}${authPill?` ${authPill}`:''} ${pwPill}${tlsPill?` ${tlsPill}`:''}</div><small class="ca-url-line">${urlBits.join(' · ')}</small><small>${esc(metaParts.filter(Boolean).join(' · '))}</small></div><div class="row-buttons">${iconBtn('zap','ca-test','Test & discover',{id:ca.id,cls:'icon-btn-sm',text:'Test',tooltip:'Test connection, discover templates & import CA certificate'})}${iconBtn('pencil','ca-edit','Edit',{id:ca.id,cls:'icon-btn-sm',tooltip:'Edit certificate authority'})}</div></div>`;
+  }).join('')||'<p class="muted">No AD CS certificate authorities configured. Add a Native RPC / LDAP or /certsrv CA to automate CSR enrollment.</p>';
+  return `<section id="radius-cas" class="card span-all" aria-label="Certificate authorities (AD CS)"><div class="card-head"><div><h2>Certificate authorities (AD CS) <span class="count">${cas.length}</span></h2></div><span class="actions">${iconBtn('plus','ca-edit','Add certificate authority',{text:'Add CA',tooltip:'Add AD CS certificate authority'})}</span></div><div class="detail-body">${rows}</div></section>`;
 }
 function materialRows(kind:'ca'|'client'){
   const hasCas=values<any>(labCas()).length>0;
@@ -1264,7 +1402,7 @@ function materialRows(kind:'ca'|'client'){
     return `<div class="setting-row" data-material-id="${esc(m.id)}"><div><b>${esc(m.label)}</b><small>${meta}</small><small>${uses.templates} ${uses.templates===1?'template':'templates'} · ${uses.copies} copied source profiles${caUsePart}</small></div><div class="row-buttons">${iconBtn('pencil','radius-material','Edit',{id:m.id,cls:'icon-btn-sm',tooltip:kind==='ca'?'Edit CA certificate':'Edit client certificate'})}</div></div>`;
   }).join('')||`<p class="muted">No ${kind==='ca'?'CA':'client'} certificates added.</p>`;
 }
-function caCertificateCard(){return `<section id="radius-ca-materials" class="card" aria-label="Trusted CA certificates"><div class="card-head"><div><h2>Trusted CA certificates</h2></div><span class="actions">${iconBtn('plus','radius-material-ca','Add CA certificate')}</span></div><div class="detail-body">${materialRows('ca')}${certificateAuthoritiesSection()}</div></section>`;}
+function caCertificateCard(){return `<section id="radius-ca-materials" class="card" aria-label="Trusted CA certificates"><div class="card-head"><div><h2>Trusted CA certificates</h2></div><span class="actions">${iconBtn('plus','radius-material-ca','Add CA certificate')}</span></div><div class="detail-body">${materialRows('ca')}</div></section>`;}
 function clientCertificateCard(){
   if(enrollmentSubjectWarning&&!labMaterials()[enrollmentSubjectWarning.materialId])enrollmentSubjectWarning=null;
   const warnBanner=enrollmentSubjectWarning?`<div class="ca-tls-warning ca-subject-warning" role="alert">${uiIcon('alert-triangle')}<span>${esc(enrollmentSubjectWarning.message)}</span><button type="button" class="icon-btn icon-btn-xs icon-btn-quiet ca-warn-dismiss" data-action="dismiss-subject-warning" aria-label="Dismiss warning" data-tooltip="Dismiss">${uiIcon('x')}</button></div>`:'';
@@ -1340,55 +1478,148 @@ function renderTlsPeerHint(peer:TlsPeerInfo|null|undefined,targetHost?:string):s
   return `<div class="ca-tls-warning ca-peer-hint">${uiIcon('alert-triangle')}<span><strong>Heads-up:</strong> ${esc(issues.join(' '))}</span></div>`;
 }
 
+function renderTemplateMetaBadges(t:DiscoveredCaTemplate):string{
+  const badges:string[]=[];
+  if(typeof t.schema_version==='number')badges.push(`<span class="ca-tpl-badge">V${t.schema_version}</span>`);
+  if(t.client_auth===true)badges.push('<span class="ca-tpl-badge ca-tpl-badge-good">Client Auth</span>');
+  if(t.enrollee_supplies_subject===true)badges.push('<span class="ca-tpl-badge ca-tpl-badge-good">Custom CN/SAN</span>');
+  else if(t.enrollee_supplies_subject===false)badges.push('<span class="ca-tpl-badge ca-tpl-badge-warn">AD account CN</span>');
+  if(t.requires_manager_approval===true)badges.push('<span class="ca-tpl-badge ca-tpl-badge-warn">Approval</span>');
+  return badges.join('');
+}
+
+function caTemplateOptionLabel(t:DiscoveredCaTemplate):string{
+  const base=t.display_name!==t.name?`${t.display_name} (${t.name})`:t.display_name;
+  const notes:string[]=[];
+  if(t.client_auth===true)notes.push('Client Auth');
+  if(t.enrollee_supplies_subject===true)notes.push('Custom CN/SAN');
+  else if(t.enrollee_supplies_subject===false)notes.push('AD account CN');
+  if(t.requires_manager_approval===true)notes.push('Approval');
+  return notes.length?`${base} · ${notes.join(' · ')}`:base;
+}
+
+function renderSelectedTemplateHeadsUp(tpl:DiscoveredCaTemplate|undefined):{badgesHtml:string;warningHtml:string}{
+  if(!tpl)return {badgesHtml:'',warningHtml:''};
+  const badgesHtml=renderTemplateMetaBadges(tpl);
+  const warnings:string[]=[];
+  if(tpl.enrollee_supplies_subject===false){
+    warnings.push(`Template "${tpl.display_name}" builds the subject from Active Directory instead of the CSR (AD account CN). AD CS will replace your requested CN/SAN with the enrolling account's identity.`);
+  }
+  if(tpl.client_auth===false){
+    warnings.push(`Template "${tpl.display_name}" does not include the Client Authentication EKU (1.3.6.1.5.5.7.3.2); EAP-TLS servers may reject certificates issued by it.`);
+  }
+  if(tpl.requires_manager_approval===true){
+    warnings.push(`Template "${tpl.display_name}" requires CA manager approval; enrollment will pause as Pending CA approval until approved on the CA.`);
+  }
+  const warningHtml=warnings.length
+    ?`<div class="ca-tls-warning ca-peer-hint" role="status">${uiIcon('alert-triangle')}<span><strong>Heads-up:</strong> ${esc(warnings.join(' '))}</span></div>`
+    :'';
+  return {badgesHtml,warningHtml};
+}
+
 function renderCaDiscoverySummary(res:DiscoveredCaInfo,opts:{allowImport:boolean;allowTemplatePick:boolean;targetHost?:string;imported?:{id:string;label:string;created:boolean;chain_length:number}}):string{
   const typePill=res.ca_type==='enterprise'?pill('Enterprise AD CS','green'):pill('Standalone CA');
+  const rpcPill=res.rpc_reachable===true?pill('RPC \\pipe\\cert ready','green'):'';
+  const domainPill=res.ad_domain?pill(`Domain: ${res.ad_domain}`):'';
   const cert=res.ca_certificate;
   const expiry=cert?cert.not_after.slice(0,10):'';
   const importStatus=opts.imported
     ?`<span class="ca-import-status">${pill(opts.imported.created?`Imported: ${opts.imported.label}`:`Already trusted: ${opts.imported.label}`,'green')}</span>`
     :(opts.allowImport&&cert?`<button type="button" id="ca-import-bundle-btn" class="primary btn-with-icon ca-import-btn">${uiIcon('shield')} Import CA certificate</button>`:'');
   const peerHint=renderTlsPeerHint(res.tls_peer,opts.targetHost);
+  const casList=res.discovered_cas??[];
+  const casBlock=casList.length
+    ?`<div class="ca-discovered-cas"><div class="ca-template-head"><strong>Discovered CAs (${casList.length})</strong>${opts.allowTemplatePick?'<small class="muted">Click to select CA name</small>':''}</div><div class="ca-template-chips">${casList.map(item=>{
+      const isSelected=!!res.resolved_ca_name&&item.name.toLowerCase()===res.resolved_ca_name.toLowerCase();
+      const label=`${esc(item.name)}${item.dns_hostname?` <span class="muted">(${esc(item.dns_hostname)})</span>`:''}`;
+      return opts.allowTemplatePick
+        ?`<button type="button" class="ca-tpl-chip${isSelected?' ca-tpl-chip-recommended':''}" data-pick-ca="${esc(item.name)}">${label}</button>`
+        :`<span class="ca-tpl-tag-item${isSelected?' ca-tpl-chip-recommended':''}">${label}</span>`;
+    }).join('')}</div></div>`
+    :'';
   const certBlock=cert
     ?`<div class="ca-cert-summary"><div class="ca-cert-head"><strong>CA certificate (${cert.chain_length} ${cert.chain_length===1?'cert':'certs'})</strong>${importStatus}</div><dl class="ca-facts"><div><dt>Subject</dt><dd><code>${esc(cert.subject)}</code></dd></div><div><dt>Valid until</dt><dd>${esc(expiry)}</dd></div><div class="ca-fact-wide"><dt>SHA-256</dt><dd><code>${esc(cert.sha256_fingerprint)}</code></dd></div></dl></div>`
-    :'<p class="hint">Connected to AD CS, but no CA certificate chain could be fetched from /certsrv.</p>';
+    :`<p class="hint">Connected to AD CS, but no CA certificate chain could be fetched.</p>`;
   const tplBlock=res.ca_type==='enterprise'
     ?(res.templates.length
-      ?`<div class="ca-template-list"><div class="ca-template-head"><strong>Discovered templates (${res.templates.length})</strong>${opts.allowTemplatePick?'<small class="muted">Click to set default</small>':''}</div><div class="ca-template-chips">${res.templates.map(t=>opts.allowTemplatePick?`<button type="button" class="ca-tpl-chip" data-pick-template="${esc(t.id)}">${esc(t.display_name)}${t.display_name!==t.name?` <span class="muted">(${esc(t.name)})</span>`:''}</button>`:`<span class="badge-tag">${esc(t.display_name)}${t.display_name!==t.name?` (${esc(t.name)})`:''}</span>`).join('')}</div></div>`
-      :'<p class="hint">Enterprise CA detected, but no templates are advertised on certrqxt.asp for this account.</p>')
+      ?`<div class="ca-template-list"><div class="ca-template-head"><strong>Discovered templates (${res.templates.length})</strong>${opts.allowTemplatePick?'<small class="muted">Click to set default</small>':''}</div><div class="ca-template-chips">${res.templates.map(t=>{
+        const rec=t.client_auth===true&&t.enrollee_supplies_subject===true;
+        const badges=renderTemplateMetaBadges(t);
+        const namePart=`<span>${esc(t.display_name)}${t.display_name!==t.name?` <span class="muted">(${esc(t.name)})</span>`:''}</span>`;
+        return opts.allowTemplatePick
+          ?`<button type="button" class="ca-tpl-chip${rec?' ca-tpl-chip-recommended':''}" data-pick-template="${esc(t.id)}">${namePart}${badges}</button>`
+          :`<span class="ca-tpl-tag-item${rec?' ca-tpl-chip-recommended':''}">${namePart}${badges}</span>`;
+      }).join('')}</div></div>`
+      :'<p class="hint">Enterprise CA detected, but no published templates were returned for this account.</p>')
     :'<p class="hint">Standalone CA detected. Certificate template is optional and requests may require CA manager approval.</p>';
-  return `<div class="ca-test-head">${pill('Connected','green')} ${typePill}</div>${peerHint}${certBlock}${tplBlock}`;
+  return `<div class="ca-test-head">${pill('Connected','green')} ${typePill}${rpcPill?` ${rpcPill}`:''}${domainPill?` ${domainPill}`:''}</div>${peerHint}${casBlock}${certBlock}${tplBlock}`;
 }
 
 function editCaDialog(id?:string){
   const ca=id?labCas()[id]:undefined;
   const caMaterials=values<any>(labMaterials()).filter(m=>m.kind==='ca');
-  const initialServer=ca?serverInputFromCaUrl(ca.url):'';
-  const tlsMode=ca?(isCaHttp(ca)?'none':ca.tls_verify):'system';
+  const initialKind:'adcs_rpc'|'adcs_certsrv'=ca?(ca.kind==='adcs_rpc'?'adcs_rpc':'adcs_certsrv'):'adcs_rpc';
+  const initialServer=ca?serverInputFromCaUrl(ca.url,initialKind):'';
+  const webTlsMode=ca&&!isCaRpc(ca)?(isCaHttp(ca)?'none':ca.tls_verify):'system';
+  const rpcLdapMode=ca&&isCaRpc(ca)?rpcLdapModeValue(ca):'sasl';
   const trustOpts=opt('','Select a trusted CA certificate',!ca?.tls_trust_id)+caMaterials.map(m=>opt(m.id,m.label,m.id===ca?.tls_trust_id)).join('');
   let currentRev=labRevision();
   let lastDraftDiscovery:DiscoveredCaInfo|null=null;
   const serverFieldHtml=`<div class="field-wrap"><label for="ca-server-input">Server (FQDN or IP)</label><input id="ca-server-input" name="server" type="text" value="${esc(initialServer)}" required maxlength="512" placeholder="ca.example.local" spellcheck="false" autocomplete="off"><small id="ca-endpoint-preview" class="field-hint ca-endpoint-preview"></small></div>`;
-  const tlsSelectHtml=`<div class="field-wrap"><label for="ca-tls-select">Connection / TLS</label><select id="ca-tls-select" name="tls_verify">${opt('trust_bundle','HTTPS — Verify using imported CA',tlsMode==='trust_bundle')+opt('system','HTTPS — Verify using OS default CAs',tlsMode==='system')+opt('insecure','HTTPS — Skip certificate verification',tlsMode==='insecure')+opt('none','HTTP — Plaintext (no TLS)',tlsMode==='none')}</select><small id="ca-tls-hint" class="field-hint"></small></div>`;
-  form(ca?`Edit certificate authority · ${esc(ca.label)}`:'Add certificate authority',`<div class="form-grid">${input('Label','label',ca?.label??'','text','required maxlength="80" placeholder="e.g. Lab AD CS"')}${select('CA type','kind',opt('adcs_certsrv','Windows AD CS (/certsrv)',true))}${serverFieldHtml}${tlsSelectHtml}<div id="ca-tls-trust-wrap" class="ca-trust-wide" ${tlsMode==='trust_bundle'?'':'hidden'}>${select('Trusted CA certificate','tls_trust_id',trustOpts)}</div>${select('Authentication','auth_mode',opt('ntlm','NTLM (Windows default)',(ca?.auth_mode??'ntlm')==='ntlm')+opt('basic','HTTP Basic',ca?.auth_mode==='basic'))}${input('Username','username',ca?.username??'','text','required maxlength="256" placeholder="LAB\\enroll-svc or enroll@example.local"')}${secretInput('Password','password',`maxlength="1024" autocomplete="new-password" placeholder="${ca?.has_password?'Leave blank to keep saved':'Leave blank to prompt on enroll'}"`,ca?.has_password?'Saved encrypted in Switch Lab. Leave blank to keep existing.':'Optional. Leave blank to prompt for a one-shot password when enrolling.')}${input('Default template','default_template',ca?.default_template??'','text','maxlength="128" placeholder="Blank for Standalone, or e.g. User / Machine"')}${input('Timeout (seconds)','timeout_seconds',ca?.timeout_seconds??15,'number','min="3" max="60" step="1" required')}</div>${ca?.has_password?check('Clear saved password (prompt on enroll)','clear_password',false):''}<div id="ca-tls-insecure-warn" class="ca-tls-warning" ${tlsMode==='insecure'?'':'hidden'}>${uiIcon('alert-triangle')}<span>TLS certificate verification is disabled. Use only for self-signed lab IIS servers until you import the CA certificate.</span></div><div id="ca-tls-http-warn" class="ca-tls-warning" ${tlsMode==='none'?'':'hidden'}>${uiIcon('alert-triangle')}<span>Plaintext HTTP without TLS. Credentials and CSRs are sent unencrypted—use only on a trusted lab network.</span></div><div class="ca-draft-test-bar"><button type="button" id="ca-draft-test-btn" class="btn-with-icon">${uiIcon('zap')} Test &amp; discover</button><small class="muted">Tests connection, lists templates &amp; lets you import the CA certificate.</small></div><div id="ca-draft-test-result" class="ca-test-box" hidden></div>`,async (f,commit)=>{
+  const webTlsSelectHtml=`<div id="ca-web-tls-wrap" class="field-wrap ca-field-wrap" ${initialKind==='adcs_certsrv'?'':'hidden'}><label for="ca-tls-select">Connection / TLS</label><select id="ca-tls-select" name="tls_verify">${opt('trust_bundle','HTTPS — Verify using imported CA',webTlsMode==='trust_bundle')+opt('system','HTTPS — Verify using OS default CAs',webTlsMode==='system')+opt('insecure','HTTPS — Skip certificate verification',webTlsMode==='insecure')+opt('none','HTTP — Plaintext (no TLS)',webTlsMode==='none')}</select><small id="ca-tls-hint" class="field-hint"></small></div>`;
+  const rpcLdapSelectHtml=`<div id="ca-rpc-ldap-wrap" class="field-wrap ca-field-wrap" ${initialKind==='adcs_rpc'?'':'hidden'}><label for="ca-rpc-ldap-select">AD LDAP discovery</label><select id="ca-rpc-ldap-select" name="rpc_ldap_mode">${opt('sasl','LDAP (389) — SASL NTLM sign & seal (recommended)',rpcLdapMode==='sasl')+opt('ldaps:trust_bundle','LDAPS (636) — Verify using imported CA',rpcLdapMode==='ldaps:trust_bundle')+opt('ldaps:system','LDAPS (636) — Verify using OS default CAs',rpcLdapMode==='ldaps:system')+opt('ldaps:insecure','LDAPS (636) — Skip certificate verification',rpcLdapMode==='ldaps:insecure')+opt('starttls:trust_bundle','LDAP StartTLS (389) — Verify using imported CA',rpcLdapMode==='starttls:trust_bundle')+opt('starttls:system','LDAP StartTLS (389) — Verify using OS default CAs',rpcLdapMode==='starttls:system')+opt('starttls:insecure','LDAP StartTLS (389) — Skip certificate verification',rpcLdapMode==='starttls:insecure')}</select><small id="ca-rpc-ldap-hint" class="field-hint"></small></div>`;
+  const caNameHtml=`<div id="ca-name-wrap" class="field-wrap ca-field-wrap" ${initialKind==='adcs_rpc'?'':'hidden'}>${input('CA name (optional)','ca_name',ca?.ca_name??'','text','maxlength="128" placeholder="Auto-discovered from AD (e.g. corp-DC01-CA)"')}</div>`;
+  const authModeHtml=`<div id="ca-auth-wrap" class="field-wrap ca-field-wrap" ${initialKind==='adcs_certsrv'?'':'hidden'}>${select('Authentication','auth_mode',opt('ntlm','NTLM (Windows default)',(ca?.auth_mode??'ntlm')==='ntlm')+opt('basic','HTTP Basic',ca?.auth_mode==='basic'))}</div>`;
+  const ldapOverrideOpen=!!(ca?.ldap_host||ca?.ldap_port);
+  const ldapOverrideHtml=`<details id="ca-ldap-override" class="csr-subject-drawer" ${initialKind==='adcs_rpc'?'':'hidden'} ${ldapOverrideOpen?'open':''}><summary>Directory server override <span class="badge-tag">Optional · when DC differs from CA</span></summary><div class="form-grid">${input('AD LDAP host','ldap_host',ca?.ldap_host??'','text','maxlength="256" placeholder="Same as CA server (e.g. dc01.corp.example)"')}${input('AD LDAP port','ldap_port',ca?.ldap_port??'','number','min="1" max="65535" step="1" placeholder="Default (389 or 636)"')}</div></details>`;
+
+  form(ca?`Edit certificate authority · ${esc(ca.label)}`:'Add certificate authority',`<div class="form-grid">${input('Label','label',ca?.label??'','text','required maxlength="80" placeholder="e.g. Lab AD CS"')}${select('CA type','kind',opt('adcs_rpc','Windows AD CS (Native RPC / LDAP)',initialKind==='adcs_rpc')+opt('adcs_certsrv','Windows AD CS Web Enrollment (/certsrv)',initialKind==='adcs_certsrv'))}${serverFieldHtml}${rpcLdapSelectHtml}${webTlsSelectHtml}<div id="ca-tls-trust-wrap" class="ca-trust-wide" hidden>${select('Trusted CA certificate','tls_trust_id',trustOpts)}</div>${caNameHtml}${authModeHtml}${input('Username','username',ca?.username??'','text','required maxlength="256" placeholder="LAB\\enroll-svc or enroll@corp.example"')}${secretInput('Password','password',`maxlength="1024" autocomplete="new-password" placeholder="${ca?.has_password?'Leave blank to keep saved':'Leave blank to prompt on enroll'}"`,ca?.has_password?'Saved encrypted in Switch Lab. Leave blank to keep existing.':'Optional. Leave blank to prompt for a one-shot password when enrolling.')}${input('Default template','default_template',ca?.default_template??'','text','maxlength="128" placeholder="Auto or e.g. WorkstationAuth / User"')}${input('Timeout (seconds)','timeout_seconds',ca?.timeout_seconds??15,'number','min="3" max="60" step="1" required')}</div>${ldapOverrideHtml}${ca?.has_password?check('Clear saved password (prompt on enroll)','clear_password',false):''}<div id="ca-tls-insecure-warn" class="ca-tls-warning" hidden>${uiIcon('alert-triangle')}<span>TLS certificate verification is disabled. Use only for self-signed lab servers until you import the CA certificate.</span></div><div id="ca-tls-http-warn" class="ca-tls-warning" hidden>${uiIcon('alert-triangle')}<span>Plaintext HTTP without TLS. Credentials and CSRs are sent unencrypted—use only on a trusted lab network.</span></div><div class="ca-draft-test-bar"><button type="button" id="ca-draft-test-btn" class="btn-with-icon">${uiIcon('zap')} Test &amp; discover</button><small class="muted">Tests connection, discovers templates &amp; AD domain, and lets you import the CA certificate.</small></div><div id="ca-draft-test-result" class="ca-test-box" hidden></div>`,async (f,commit)=>{
     const d=data(f);
-    const parsed=detectAndStripPastedScheme(String(d.server??''));
-    const server=parsed.server.trim();
-    if(!server)throw Error('Enter the CA server hostname or IP.');
-    let effectiveTls=String(d.tls_verify);
-    if(parsed.scheme==='http')effectiveTls='none';
-    else if(parsed.scheme==='https'&&effectiveTls==='none')effectiveTls='system';
-    const body:any={
-      ...(id?{id}:{}),
-      label:String(d.label).trim(),
-      kind:'adcs_certsrv',
-      url:server,
-      auth_mode:d.auth_mode,
-      username:String(d.username).trim(),
-      default_template:String(d.default_template??'').trim()||null,
-      tls_verify:effectiveTls,
-      tls_trust_id:effectiveTls==='trust_bundle'?(String(d.tls_trust_id??'').trim()||null):null,
-      timeout_seconds:Number(d.timeout_seconds||15),
-    };
+    const kind=d.kind==='adcs_rpc'?'adcs_rpc':'adcs_certsrv';
+    const rawServer=String(d.server??'').trim();
+    if(!rawServer)throw Error('Enter the CA server hostname or IP.');
+    let body:any;
+    if(kind==='adcs_rpc'){
+      const parsedLdap=parseRpcLdapMode(String(d.rpc_ldap_mode??'sasl'));
+      const portRaw=String(d.ldap_port??'').trim();
+      const ldapPort=portRaw?Number(portRaw):null;
+      if(ldapPort!==null&&(!Number.isInteger(ldapPort)||ldapPort<1||ldapPort>65535))throw Error('AD LDAP port must be 1–65535.');
+      body={
+        ...(id?{id}:{}),
+        label:String(d.label).trim(),
+        kind:'adcs_rpc',
+        url:rawServer,
+        auth_mode:'ntlm',
+        username:String(d.username).trim(),
+        default_template:String(d.default_template??'').trim()||null,
+        ca_name:String(d.ca_name??'').trim()||null,
+        ldap_host:String(d.ldap_host??'').trim()||null,
+        ldap_port:ldapPort,
+        ldap_transport:parsedLdap.ldap_transport,
+        tls_verify:parsedLdap.tls_verify,
+        tls_trust_id:parsedLdap.tls_verify==='trust_bundle'?(String(d.tls_trust_id??'').trim()||null):null,
+        timeout_seconds:Number(d.timeout_seconds||15),
+      };
+    }else{
+      const parsed=detectAndStripPastedScheme(rawServer);
+      const server=parsed.server.trim();
+      if(!server)throw Error('Enter the CA server hostname or IP.');
+      let effectiveTls=String(d.tls_verify);
+      if(parsed.scheme==='http')effectiveTls='none';
+      else if(parsed.scheme==='https'&&effectiveTls==='none')effectiveTls='system';
+      body={
+        ...(id?{id}:{}),
+        label:String(d.label).trim(),
+        kind:'adcs_certsrv',
+        url:server,
+        auth_mode:d.auth_mode,
+        username:String(d.username).trim(),
+        default_template:String(d.default_template??'').trim()||null,
+        tls_verify:effectiveTls,
+        tls_trust_id:effectiveTls==='trust_bundle'?(String(d.tls_trust_id??'').trim()||null):null,
+        timeout_seconds:Number(d.timeout_seconds||15),
+      };
+    }
     if(d.clear_password)body.clear_password=true;
     else if(String(d.password??'')!=='')body.password=String(d.password);
     if(body.tls_verify==='trust_bundle'&&!body.tls_trust_id)throw Error('Select a trusted CA certificate for TLS verification.');
@@ -1398,10 +1629,19 @@ function editCaDialog(id?:string){
   },ca?'Save changes':'Add CA',currentRev,dismissForm,id?{label:'Delete',onClick:()=>openDeleteRadiusRecord('ca-delete',id)}:undefined);
 
   const f=dialog.querySelector('form')!;
+  const kindSel=f.querySelector<HTMLSelectElement>('[name=kind]')!;
   const serverInp=f.querySelector<HTMLInputElement>('[name=server]')!;
   const endpointPreview=f.querySelector<HTMLElement>('#ca-endpoint-preview')!;
+  const webTlsWrap=f.querySelector<HTMLElement>('#ca-web-tls-wrap')!;
+  const rpcLdapWrap=f.querySelector<HTMLElement>('#ca-rpc-ldap-wrap')!;
+  const caNameWrap=f.querySelector<HTMLElement>('#ca-name-wrap')!;
+  const caNameInp=f.querySelector<HTMLInputElement>('[name=ca_name]')!;
+  const authWrap=f.querySelector<HTMLElement>('#ca-auth-wrap')!;
+  const ldapOverrideEl=f.querySelector<HTMLDetailsElement>('#ca-ldap-override')!;
   const tlsSel=f.querySelector<HTMLSelectElement>('[name=tls_verify]')!;
+  const rpcLdapSel=f.querySelector<HTMLSelectElement>('[name=rpc_ldap_mode]')!;
   const tlsHint=f.querySelector<HTMLElement>('#ca-tls-hint')!;
+  const rpcLdapHint=f.querySelector<HTMLElement>('#ca-rpc-ldap-hint')!;
   const trustWrap=f.querySelector<HTMLElement>('#ca-tls-trust-wrap')!;
   const trustSel=f.querySelector<HTMLSelectElement>('[name=tls_trust_id]')!;
   const insecureWarn=f.querySelector<HTMLElement>('#ca-tls-insecure-warn')!;
@@ -1410,58 +1650,110 @@ function editCaDialog(id?:string){
   const testBtn=f.querySelector<HTMLButtonElement>('#ca-draft-test-btn')!;
   const testOut=f.querySelector<HTMLElement>('#ca-draft-test-result')!;
 
-  const syncTlsUi=()=>{
-    const mode=tlsSel.value;
-    trustWrap.hidden=mode!=='trust_bundle';
-    insecureWarn.hidden=mode!=='insecure';
-    httpWarn.hidden=mode!=='none';
-    if(mode==='trust_bundle'){
-      tlsHint.hidden=false;
-      tlsHint.textContent="Uses a CA from Switch Lab's Trusted CA certificates (shared with EAP-TLS).";
-    }else if(mode==='system'){
-      tlsHint.hidden=false;
-      tlsHint.textContent="Uses the container's OS CA store (for publicly trusted certs or mounted CAs).";
+  const syncModeUi=()=>{
+    const kind=kindSel.value==='adcs_rpc'?'adcs_rpc':'adcs_certsrv';
+    const isRpc=kind==='adcs_rpc';
+    webTlsWrap.hidden=isRpc;
+    authWrap.hidden=isRpc;
+    rpcLdapWrap.hidden=!isRpc;
+    caNameWrap.hidden=!isRpc;
+    ldapOverrideEl.hidden=!isRpc;
+    if(isRpc){
+      const parsed=parseRpcLdapMode(rpcLdapSel.value);
+      trustWrap.hidden=parsed.tls_verify!=='trust_bundle';
+      insecureWarn.hidden=parsed.tls_verify!=='insecure';
+      httpWarn.hidden=true;
+      if(parsed.ldap_transport==='sasl'){
+        rpcLdapHint.textContent='Encrypted & signed via GSS-SPNEGO NTLMv2 over port 389; enrollment uses SMB/RPC PKT_PRIVACY.';
+      }else if(parsed.tls_verify==='trust_bundle'){
+        rpcLdapHint.textContent="Verifies the DC's LDAP certificate using an imported Trusted CA + RFC 5929 channel binding.";
+      }else if(parsed.tls_verify==='system'){
+        rpcLdapHint.textContent="Verifies the DC's LDAP certificate using OS CAs + RFC 5929 channel binding.";
+      }else{
+        rpcLdapHint.textContent='Skips LDAP TLS certificate verification while keeping RFC 5929 channel binding.';
+      }
+      const prev=buildCaEndpointPreview(serverInp.value,'none','adcs_rpc');
+      endpointPreview.innerHTML=`${prev.label} <code class="${prev.isPlaceholder?'ca-preview-placeholder':''}">${esc(prev.url)}</code>`;
     }else{
-      tlsHint.hidden=true;
-      tlsHint.textContent='';
+      const mode=tlsSel.value;
+      trustWrap.hidden=mode!=='trust_bundle';
+      insecureWarn.hidden=mode!=='insecure';
+      httpWarn.hidden=mode!=='none';
+      if(mode==='trust_bundle'){
+        tlsHint.hidden=false;
+        tlsHint.textContent="Uses a CA from Switch Lab's Trusted CA certificates (shared with EAP-TLS).";
+      }else if(mode==='system'){
+        tlsHint.hidden=false;
+        tlsHint.textContent="Uses the container's OS CA store (for publicly trusted certs or mounted CAs).";
+      }else{
+        tlsHint.hidden=true;
+        tlsHint.textContent='';
+      }
+      const prev=buildCaEndpointPreview(serverInp.value,mode,'adcs_certsrv');
+      endpointPreview.innerHTML=`${prev.label} <code class="${prev.isPlaceholder?'ca-preview-placeholder':''}">${esc(prev.url)}</code>`;
     }
-    const prev=buildCaEndpointPreview(serverInp.value,mode);
-    endpointPreview.innerHTML=`Endpoint: <code class="${prev.isPlaceholder?'ca-preview-placeholder':''}">${esc(prev.url)}</code>`;
   };
 
   const handleServerInput=()=>{
-    const parsed=detectAndStripPastedScheme(serverInp.value);
-    if(parsed.scheme==='http'){
-      tlsSel.value='none';
-      serverInp.value=parsed.server;
-    }else if(parsed.scheme==='https'){
-      if(tlsSel.value==='none')tlsSel.value='system';
-      serverInp.value=parsed.server;
+    if(kindSel.value==='adcs_certsrv'){
+      const parsed=detectAndStripPastedScheme(serverInp.value);
+      if(parsed.scheme==='http'){
+        tlsSel.value='none';
+        serverInp.value=parsed.server;
+      }else if(parsed.scheme==='https'){
+        if(tlsSel.value==='none')tlsSel.value='system';
+        serverInp.value=parsed.server;
+      }
     }
-    syncTlsUi();
+    syncModeUi();
   };
+  kindSel.addEventListener('change',syncModeUi);
   serverInp.addEventListener('input',handleServerInput);
-  tlsSel.addEventListener('change',syncTlsUi);
-  syncTlsUi();
+  tlsSel.addEventListener('change',syncModeUi);
+  rpcLdapSel.addEventListener('change',syncModeUi);
+  syncModeUi();
 
   const buildDraftPayload=(importBundle:boolean)=>{
     const d=data(f);
-    const parsed=detectAndStripPastedScheme(String(d.server??''));
-    const server=parsed.server.trim();
-    let effectiveTls=String(d.tls_verify);
-    if(parsed.scheme==='http')effectiveTls='none';
-    else if(parsed.scheme==='https'&&effectiveTls==='none')effectiveTls='system';
-    const payload:any={
-      ...(id?{ca_id:id}:{}),
-      label:String(d.label??'').trim()||'Certificate Authority',
-      kind:'adcs_certsrv',
-      url:server,
-      auth_mode:d.auth_mode,
-      username:String(d.username??'').trim(),
-      tls_verify:effectiveTls,
-      tls_trust_id:effectiveTls==='trust_bundle'?(String(d.tls_trust_id??'').trim()||null):null,
-      timeout_seconds:Number(d.timeout_seconds||15),
-    };
+    const kind=d.kind==='adcs_rpc'?'adcs_rpc':'adcs_certsrv';
+    let payload:any;
+    if(kind==='adcs_rpc'){
+      const parsedLdap=parseRpcLdapMode(String(d.rpc_ldap_mode??'sasl'));
+      const portRaw=String(d.ldap_port??'').trim();
+      const ldapPort=portRaw?Number(portRaw):null;
+      payload={
+        ...(id?{ca_id:id}:{}),
+        label:String(d.label??'').trim()||'Certificate Authority',
+        kind:'adcs_rpc',
+        url:String(d.server??'').trim(),
+        auth_mode:'ntlm',
+        username:String(d.username??'').trim(),
+        ca_name:String(d.ca_name??'').trim()||null,
+        ldap_host:String(d.ldap_host??'').trim()||null,
+        ldap_port:ldapPort,
+        ldap_transport:parsedLdap.ldap_transport,
+        tls_verify:parsedLdap.tls_verify,
+        tls_trust_id:parsedLdap.tls_verify==='trust_bundle'?(String(d.tls_trust_id??'').trim()||null):null,
+        timeout_seconds:Number(d.timeout_seconds||15),
+      };
+    }else{
+      const parsed=detectAndStripPastedScheme(String(d.server??''));
+      const server=parsed.server.trim();
+      let effectiveTls=String(d.tls_verify);
+      if(parsed.scheme==='http')effectiveTls='none';
+      else if(parsed.scheme==='https'&&effectiveTls==='none')effectiveTls='system';
+      payload={
+        ...(id?{ca_id:id}:{}),
+        label:String(d.label??'').trim()||'Certificate Authority',
+        kind:'adcs_certsrv',
+        url:server,
+        auth_mode:d.auth_mode,
+        username:String(d.username??'').trim(),
+        tls_verify:effectiveTls,
+        tls_trust_id:effectiveTls==='trust_bundle'?(String(d.tls_trust_id??'').trim()||null):null,
+        timeout_seconds:Number(d.timeout_seconds||15),
+      };
+    }
     if(String(d.password??'')!=='')payload.password=String(d.password);
     if(importBundle){
       payload.import_trust_bundle=true;
@@ -1474,15 +1766,19 @@ function editCaDialog(id?:string){
     testBtn.disabled=true;
     testOut.hidden=false;
     testOut.className='ca-test-box';
-    testOut.innerHTML=`<p class="ca-progress">${importBundle?'Importing CA certificate…':'Connecting to AD CS /certsrv…'}</p>`;
+    const isRpc=kindSel.value==='adcs_rpc';
+    testOut.innerHTML=`<p class="ca-progress">${importBundle?'Importing CA certificate…':(isRpc?'Querying AD LDAP & probing \\pipe\\cert…':'Connecting to AD CS /certsrv…')}</p>`;
     try{
       const payload=buildDraftPayload(importBundle);
       if(!payload.url)throw Error('Enter the CA server hostname or IP first.');
       if(!payload.username)throw Error('Enter a username first.');
       const res=await api('/radius/cas/test','POST',payload);
-      const targetHost=extractHostFromServer(payload.url);
-      lastDraftDiscovery={ca_type:res.ca_type,templates:res.templates??[],ca_certificate:res.ca_certificate,tls_peer:res.tls_peer??null};
+      const targetHost=extractHostFromServer(payload.ldap_host||payload.url);
+      lastDraftDiscovery=discoveryFromApiResponse(res);
       if(id)setDiscoveredCa(id,lastDraftDiscovery);
+      if(isRpc&&lastDraftDiscovery.resolved_ca_name&&!caNameInp.value.trim()){
+        caNameInp.value=lastDraftDiscovery.resolved_ca_name;
+      }
       if(importBundle&&res.imported_material){
         if(typeof res.configuration_revision==='number')currentRev=res.configuration_revision;
         await refresh();
@@ -1495,22 +1791,39 @@ function editCaDialog(id?:string){
         }
         const peer=res.tls_peer as TlsPeerInfo|null|undefined;
         const peerCompatible=!peer||(!peer.self_signed&&peer.issued_by_ca!==false&&peer.matches_host!==false);
-        if(tlsSel.value==='none'){
+        if(isRpc){
+          const parsedLdap=parseRpcLdapMode(rpcLdapSel.value);
+          if(parsedLdap.ldap_transport==='sasl'){
+            toast(res.imported_material.created?`Imported CA certificate "${res.imported_material.label}" for EAP-TLS`:`CA certificate "${res.imported_material.label}" is already trusted`);
+          }else if((parsedLdap.tls_verify==='insecure'||parsedLdap.tls_verify==='system')&&peerCompatible){
+            rpcLdapSel.value=`${parsedLdap.ldap_transport}:trust_bundle`;
+            trustSel.value=res.imported_material.id;
+            syncModeUi();
+            toast(res.imported_material.created?`Imported "${res.imported_material.label}" and enabled verified ${parsedLdap.ldap_transport.toUpperCase()}`:`Using trusted CA "${res.imported_material.label}" for verified ${parsedLdap.ldap_transport.toUpperCase()}`);
+          }else{
+            if(parsedLdap.tls_verify==='trust_bundle')trustSel.value=res.imported_material.id;
+            syncModeUi();
+            toast(res.imported_material.created?`Imported CA certificate "${res.imported_material.label}"`:`CA certificate "${res.imported_material.label}" is already trusted`);
+          }
+        }else if(tlsSel.value==='none'){
           toast(res.imported_material.created?`Imported CA certificate "${res.imported_material.label}" for EAP-TLS`:`CA certificate "${res.imported_material.label}" is already trusted`);
         }else if((tlsSel.value==='insecure'||tlsSel.value==='system')&&peerCompatible){
           tlsSel.value='trust_bundle';
           trustSel.value=res.imported_material.id;
-          syncTlsUi();
+          syncModeUi();
           toast(res.imported_material.created?`Imported "${res.imported_material.label}" and enabled verified HTTPS`:`Using trusted CA "${res.imported_material.label}" for verified HTTPS`);
         }else if(tlsSel.value==='trust_bundle'){
           trustSel.value=res.imported_material.id;
-          syncTlsUi();
+          syncModeUi();
           toast(res.imported_material.created?`Imported CA certificate "${res.imported_material.label}"`:`CA certificate "${res.imported_material.label}" is already trusted`);
         }else{
           toast(res.imported_material.created?`Imported "${res.imported_material.label}" for EAP-TLS (kept current HTTPS setting)`:`CA certificate "${res.imported_material.label}" is already trusted`);
         }
       }
       testOut.innerHTML=renderCaDiscoverySummary(lastDraftDiscovery,{allowImport:true,allowTemplatePick:true,targetHost,imported:res.imported_material});
+      testOut.querySelectorAll<HTMLButtonElement>('[data-pick-ca]').forEach(btn=>{
+        btn.addEventListener('click',()=>{caNameInp.value=btn.dataset.pickCa??'';toast(`CA name set to ${caNameInp.value}`);});
+      });
       testOut.querySelectorAll<HTMLButtonElement>('[data-pick-template]').forEach(btn=>{
         btn.addEventListener('click',()=>{tplInp.value=btn.dataset.pickTemplate??'';toast(`Default template set to ${tplInp.value}`);});
       });
@@ -1530,10 +1843,16 @@ function testCaDialog(caId:string){
   const ca=labCas()[caId];
   if(!ca){toast('Certificate authority not found.',true);return;}
   let sessionPassword='';
-  const targetHost=extractHostFromServer(ca.url);
+  const rpc=isCaRpc(ca);
+  const targetHost=extractHostFromServer(ca.ldap_host||ca.url);
   const isHttp=isCaHttp(ca);
-  const modePill=isHttp?pill('HTTP (no TLS)','amber'):ca.tls_verify==='insecure'?pill('TLS unverified','amber'):'';
-  dialog.innerHTML=`<div class="ca-test-dialog"><div class="dialog-head"><h2>Test &amp; discover · ${esc(ca.label)}</h2><button type="button" class="close" aria-label="Close dialog" data-tooltip="Close dialog">${uiIcon('x')}</button></div><div class="dialog-body"><div class="target-strip csr-meta-strip"><code>${esc(ca.url)}</code>${pill(ca.auth_mode==='ntlm'?'NTLM':'Basic')}${ca.has_password?pill('Password saved','green'):pill('Prompt on enroll','amber')}${modePill}</div>${ca.has_password?'':`<div class="ca-prompt-bar">${secretInput('One-shot CA password','test_password','maxlength="1024" autocomplete="current-password" placeholder="Used for this test only — not saved"')}<button type="button" id="ca-run-test-btn" class="primary btn-with-icon">${uiIcon('zap')} Run test</button></div>`}<div id="ca-test-output" class="ca-test-box"><p class="ca-progress">${ca.has_password?'Connecting to AD CS /certsrv…':'Enter the CA password and click Run test.'}</p></div></div><footer><button type="button" id="ca-retest-btn" class="btn-with-icon" ${ca.has_password?'':'hidden'}>${uiIcon('refresh-cw')} Re-test</button><button type="button" class="cancel">Done</button></footer></div>`;
+  const kindPill=rpc?pill('Native RPC / LDAP','green'):pill('/certsrv');
+  const authPill=rpc?'':pill(ca.auth_mode==='ntlm'?'NTLM':'Basic');
+  const modePill=rpc
+    ?pill(caTlsLabel(ca),ca.tls_verify==='insecure'?'amber':'')
+    :(isHttp?pill('HTTP (no TLS)','amber'):ca.tls_verify==='insecure'?pill('TLS unverified','amber'):'');
+  const connectingText=rpc?'Querying AD LDAP & probing \\pipe\\cert…':'Connecting to AD CS /certsrv…';
+  dialog.innerHTML=`<div class="ca-test-dialog"><div class="dialog-head"><h2>Test &amp; discover · ${esc(ca.label)}</h2><button type="button" class="close" aria-label="Close dialog" data-tooltip="Close dialog">${uiIcon('x')}</button></div><div class="dialog-body"><div class="target-strip csr-meta-strip"><code>${esc(ca.url)}</code>${kindPill}${authPill}${ca.has_password?pill('Password saved','green'):pill('Prompt on enroll','amber')}${modePill}</div>${ca.has_password?'':`<div class="ca-prompt-bar">${secretInput('One-shot CA password','test_password','maxlength="1024" autocomplete="current-password" placeholder="Used for this test only — not saved"')}<button type="button" id="ca-run-test-btn" class="primary btn-with-icon">${uiIcon('zap')} Run test</button></div>`}<div id="ca-test-output" class="ca-test-box"><p class="ca-progress">${ca.has_password?connectingText:'Enter the CA password and click Run test.'}</p></div></div><footer><button type="button" id="ca-retest-btn" class="btn-with-icon" ${ca.has_password?'':'hidden'}>${uiIcon('refresh-cw')} Re-test</button><button type="button" class="cancel">Done</button></footer></div>`;
   const close=()=>{dismissForm();render();};
   dialog.querySelector('.close')!.addEventListener('click',close);
   dialog.querySelector('.cancel')!.addEventListener('click',close);
@@ -1554,7 +1873,7 @@ function testCaDialog(caId:string){
     if(runBtn)runBtn.disabled=true;
     retestBtn.disabled=true;
     out.className='ca-test-box';
-    out.innerHTML=`<p class="ca-progress">${importBundle?'Importing CA certificate…':'Connecting to AD CS /certsrv…'}</p>`;
+    out.innerHTML=`<p class="ca-progress">${importBundle?'Importing CA certificate…':connectingText}</p>`;
     try{
       const payload:any={ca_id:caId};
       if(pw)payload.password=pw;
@@ -1563,7 +1882,7 @@ function testCaDialog(caId:string){
         payload.expected_configuration_revision=labRevision();
       }
       const res=await api('/radius/cas/test','POST',payload);
-      const info:DiscoveredCaInfo={ca_type:res.ca_type,templates:res.templates??[],ca_certificate:res.ca_certificate,tls_peer:res.tls_peer??null};
+      const info=discoveryFromApiResponse(res);
       setDiscoveredCa(caId,info);
       if(importBundle&&res.imported_material){
         await refresh();
@@ -1602,11 +1921,16 @@ function pickDefaultTemplateForCa(ca:any,info:DiscoveredCaInfo|undefined,preferr
   const savedDefault=String(ca?.default_template??'').trim();
   if(savedDefault)return savedDefault;
   if(info?.ca_type==='enterprise'&&info.templates.length){
-    if(preferredProfile==='user'||preferredProfile==='machine'){
-      const match=info.templates.find(t=>inferProfileFromTemplate(t.name,t.display_name,'custom')===preferredProfile);
-      if(match)return match.id;
+    const recommended=info.templates.filter(t=>t.client_auth===true&&t.enrollee_supplies_subject===true);
+    const clientAuth=info.templates.filter(t=>t.client_auth===true);
+    for(const pool of [recommended,clientAuth,info.templates]){
+      if(!pool.length)continue;
+      if(preferredProfile==='user'||preferredProfile==='machine'){
+        const match=pool.find(t=>inferProfileFromTemplate(t.name,t.display_name,'custom')===preferredProfile);
+        if(match)return match.id;
+      }
+      return pool[0].id;
     }
-    return info.templates[0].id;
   }
   return '';
 }
@@ -1616,8 +1940,10 @@ function caTemplateControlHtml(ca:any,info:DiscoveredCaInfo|undefined,currentTem
   if(info&&info.ca_type==='enterprise'&&info.templates.length){
     const chosen=currentTemplate.trim()||info.templates[0].id;
     const inList=info.templates.some(t=>t.id===chosen);
+    const matched=inList?info.templates.find(t=>t.id===chosen):undefined;
+    const {badgesHtml}=renderSelectedTemplateHeadsUp(matched);
     const refreshBtn=canRefresh?`<button type="button" id="${prefix}-refresh-tpls" class="icon-btn icon-btn-xs" aria-label="Refresh templates" data-tooltip="Refresh templates from CA"${opts.loading?' disabled':''}>${uiIcon('refresh-cw')}</button>`:'';
-    return `<div class="field-wrap"><div class="ca-tpl-label-row"><label for="${prefix}-tpl-select">Certificate template</label>${refreshBtn}</div><select id="${prefix}-tpl-select" name="template_select">${info.templates.map(t=>opt(t.id,t.display_name!==t.name?`${t.display_name} (${t.name})`:t.display_name,inList&&t.id===chosen)).join('')}${opt('__custom__','Custom template name…',!inList)}</select><input id="${prefix}-tpl-custom" name="template_custom" class="ca-tpl-custom-inp" type="text" maxlength="128" value="${esc(inList?'':chosen)}" placeholder="Enter AD CS template name" ${inList?'hidden':''}></div>`;
+    return `<div class="field-wrap"><div class="ca-tpl-label-row"><label for="${prefix}-tpl-select">Certificate template</label>${refreshBtn}</div><select id="${prefix}-tpl-select" name="template_select">${info.templates.map(t=>opt(t.id,caTemplateOptionLabel(t),inList&&t.id===chosen)).join('')}${opt('__custom__','Custom template name…',!inList)}</select><input id="${prefix}-tpl-custom" name="template_custom" class="ca-tpl-custom-inp" type="text" maxlength="128" value="${esc(inList?'':chosen)}" placeholder="Enter AD CS template name" ${inList?'hidden':''}><div id="${prefix}-tpl-badges" class="ca-tpl-meta-bar"${badgesHtml?'':' hidden'}>${badgesHtml}</div></div>`;
   }
   if(info&&info.ca_type==='standalone'&&opts.standaloneOptional){
     const refreshBtn=canRefresh?`<button type="button" id="${prefix}-refresh-tpls" class="icon-btn icon-btn-xs" aria-label="Refresh CA info" data-tooltip="Re-check CA type &amp; templates"${opts.loading?' disabled':''}>${uiIcon('refresh-cw')}</button>`:'';
@@ -1627,22 +1953,24 @@ function caTemplateControlHtml(ca:any,info:DiscoveredCaInfo|undefined,currentTem
   return `<div class="field-wrap"><div class="ca-tpl-label-row"><label for="${prefix}-tpl-custom">Certificate template</label>${loadBtn}</div><input id="${prefix}-tpl-custom" name="template_custom" type="text" maxlength="128" value="${esc(currentTemplate)}" placeholder="${opts.loading?'Loading templates from CA…':'e.g. Machine, User — blank for Standalone CA'}"></div>`;
 }
 
-function readCaTemplateFromSlot(slot:HTMLElement|null,ca:any,info:DiscoveredCaInfo|undefined):{value:string;displayName:string}{
+function readCaTemplateFromSlot(slot:HTMLElement|null,ca:any,info:DiscoveredCaInfo|undefined):{value:string;displayName:string;template?:DiscoveredCaTemplate}{
   if(!slot)return {value:String(ca?.default_template??'').trim(),displayName:''};
   const sel=slot.querySelector<HTMLSelectElement>('[name=template_select]');
   const customInp=slot.querySelector<HTMLInputElement>('[name=template_custom]');
   if(sel){
     if(sel.value==='__custom__'){
       const v=(customInp?.value??'').trim();
-      return {value:v,displayName:v};
+      const match=info?.templates.find(t=>t.id.toLowerCase()===v.toLowerCase());
+      return {value:v,displayName:match?.display_name??v,template:match};
     }
     const id=sel.value.trim();
     const match=info?.templates.find(t=>t.id===id);
-    return {value:id,displayName:match?.display_name??id};
+    return {value:id,displayName:match?.display_name??id,template:match};
   }
   if(customInp){
     const v=customInp.value.trim();
-    return {value:v,displayName:v};
+    const match=info?.templates.find(t=>t.id.toLowerCase()===v.toLowerCase());
+    return {value:v,displayName:match?.display_name??v,template:match};
   }
   return {value:String(ca?.default_template??'').trim(),displayName:''};
 }
@@ -1656,8 +1984,11 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
   const initialInfo=getDiscoveredCa(initialCa.id);
   const initialTpl=String(m.enrollment_template??'').trim()||pickDefaultTemplateForCa(initialCa,initialInfo);
   const defaultHint=(c:any)=>c.has_password?'Uses saved encrypted CA credentials. Private key never leaves Switch Lab.':'Password is used once to submit this CSR and is never stored.';
+  const caSelectLabel=(c:any)=>isCaRpc(c)?`${c.label} (Native RPC)`:`${c.label} (${c.auth_mode.toUpperCase()} · /certsrv)`;
+  const initialMatchedTpl=initialInfo?.templates.find(t=>t.id===initialTpl);
+  const initialHeadsUp=renderSelectedTemplateHeadsUp(initialMatchedTpl).warningHtml;
   const metaStrip=`<div class="target-strip csr-meta-strip"><code>${esc(m.csr_subject??'')}</code>${m.key_type?pill(keyTypeLabel(m.key_type)):''}</div>`;
-  form(`Enroll CSR with CA · ${esc(m.label)}`,`${metaStrip}<div class="form-grid">${select('Certificate authority','ca_id',cas.map(c=>opt(c.id,`${c.label} (${c.auth_mode.toUpperCase()})`,c.id===initialCa.id)).join(''))}<div id="enroll-tpl-slot" class="ca-mode-slot">${caTemplateControlHtml(initialCa,initialInfo,initialTpl,'enroll',{standaloneOptional:true})}</div><div id="enroll-pw-slot" class="ca-trust-wide" ${initialCa.has_password?'hidden':''}>${secretInput('One-shot CA password','password','maxlength="1024" autocomplete="current-password" placeholder="Required — not stored"')}</div></div><p id="enroll-progress-hint" class="hint">${defaultHint(initialCa)}</p>`,async (f,commit)=>{
+  form(`Enroll CSR with CA · ${esc(m.label)}`,`${metaStrip}<div class="form-grid">${select('Certificate authority','ca_id',cas.map(c=>opt(c.id,caSelectLabel(c),c.id===initialCa.id)).join(''))}<div id="enroll-tpl-slot" class="ca-mode-slot">${caTemplateControlHtml(initialCa,initialInfo,initialTpl,'enroll',{standaloneOptional:true})}</div><div id="enroll-tpl-heads-up" class="ca-trust-wide" ${initialHeadsUp?'':'hidden'}>${initialHeadsUp}</div><div id="enroll-pw-slot" class="ca-trust-wide" ${initialCa.has_password?'hidden':''}>${secretInput('One-shot CA password','password','maxlength="1024" autocomplete="current-password" placeholder="Required — not stored"')}</div></div><p id="enroll-progress-hint" class="hint">${defaultHint(initialCa)}</p>`,async (f,commit)=>{
     const d=data(f);
     const chosenCa=labCas()[String(d.ca_id)];
     if(!chosenCa)throw Error('Select a certificate authority.');
@@ -1668,7 +1999,7 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
     const tpl=readCaTemplateFromSlot(tplSlotEl,chosenCa,info).value;
     if(info?.ca_type==='enterprise'&&!tpl)throw Error('Select or enter a certificate template (required for Enterprise AD CS).');
     const progress=f.querySelector<HTMLElement>('#enroll-progress-hint')!;
-    progress.textContent='Submitting CSR to AD CS /certsrv…';
+    progress.textContent=isCaRpc(chosenCa)?'Submitting CSR via AD CS Native RPC…':'Submitting CSR to AD CS /certsrv…';
     const body:any={ca_id:chosenCa.id};
     if(tpl)body.template=tpl;
     if(pw)body.password=pw;
@@ -1708,10 +2039,21 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
   const f=dialog.querySelector('form')!;
   const caSel=f.querySelector<HTMLSelectElement>('[name=ca_id]')!;
   const tplSlot=f.querySelector<HTMLElement>('#enroll-tpl-slot')!;
+  const tplHeadsUp=f.querySelector<HTMLElement>('#enroll-tpl-heads-up')!;
   const pwSlot=f.querySelector<HTMLElement>('#enroll-pw-slot')!;
   const hint=f.querySelector<HTMLElement>('#enroll-progress-hint')!;
   let templateTouched=false;
   let discoverSeq=0;
+
+  const syncEnrollHeadsUp=(c:any)=>{
+    const info=getDiscoveredCa(c.id);
+    const {template}=readCaTemplateFromSlot(tplSlot,c,info);
+    const {badgesHtml,warningHtml}=renderSelectedTemplateHeadsUp(template);
+    const badgeEl=tplSlot.querySelector<HTMLElement>('#enroll-tpl-badges');
+    if(badgeEl){badgeEl.innerHTML=badgesHtml;badgeEl.hidden=!badgesHtml;}
+    tplHeadsUp.innerHTML=warningHtml;
+    tplHeadsUp.hidden=!warningHtml;
+  };
 
   const wireSlot=(c:any)=>{
     const sel=tplSlot.querySelector<HTMLSelectElement>('[name=template_select]');
@@ -1722,8 +2064,9 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
         customInp.hidden=sel.value!=='__custom__';
         if(!customInp.hidden)customInp.focus();
       }
+      syncEnrollHeadsUp(c);
     });
-    customInp?.addEventListener('input',()=>{templateTouched=true;});
+    customInp?.addEventListener('input',()=>{templateTouched=true;syncEnrollHeadsUp(c);});
     tplSlot.querySelector<HTMLButtonElement>('#enroll-refresh-tpls')?.addEventListener('click',()=>{
       void fetchTemplatesFor(c,true);
     });
@@ -1733,6 +2076,7 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
     const info=getDiscoveredCa(c.id);
     tplSlot.innerHTML=caTemplateControlHtml(c,info,preferredTpl,'enroll',{loading,standaloneOptional:true});
     wireSlot(c);
+    syncEnrollHeadsUp(c);
   };
 
   const fetchTemplatesFor=async(c:any,manual:boolean)=>{
@@ -1744,7 +2088,7 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
     try{
       const res=await api('/radius/cas/test','POST',{ca_id:c.id});
       if(reqSeq!==discoverSeq||!dialog.open||caSel.value!==c.id)return;
-      const info:DiscoveredCaInfo={ca_type:res.ca_type,templates:res.templates??[],ca_certificate:res.ca_certificate,tls_peer:res.tls_peer??null};
+      const info=discoveryFromApiResponse(res);
       setDiscoveredCa(c.id,info);
       const nextTpl=templateTouched?prevTpl:(prevTpl||pickDefaultTemplateForCa(c,info));
       renderSlot(c,nextTpl,false);
@@ -1911,8 +2255,6 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   const initialParsed=parseCsrSeed(initialRawSeed);
   let currentStem=initialParsed.stem;
   const initialProfile:CsrProfileKind=initialParsed.profile;
-  const initialDomain=initialParsed.domain||readSavedCsrDomain();
-
   const computeFields=(profile:CsrProfileKind,stem:string,domain:string,ep?:Endpoint)=>{
     const cleanDomain=domain.trim().replace(/^\.+|\.+$/g,'');
     const cleanStem=stem.trim().replace(/^host\//i,'');
@@ -1946,16 +2288,21 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   const hasCas=cas.length>0;
   const initialCa=hasCas?cas[0]:undefined;
   const initialCaInfo=initialCa?getDiscoveredCa(initialCa.id):undefined;
+  const caInitialDomain=initialCa?inferDomainForCa(initialCa,initialCaInfo):'';
+  const initialDomain=initialParsed.domain||caInitialDomain||readSavedCsrDomain();
   const isStandaloneOrManual=(c:any,info:DiscoveredCaInfo|undefined)=>!c||info?.ca_type==='standalone';
   const presetSelectHtml=(chosen:CsrProfileKind)=>select('CSR preset','csr_profile',opt('machine','Machine (DNS SAN)',chosen==='machine')+opt('user','User (UPN / Email)',chosen==='user')+opt('custom','Custom',chosen==='custom'));
+  const caSelectLabel=(c:any)=>isCaRpc(c)?`${c.label} (Native RPC)`:`${c.label} (${c.auth_mode.toUpperCase()} · /certsrv)`;
 
   let activeProfile:CsrProfileKind=initialProfile;
   let initialTpl='';
+  let initialMatchedTpl:DiscoveredCaTemplate|undefined;
   if(initialCa&&!isStandaloneOrManual(initialCa,initialCaInfo)){
     initialTpl=pickDefaultTemplateForCa(initialCa,initialCaInfo,initialProfile);
-    const matchedTpl=initialCaInfo?.templates.find(t=>t.id===initialTpl);
-    if(initialTpl)activeProfile=inferProfileFromTemplate(initialTpl,matchedTpl?.display_name??initialTpl,initialProfile);
+    initialMatchedTpl=initialCaInfo?.templates.find(t=>t.id===initialTpl);
+    if(initialTpl)activeProfile=inferProfileFromTemplate(initialTpl,initialMatchedTpl?.display_name??initialTpl,initialProfile);
   }
+  const initialHeadsUp=renderSelectedTemplateHeadsUp(initialMatchedTpl).warningHtml;
   const initVals=computeFields(activeProfile,currentStem,initialDomain,currentEp);
 
   const csrCaHint=(c:any)=>c.has_password
@@ -1969,7 +2316,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     :presetSelectHtml(activeProfile);
 
   const topFieldsHtml=hasCas
-    ?`${select('Certificate authority','enroll_ca_id',cas.map(c=>opt(c.id,`${c.label} (${c.auth_mode.toUpperCase()})`,c.id===initialCa!.id)).join('')+opt('','Manual CSR (sign offline)',false))}<div id="csr-mode-slot" class="ca-mode-slot">${initialModeHtml}</div><div id="csr-ca-pw-slot" class="ca-trust-wide" ${initialCa!.has_password?'hidden':''}>${secretInput('One-shot CA password','enroll_password','maxlength="1024" autocomplete="current-password" placeholder="Required — not stored"')}</div><p id="csr-enroll-status" class="hint ca-trust-wide">${esc(csrCaHint(initialCa!))}</p><div id="csr-domain-wrap">${input('Domain','csr_domain',initialDomain,'text','placeholder="corp.example"')}</div>${select('Endpoint','endpoint_id',opt('','None',!currentEp)+epList.map(item=>opt(item.id,item.name,item.id===currentEp?.id)).join(''))}${input('Label','label',initVals.label,'text','required maxlength="80" placeholder="e.g. workstation-01"')}${input('Common Name (CN)','common_name',initVals.cn,'text','required maxlength="64" placeholder="e.g. workstation-01.corp.example"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${input('DNS SANs','dns_names',initVals.dns,'text','placeholder="workstation-01.corp.example"')}${input('UPN','upn',initVals.upn,'text','placeholder="alice@corp.example"')}${input('Email SAN','email',initVals.email,'email','placeholder="alice@corp.example"')}`
+    ?`${select('Certificate authority','enroll_ca_id',cas.map(c=>opt(c.id,caSelectLabel(c),c.id===initialCa!.id)).join('')+opt('','Manual CSR (sign offline)',false))}<div id="csr-mode-slot" class="ca-mode-slot">${initialModeHtml}</div><div id="csr-tpl-heads-up" class="ca-trust-wide" ${initialHeadsUp?'':'hidden'}>${initialHeadsUp}</div><div id="csr-ca-pw-slot" class="ca-trust-wide" ${initialCa!.has_password?'hidden':''}>${secretInput('One-shot CA password','enroll_password','maxlength="1024" autocomplete="current-password" placeholder="Required — not stored"')}</div><p id="csr-enroll-status" class="hint ca-trust-wide">${esc(csrCaHint(initialCa!))}</p><div id="csr-domain-wrap">${input('Domain','csr_domain',initialDomain,'text','placeholder="corp.example"')}</div>${select('Endpoint','endpoint_id',opt('','None',!currentEp)+epList.map(item=>opt(item.id,item.name,item.id===currentEp?.id)).join(''))}${input('Label','label',initVals.label,'text','required maxlength="80" placeholder="e.g. workstation-01"')}${input('Common Name (CN)','common_name',initVals.cn,'text','required maxlength="64" placeholder="e.g. workstation-01.corp.example"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${input('DNS SANs','dns_names',initVals.dns,'text','placeholder="workstation-01.corp.example"')}${input('UPN','upn',initVals.upn,'text','placeholder="alice@corp.example"')}${input('Email SAN','email',initVals.email,'email','placeholder="alice@corp.example"')}`
     :`<div id="csr-mode-slot" class="ca-mode-slot">${initialModeHtml}</div><div id="csr-domain-wrap">${input('Domain','csr_domain',initialDomain,'text','placeholder="corp.example"')}</div>${input('Label','label',initVals.label,'text','required maxlength="80" placeholder="e.g. workstation-01"')}${input('Common Name (CN)','common_name',initVals.cn,'text','required maxlength="64" placeholder="e.g. workstation-01.corp.example"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${select('Endpoint','endpoint_id',opt('','None',!currentEp)+epList.map(item=>opt(item.id,item.name,item.id===currentEp?.id)).join(''))}${input('DNS SANs','dns_names',initVals.dns,'text','placeholder="workstation-01.corp.example"')}${input('UPN','upn',initVals.upn,'text','placeholder="alice@corp.example"')}${input('Email SAN','email',initVals.email,'email','placeholder="alice@corp.example"')}`;
 
   form(currentEp?`Generate CSR · ${esc(currentEp.name)}`:'Generate CSR',`<div class="form-grid">${topFieldsHtml}</div><details class="csr-subject-drawer"><summary>Subject attributes <span class="badge-tag">O / OU / C</span></summary><div class="form-grid">${input('Organization (O)','organization','','text','maxlength="64"')}${input('Organizational Unit (OU)','organizational_unit','','text','maxlength="64"')}${input('Country (C)','country','','text','maxlength="2" placeholder="US"')}</div></details>`,async (f,commit)=>{
@@ -2011,7 +2358,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
       if(tpl)body.template=tpl;
       if(pw)body.password=pw;
       const statusEl=f.querySelector<HTMLElement>('#csr-enroll-status');
-      if(statusEl){statusEl.hidden=false;statusEl.textContent='Generating key & enrolling with AD CS /certsrv…';}
+      if(statusEl){statusEl.hidden=false;statusEl.textContent=isCaRpc(chosenCa)?'Generating key & enrolling via AD CS Native RPC…':'Generating key & enrolling with AD CS /certsrv…';}
       let enrolled:any;
       try{
         enrolled=await commit('/radius/materials/enroll','POST',body);
@@ -2058,6 +2405,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   const f=dialog.querySelector('form')!;
   const enrollCaSel=f.querySelector<HTMLSelectElement>('[name=enroll_ca_id]');
   const modeSlot=f.querySelector<HTMLElement>('#csr-mode-slot')!;
+  const csrHeadsUp=f.querySelector<HTMLElement>('#csr-tpl-heads-up');
   const csrPwSlot=f.querySelector<HTMLElement>('#csr-ca-pw-slot');
   const csrEnrollStatus=f.querySelector<HTMLElement>('#csr-enroll-status');
   const csrSubmitBtn=dialog.querySelector<HTMLButtonElement>('button[type=submit]');
@@ -2071,7 +2419,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   const upnInp=f.querySelector<HTMLInputElement>('[name=upn]')!;
   const emailInp=f.querySelector<HTMLInputElement>('[name=email]')!;
 
-  const dirty={label:false,cn:false,dns:false,upn:false,email:false,key_type:false,profile:false,template:false};
+  const dirty={label:false,cn:false,dns:false,upn:false,email:false,key_type:false,profile:false,template:false,domain:false};
   let discoverSeq=0;
 
   const getCurrentCa=()=>enrollCaSel?.value?labCas()[enrollCaSel.value]:undefined;
@@ -2092,6 +2440,25 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     if(skipField!=='email'&&!dirty.email)emailInp.value=vals.email;
     if(skipField!=='key_type'&&!dirty.key_type)keyTypeSel.value=vals.key_type;
   };
+  const applyCaDomainAutofill=(c:any,info?:DiscoveredCaInfo)=>{
+    if(dirty.domain)return;
+    const nextDomain=inferDomainForCa(c,info);
+    if(nextDomain&&nextDomain!==domainInp.value.trim()){
+      domainInp.value=nextDomain;
+    }
+  };
+  const syncTemplateHeadsUp=(c?:any)=>{
+    if(!csrHeadsUp)return;
+    const activeCa=c??getCurrentCa();
+    if(!activeCa){csrHeadsUp.innerHTML='';csrHeadsUp.hidden=true;return;}
+    const info=getDiscoveredCa(activeCa.id);
+    const {template}=readCaTemplateFromSlot(modeSlot,activeCa,info);
+    const {badgesHtml,warningHtml}=renderSelectedTemplateHeadsUp(template);
+    const badgeEl=modeSlot.querySelector<HTMLElement>('#csr-ca-tpl-badges');
+    if(badgeEl){badgeEl.innerHTML=badgesHtml;badgeEl.hidden=!badgesHtml;}
+    csrHeadsUp.innerHTML=warningHtml;
+    csrHeadsUp.hidden=!warningHtml;
+  };
 
   const wireModeSlot=()=>{
     const pSel=modeSlot.querySelector<HTMLSelectElement>('[name=csr_profile]');
@@ -2110,6 +2477,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
       const {value,displayName}=readCaTemplateFromSlot(modeSlot,c,info);
       const inferred=inferProfileFromTemplate(value,displayName,initialProfile);
       activeProfile=inferred;
+      syncTemplateHeadsUp(c);
       applyPreset();
     };
     tplSel?.addEventListener('change',()=>{
@@ -2135,6 +2503,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     if(isStandaloneOrManual(c,info)){
       modeSlot.innerHTML=presetSelectHtml(activeProfile);
       domainWrap.hidden=activeProfile==='custom';
+      if(csrHeadsUp){csrHeadsUp.innerHTML='';csrHeadsUp.hidden=true;}
     }else{
       const tpl=preferredTpl!==undefined?preferredTpl:pickDefaultTemplateForCa(c,info,activeProfile==='custom'?initialProfile:activeProfile);
       modeSlot.innerHTML=caTemplateControlHtml(c,info,tpl,'csr-ca',{loading});
@@ -2143,6 +2512,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
       domainWrap.hidden=false;
     }
     wireModeSlot();
+    syncTemplateHeadsUp(c);
   };
 
   const discoverTemplatesFor=async(c:any,manual:boolean)=>{
@@ -2154,10 +2524,11 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     try{
       const res=await api('/radius/cas/test','POST',{ca_id:c.id});
       if(reqSeq!==discoverSeq||!dialog.open||enrollCaSel?.value!==c.id)return;
-      const info:DiscoveredCaInfo={ca_type:res.ca_type,templates:res.templates??[],ca_certificate:res.ca_certificate,tls_peer:res.tls_peer??null};
+      const info=discoveryFromApiResponse(res);
       setDiscoveredCa(c.id,info);
       const nextTpl=dirty.template?prevTpl:(prevTpl||pickDefaultTemplateForCa(c,info,activeProfile==='custom'?initialProfile:activeProfile));
       renderModeForCa(c,nextTpl,false);
+      applyCaDomainAutofill(c,info);
       applyPreset();
       if(csrEnrollStatus){csrEnrollStatus.hidden=false;csrEnrollStatus.textContent=csrCaHint(c);}
     }catch(err){
@@ -2171,6 +2542,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   };
 
   wireModeSlot();
+  syncTemplateHeadsUp(initialCa);
   if(initialCa&&initialCa.has_password&&!initialCaInfo){
     void discoverTemplatesFor(initialCa,false);
   }
@@ -2189,6 +2561,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     }
     const info=getDiscoveredCa(c.id);
     renderModeForCa(c);
+    applyCaDomainAutofill(c,info);
     if(csrPwSlot)csrPwSlot.hidden=!!c.has_password;
     if(csrEnrollStatus){
       csrEnrollStatus.hidden=false;
@@ -2200,6 +2573,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   });
 
   domainInp.addEventListener('input',()=>{
+    dirty.domain=true;
     if(effectiveProfile()!=='custom')applyPreset();
   });
   cnInp.addEventListener('input',()=>{
@@ -2212,6 +2586,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
       if(dot>0){
         currentStem=stripped.slice(0,dot);
         domainInp.value=stripped.slice(dot+1);
+        dirty.domain=true;
       }else{
         currentStem=stripped;
       }
@@ -2220,7 +2595,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
       const at=v.indexOf('@');
       if(at>0){
         currentStem=v.slice(0,at);
-        if(v.slice(at+1))domainInp.value=v.slice(at+1);
+        if(v.slice(at+1)){domainInp.value=v.slice(at+1);dirty.domain=true;}
       }else{
         currentStem=v;
       }
@@ -2238,6 +2613,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
         if(!curDnsStem||h.toLowerCase()===curDnsStem.toLowerCase()){
           if(!currentStem)currentStem=h;
           domainInp.value=dom;
+          dirty.domain=true;
           dirty.dns=false;
           applyPreset('dns');
           return;
@@ -2255,6 +2631,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
         if(!currentStem||u.toLowerCase()===currentStem.toLowerCase()){
           if(!currentStem)currentStem=u;
           domainInp.value=dom;
+          dirty.domain=true;
           dirty.upn=false;
           applyPreset('upn');
           return;
@@ -2272,6 +2649,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
         if(!currentStem||u.toLowerCase()===currentStem.toLowerCase()){
           if(!currentStem)currentStem=u;
           domainInp.value=dom;
+          dirty.domain=true;
           dirty.email=false;
           applyPreset('email');
           return;
@@ -2352,7 +2730,7 @@ function supplicantFields(profile:any,method:string,endpointId?:string){
   const clientOptions=opt('','None (attach later)',!profile?.client_identity_id)
     + signedClients.map(m=>opt(m.id,m.label,m.id===profile?.client_identity_id)).join('')
     + pendingCsrs.map(m=>opt(m.id,`${m.label} (CSR pending)`,m.id===profile?.client_identity_id)).join('');
-  return `<div class="form-grid">${input(method==='peap'?'Outer identity':'EAP identity','identity',profile?.identity??'','text','required')}${select('CA trust certificate','trust_id',opt('','Select a CA certificate',!profile?.trust_id)+caCerts.map(m=>opt(m.id,m.label,m.id===profile?.trust_id)).join(''))}${input('Expected server DNS name','server_name',profile?.server_name??'','text','placeholder="radius.example.com (blank = CA only)"')}${method==='tls'?select('Client certificate','client_identity_id',clientOptions):`${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'')}`}</div>${csrBar}${!caCerts.length?'<p class="hint">Add a CA trust certificate in RADIUS → Trusted CA certificates first.</p>':''}`;
+  return `<div class="form-grid">${input(method==='peap'?'Outer identity':'EAP identity','identity',profile?.identity??'','text','required')}${select('CA trust certificate','trust_id',opt('','Select a CA certificate',!profile?.trust_id)+caCerts.map(m=>opt(m.id,m.label,m.id===profile?.trust_id)).join(''))}${input('Expected server DNS name','server_name',profile?.server_name??'','text','placeholder="radius.example.com (blank = CA only)"')}${method==='tls'?select('Client certificate','client_identity_id',clientOptions):`${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'')}`}</div>${csrBar}${!caCerts.length?'<p class="hint">Add a CA trust certificate on Certificates → Trusted CA certificates first.</p>':''}`;
 }
 function profileData(f:HTMLFormElement){
   const d=data(f);
