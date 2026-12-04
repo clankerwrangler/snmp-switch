@@ -1,6 +1,6 @@
 # Switch Lab
 
-An SNMP switch simulator with a web UI for single-switch and multi-switch topologies, VLANs, MAC learning, and RADIUS port access. It simulates switch management state without forwarding Ethernet frames.
+An SNMP switch simulator with a web UI for single-switch and multi-switch topologies, VLANs, MAC learning, and RADIUS/802.1X port access (MAB, EAP-TLS, PEAP-MSCHAPv2, EAP-TTLS, and EAP-TEAP). It simulates switch management state without forwarding Ethernet frames.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
@@ -40,11 +40,12 @@ By default, Switch Lab binds HTTP `8000`, SNMP UDP `161`, and CoA/Disconnect UDP
 
 - [Deployment, multi-switch, native install, and testing](specification/docs/DEPLOYMENT.md)
 - [SNMP identity and listener setup](specification/docs/IDENTITY_SETUP.md)
-- [RADIUS access, accounting, and CoA/Disconnect](specification/docs/RADIUS.md)
+- [RADIUS access, accounting, CoA/Disconnect, and Windows AD CS enrollment](specification/docs/RADIUS.md)
 - [Local management accounts and permissions](specification/docs/MANAGEMENT.md)
 - [API schema](docs/openapi.json) (interactive docs at `/docs` on a running instance)
 - [Technical specification](specification/TECHNICAL_SPECIFICATION.md) and [supported MIB objects](specification/docs/mib-coverage.csv)
 - [Formal models and verification](specification/README.md)
+- [Contributing guide](CONTRIBUTING.md) and [security policy](SECURITY.md)
 
 ## License
 

@@ -74,7 +74,7 @@ python -m pip install .
 python -m uvicorn switchlab.api:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-In native mode, SNMP and CoA bind the ports configured in the UI, and data and key files default to `data/switch.db` and `secrets/config.key`. EAP-TLS and PEAP require the managed Linux helper shipped in Docker; Python-only native installs support MAB (see [RADIUS setup](RADIUS.md)).
+In native mode, SNMP and CoA bind the ports configured in the UI, and data and key files default to `data/switch.db` and `secrets/config.key`. EAP-TLS, PEAP, EAP-TTLS, and EAP-TEAP require the managed Linux helper shipped in Docker; Python-only native installs support MAB (see [RADIUS setup](RADIUS.md)).
 
 ## Testing
 
@@ -87,4 +87,4 @@ docker build --target browser-test -t switchlab-browser-test .
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges switchlab-browser-test
 ```
 
-[`.github/workflows/test.yml`](../../.github/workflows/test.yml) runs both targets along with release and isolated LAN checks.
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs backend tests, EAP manifest checksum verification, and UI static-bundle parity checks on pushes to `main` and pull requests.
