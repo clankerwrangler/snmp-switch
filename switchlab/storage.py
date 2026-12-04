@@ -136,6 +136,9 @@ def compose_configuration(lab, startup, *, legacy=False):
                 ca.setdefault("ldap_host", None)
                 ca.setdefault("ldap_port", None)
                 ca.setdefault("ldap_transport", None)
+    if isinstance(raw.get("radius"), dict) and isinstance(raw["radius"].get("dynamic_authorization"), dict):
+        raw["radius"]["dynamic_authorization"].setdefault("require_event_timestamp", False)
+        raw["radius"]["dynamic_authorization"].setdefault("require_message_authenticator", False)
     if isinstance(raw.get("vlans"), dict):
         for vlan in raw["vlans"].values():
             if isinstance(vlan, dict):

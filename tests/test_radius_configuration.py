@@ -361,3 +361,18 @@ def test_radius_material_delete_names_exact_referencing_objects(configured, stor
         bad_save = change(client, f"/endpoints/{ep_id}/supplicant", {"source_id": src_id, "profile": {"trust_id": "missing"}})
         assert bad_save.status_code == 422
         assert "Select an existing RADIUS trust bundle" in bad_save.json()["detail"][0]["message"]
+
+
+def test_compose_configuration_defaults_additive_dynamic_authorization_flags():
+    from switchlab.storage import compose_configuration, split_configuration
+    cfg = initial_configuration(2)
+    cfg.radius.dynamic_authorization.enabled = True
+    lab, startup = split_configuration(cfg)
+    # Simulate an existing persisted DB saved before require_event_timestamp / require_message_authenticator existed.
+    startup["radius"]["dynamic_authorization"].pop("require_event_timestamp")
+    startup["radius"]["dynamic_authorization"].pop("require_message_authenticator")
+    loaded = compose_configuration(lab, startup)
+    assert loaded.radius.dynamic_authorization.enabled is True
+    assert loaded.radius.dynamic_authorization.require_event_timestamp is False
+    assert loaded.radius.dynamic_authorization.require_message_authenticator is False
+
