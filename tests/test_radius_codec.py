@@ -209,6 +209,55 @@ class CodecTests(unittest.TestCase):
                 self.assertEqual(codec.verify_dynamic_request(self.dynamic(values), SECRET).timestamp,
                                  timestamp)
 
+    def test_dynamic_optional_ma_and_timestamp(self):
+        no_ts = tuple(item for item in BASE if item[0] != 55)
+        no_ma = self.dynamic(ma=False)
+        parsed_no_ma = codec.verify_dynamic_request(no_ma, SECRET, require_message_authenticator=False)
+        self.assertEqual(parsed_no_ma.timestamp, STAMP)
+        self.assertEqual(parsed_no_ma.attributes, BASE)
+
+        no_ts_pkt = self.dynamic(no_ts)
+        parsed_no_ts = codec.verify_dynamic_request(no_ts_pkt, SECRET, require_event_timestamp=False)
+        self.assertIsNone(parsed_no_ts.timestamp)
+        self.assertEqual(parsed_no_ts.attributes[:-1], no_ts)
+
+        minimal = self.dynamic(no_ts, code=40, ma=False)
+        parsed_minimal = codec.verify_dynamic_request(
+            minimal, SECRET, require_event_timestamp=False, require_message_authenticator=False,
+        )
+        self.assertIsNone(parsed_minimal.timestamp)
+        self.assertEqual(parsed_minimal.attributes, no_ts)
+        values = tuple((k, v) for k, v in no_ts if k == 33)
+        self.assertEqual(
+            codec.dynamic_response(parsed_minimal, 41, SECRET),
+            signed_response(minimal, 41, values, ma=True),
+        )
+
+    def test_dynamic_optional_still_validates_present_attributes_and_request_md5(self):
+        no_ts = tuple(item for item in BASE if item[0] != 55)
+        minimal = self.dynamic(no_ts, ma=False)
+        self.reason("invalid_request_authenticator", codec.verify_dynamic_request,
+                    replace_byte(minimal, 4), SECRET,
+                    require_event_timestamp=False, require_message_authenticator=False)
+        self.reason("invalid_request_authenticator", codec.verify_dynamic_request,
+                    minimal, SECRET + b"x",
+                    require_event_timestamp=False, require_message_authenticator=False)
+        self.reason("invalid_message_authenticator", codec.verify_dynamic_request,
+                    resign_md5(replace_byte(self.dynamic(), -1)), SECRET,
+                    require_event_timestamp=False, require_message_authenticator=False)
+        self.reason("invalid_message_authenticator", codec.verify_dynamic_request,
+                    self.dynamic((*BASE, (80, bytes(16)))), SECRET,
+                    require_event_timestamp=False, require_message_authenticator=False)
+        self.reason("invalid_message_authenticator", codec.verify_dynamic_request,
+                    self.dynamic((*BASE, (80, bytes(15))), ma=False), SECRET,
+                    require_event_timestamp=False, require_message_authenticator=False)
+        self.reason("invalid_event_timestamp", codec.verify_dynamic_request,
+                    self.dynamic((*BASE, (55, STAMP.to_bytes(4, "big")))), SECRET,
+                    require_event_timestamp=False, require_message_authenticator=False)
+        self.reason("invalid_event_timestamp", codec.verify_dynamic_request,
+                    self.dynamic(tuple((k, b"abc" if k == 55 else v) for k, v in BASE)), SECRET,
+                    require_event_timestamp=False, require_message_authenticator=False)
+
     def test_dynamic_semantics_deferred(self):
         # NAS selector lengths, duplicate State, unsupported controls, and kind0
         # are authenticated raw attributes, not codec matching decisions.

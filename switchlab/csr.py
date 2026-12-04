@@ -19,6 +19,7 @@ UPN_OID = x509.ObjectIdentifier("1.3.6.1.4.1.311.20.2.3")
 
 MAX_CERTIFICATE_BYTES = 262144
 MAX_DNS_SANS = 32
+MAX_URI_SANS = 16
 
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
@@ -29,11 +30,13 @@ class CsrParameters:
     common_name: str
     key_type: KeyType = "rsa2048"
     dns_names: tuple[str, ...] = ()
+    uri_sans: tuple[str, ...] = ()
     upn: str | None = None
     email: str | None = None
     organization: str | None = None
     organizational_unit: str | None = None
     country: str | None = None
+    subject_dn: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,30 +145,94 @@ def normalize_email(value: str | None) -> str | None:
     return cleaned
 
 
+def normalize_subject_dn(value: str | None) -> str | None:
+    """Validate and canonicalize an optional RFC 4514 X.509 Subject Distinguished Name."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    _no_control_chars(cleaned, "Subject DN")
+    if len(cleaned) > 512:
+        raise ValueError("Subject DN must be at most 512 characters")
+    try:
+        parsed = x509.Name.from_rfc4514_string(cleaned)
+    except ValueError:
+        raise ValueError(
+            "Subject DN must be a valid RFC 4514 Distinguished Name (e.g. CN=user,CN=Users,DC=corp,DC=example)"
+        ) from None
+    if not parsed.rdns:
+        raise ValueError("Subject DN must contain at least one RDN")
+    return parsed.rfc4514_string()
+
+
+def normalize_uri_sans(value: list[str] | str | None) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        raw_items = [value] if value.strip() else []
+    else:
+        raw_items = list(value)
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        _no_control_chars(cleaned, "URI SAN")
+        if len(cleaned) > 512 or any(ch.isspace() for ch in cleaned) or ":" not in cleaned:
+            raise ValueError(f"Invalid URI SAN: {cleaned}")
+        try:
+            x509.UniformResourceIdentifier(cleaned)
+        except ValueError:
+            raise ValueError(f"Invalid URI SAN: {cleaned}") from None
+        if cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    if len(result) > MAX_URI_SANS:
+        raise ValueError(f"At most {MAX_URI_SANS} URI SAN entries are supported")
+    return tuple(result)
+
+
 def validate_csr_parameters(
     *,
-    common_name: str,
+    common_name: str = "",
     key_type: KeyType = "rsa2048",
     dns_names: list[str] | str | None = None,
+    uri_sans: list[str] | str | None = None,
     upn: str | None = None,
     email: str | None = None,
     organization: str | None = None,
     organizational_unit: str | None = None,
     country: str | None = None,
+    subject_dn: str | None = None,
 ) -> CsrParameters:
     if key_type not in ("rsa2048", "rsa3072", "ec256"):
         raise ValueError("Key type must be rsa2048, rsa3072, or ec256")
-    cn = normalize_subject_text(common_name, "Common Name (CN)", required=True, max_length=64)
-    assert cn is not None
+    dn = normalize_subject_dn(subject_dn)
+    cn = normalize_subject_text(common_name, "Common Name (CN)", required=False, max_length=64)
+    if cn is None and dn is not None:
+        parsed_dn = x509.Name.from_rfc4514_string(dn)
+        cns = [
+            str(attr.value).strip()
+            for attr in parsed_dn.get_attributes_for_oid(NameOID.COMMON_NAME)
+            if str(attr.value).strip()
+        ]
+        if cns:
+            cn = normalize_subject_text(cns[-1], "Common Name (CN)", required=True, max_length=64)
+    if cn is None:
+        raise ValueError("Common Name (CN) is required")
     return CsrParameters(
         common_name=cn,
         key_type=key_type,
         dns_names=normalize_dns_names(dns_names),
+        uri_sans=normalize_uri_sans(uri_sans),
         upn=normalize_upn(upn),
         email=normalize_email(email),
         organization=normalize_subject_text(organization, "Organization (O)", max_length=64),
         organizational_unit=normalize_subject_text(organizational_unit, "Organizational Unit (OU)", max_length=64),
         country=normalize_country(country),
+        subject_dn=dn,
     )
 
 
@@ -211,15 +278,18 @@ def generate_csr(params: CsrParameters) -> GeneratedCsr:
     else:
         raise ValueError("Unsupported key type")
 
-    name_attrs: list[x509.NameAttribute] = []
-    if params.country:
-        name_attrs.append(x509.NameAttribute(NameOID.COUNTRY_NAME, params.country))
-    if params.organization:
-        name_attrs.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, params.organization))
-    if params.organizational_unit:
-        name_attrs.append(x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, params.organizational_unit))
-    name_attrs.append(x509.NameAttribute(NameOID.COMMON_NAME, params.common_name))
-    subject = x509.Name(name_attrs)
+    if params.subject_dn:
+        subject = x509.Name.from_rfc4514_string(params.subject_dn)
+    else:
+        name_attrs: list[x509.NameAttribute] = []
+        if params.country:
+            name_attrs.append(x509.NameAttribute(NameOID.COUNTRY_NAME, params.country))
+        if params.organization:
+            name_attrs.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, params.organization))
+        if params.organizational_unit:
+            name_attrs.append(x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, params.organizational_unit))
+        name_attrs.append(x509.NameAttribute(NameOID.COMMON_NAME, params.common_name))
+        subject = x509.Name(name_attrs)
 
     builder = x509.CertificateSigningRequestBuilder().subject_name(subject)
     builder = builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
@@ -247,6 +317,8 @@ def generate_csr(params: CsrParameters) -> GeneratedCsr:
         san_entries.append(x509.OtherName(UPN_OID, der_encode_utf8_string(params.upn)))
     if params.email:
         san_entries.append(x509.RFC822Name(params.email))
+    for uri in params.uri_sans:
+        san_entries.append(x509.UniformResourceIdentifier(uri))
     if san_entries:
         builder = builder.add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
 
@@ -479,26 +551,56 @@ def verify_certificate_matches_key(
     return private_key_spki(private_key_pem, key_password) == public_key_spki(leaf_cert.public_key())
 
 
+def _subjects_equal_ci(a: x509.Name, b: x509.Name) -> bool:
+    if len(a.rdns) != len(b.rdns):
+        return False
+    for ra, rb in zip(a.rdns, b.rdns):
+        la = sorted((attr.oid, str(attr.value).strip().lower()) for attr in ra)
+        lb = sorted((attr.oid, str(attr.value).strip().lower()) for attr in rb)
+        if la != lb:
+            return False
+    return True
+
+
+def _leaf_cn(name: x509.Name) -> str | None:
+    # X.509 stores RDNs root-to-leaf (e.g. DC=example, DC=corp, CN=Users, CN=alice),
+    # so the leaf Common Name is the LAST CN attribute, not the first.
+    cns = [
+        str(attr.value).strip()
+        for attr in name.get_attributes_for_oid(NameOID.COMMON_NAME)
+        if str(attr.value).strip()
+    ]
+    return cns[-1] if cns else None
+
+
 def adcs_subject_override_warning(
     *,
     issued_cert: x509.Certificate,
     csr_pem: str | None = None,
     requested_subject: str | None = None,
+    enrolling_as_override: bool = False,
 ) -> str | None:
     """Return an actionable warning if AD CS issued a certificate with a different CN than requested."""
-    requested_cn: str | None = None
+    if enrolling_as_override:
+        return None
+    requested_name: x509.Name | None = None
     if csr_pem:
         try:
-            csr = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
-            cns = [
-                str(attr.value).strip()
-                for attr in csr.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-                if str(attr.value).strip()
-            ]
-            if cns:
-                requested_cn = cns[0]
+            requested_name = x509.load_pem_x509_csr(csr_pem.encode("utf-8")).subject
         except Exception:
-            requested_cn = None
+            requested_name = None
+    if requested_name is None and requested_subject:
+        try:
+            parsed = x509.Name.from_rfc4514_string(requested_subject)
+            if parsed.rdns:
+                requested_name = parsed
+        except ValueError:
+            requested_name = None
+
+    if requested_name is not None and _subjects_equal_ci(issued_cert.subject, requested_name):
+        return None
+
+    requested_cn = _leaf_cn(requested_name) if requested_name is not None else None
     if not requested_cn and requested_subject:
         m = re.search(r"(?:^|,\s*)CN=([^,]+)", requested_subject, re.IGNORECASE)
         if m:
@@ -506,12 +608,7 @@ def adcs_subject_override_warning(
     if not requested_cn:
         return None
 
-    issued_cns = [
-        str(attr.value).strip()
-        for attr in issued_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-        if str(attr.value).strip()
-    ]
-    issued_cn = issued_cns[0] if issued_cns else ""
+    issued_cn = _leaf_cn(issued_cert.subject) or ""
     if issued_cn.lower() == requested_cn.lower():
         return None
     issued_display = (

@@ -33,6 +33,7 @@ from .models import (
     SnmpSettings,
     SupplicantTemplate,
     allocate_lab_ip,
+    check_material_dependents,
     configuration_error,
     copy_radius_settings,
     copy_vlans,
@@ -276,18 +277,17 @@ def _check_catalog_material_dependents(
     endpoints: dict[str, Endpoint],
     material_id: str,
     certificate_authorities: dict[str, CertificateAuthority] | None = None,
+    *,
+    material_label: str | None = None,
 ) -> None:
-    for tpl in templates.values():
-        if material_id in (tpl.profile.trust_id, tpl.profile.client_identity_id):
-            _check_catalog_profile(materials, tpl.profile)
-    for ep in endpoints.values():
-        for src in ep.sources:
-            if src.supplicant is not None and material_id in (src.supplicant.trust_id, src.supplicant.client_identity_id):
-                _check_catalog_profile(materials, src.supplicant)
-    if certificate_authorities:
-        for ca in certificate_authorities.values():
-            if ca.tls_trust_id == material_id:
-                _check_catalog_ca(materials, ca)
+    check_material_dependents(
+        materials,
+        templates,
+        endpoints,
+        material_id,
+        certificate_authorities,
+        material_label=material_label,
+    )
 
 
 class Topology:
@@ -1204,6 +1204,7 @@ class Topology:
                         issued_cert=certs[0],
                         csr_pem=previous.csr,
                         requested_subject=previous.csr_subject,
+                        enrolling_as_override=bool(payload.get("enrolling_as_override")),
                     )
                     record = RadiusMaterial.model_validate({
                         **previous.model_dump(),
@@ -1292,6 +1293,7 @@ class Topology:
                         issued_cert=certs[0],
                         csr_pem=payload.get("csr"),
                         requested_subject=payload.get("csr_subject"),
+                        enrolling_as_override=bool(payload.get("enrolling_as_override")),
                     )
                     record = RadiusMaterial.model_validate({
                         "label": payload["label"],
@@ -1392,6 +1394,7 @@ class Topology:
                 issued_cert=certs[0],
                 csr_pem=previous.csr,
                 requested_subject=previous.csr_subject,
+                enrolling_as_override=bool(payload.get("enrolling_as_override")),
             )
             record = RadiusMaterial.model_validate({
                 **previous.model_dump(),
@@ -1491,7 +1494,7 @@ class Topology:
             if len(materials) > LAB_MATERIAL_LIMIT:
                 configuration_error("At most 128 RADIUS materials")
             if previous is not None and (previous.kind != record.kind or bool(previous.certificate) != bool(record.certificate)):
-                _check_catalog_material_dependents(materials, templates, endpoints, record.id, cas)
+                _check_catalog_material_dependents(materials, templates, endpoints, record.id, cas, material_label=previous.label)
             changed_endpoints = [
                 eid for eid, ep in endpoints.items()
                 if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id) for src in ep.sources)
@@ -1506,7 +1509,7 @@ class Topology:
             mid = payload["id"]
             previous = get_item(materials, mid)
             del materials[mid]
-            _check_catalog_material_dependents(materials, templates, endpoints, mid, cas)
+            _check_catalog_material_dependents(materials, templates, endpoints, mid, cas, material_label=previous.label)
             event_info = {
                 "kind": action,
                 "details": {"resource_id": mid, "resource_label": event_resource_label(previous)},

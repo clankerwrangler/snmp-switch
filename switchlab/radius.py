@@ -89,7 +89,7 @@ def encode_attributes(values):
     return bytes(encoded)
 
 
-def _message_authenticator(packet):
+def _message_authenticator(packet, *, required: bool = True):
     zeroed = bytearray(packet)
     found = None
     position = 20
@@ -102,7 +102,9 @@ def _message_authenticator(packet):
             zeroed[position + 2:position + 18] = bytes(16)
         position += length
     if found is None:
-        raise RadiusError("missing_message_authenticator")
+        if required:
+            raise RadiusError("missing_message_authenticator")
+        return None, None
     return zeroed, found
 
 
@@ -1126,7 +1128,7 @@ class _RadiusPacket:
 
 @dataclass(frozen=True, repr=False)
 class _DynamicRequest(_RadiusPacket):
-    timestamp: int
+    timestamp: int | None
 
 
 def _codec_packet(packet):
@@ -1154,8 +1156,14 @@ def _codec_attributes(attributes):
     return tuple((kind, value) for kind, value in attributes), body
 
 
-def verify_dynamic_request(packet: bytes, secret: bytes):
-    """Verify only DAS structure/integrity; return real Event-Timestamp unchanged.
+def verify_dynamic_request(
+    packet: bytes,
+    secret: bytes,
+    *,
+    require_event_timestamp: bool = True,
+    require_message_authenticator: bool = True,
+):
+    """Verify DAS structure/integrity; return real Event-Timestamp unchanged (or None if optional and omitted).
 
     This does not select a trusted peer or check time, selectors, or policy.
     The caller must silently discard RadiusError, not issue an informative NAK.
@@ -1164,20 +1172,26 @@ def verify_dynamic_request(packet: bytes, secret: bytes):
     packet, attributes = _codec_packet(packet)
     if packet[0] not in (40, 43):
         raise RadiusError("invalid_dynamic_code")
-    zeroed, actual_ma = _message_authenticator(packet)
-    # RFC5176 sections 2.3 and 3.4: MA is inserted before the request MD5.
+    zeroed, actual_ma = _message_authenticator(packet, required=require_message_authenticator)
+    # RFC5176 sections 2.3 and 3.4: MA (when present) is inserted before the request MD5.
     expected = hashlib.md5(packet[:4] + bytes(16) + packet[20:] + secret).digest()
     if not hmac.compare_digest(expected, packet[4:20]):
         raise RadiusError("invalid_request_authenticator")
-    zeroed[4:20] = bytes(16)
-    if not hmac.compare_digest(hmac.digest(secret, zeroed, "md5"), actual_ma):
-        raise RadiusError("invalid_message_authenticator")
+    if actual_ma is not None:
+        assert zeroed is not None
+        zeroed[4:20] = bytes(16)
+        if not hmac.compare_digest(hmac.digest(secret, zeroed, "md5"), actual_ma):
+            raise RadiusError("invalid_message_authenticator")
     timestamps = [value for kind, value in attributes if kind == 55]
     if not timestamps:
-        raise RadiusError("missing_event_timestamp")
-    if len(timestamps) != 1 or len(timestamps[0]) != 4:
+        if require_event_timestamp:
+            raise RadiusError("missing_event_timestamp")
+        timestamp: int | None = None
+    elif len(timestamps) != 1 or len(timestamps[0]) != 4:
         raise RadiusError("invalid_event_timestamp")
-    return _DynamicRequest(packet, attributes, int.from_bytes(timestamps[0], "big"))
+    else:
+        timestamp = int.from_bytes(timestamps[0], "big")
+    return _DynamicRequest(packet, attributes, timestamp)
 
 
 def dynamic_response(request: _DynamicRequest, response_code: int, secret: bytes,

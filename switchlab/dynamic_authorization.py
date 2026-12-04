@@ -198,12 +198,20 @@ class DynamicAuthorization:
         ip = ipaddress.ip_address(address[0])
         if isinstance(ip,ipaddress.IPv6Address) and ip.ipv4_mapped is not None:ip=ip.ipv4_mapped
         peer = (str(ip), address[1])
-        sender = next((sender for sender in self.engine.state.cfg.radius.dynamic_authorization.senders if sender.enabled and sender.address == peer[0]), None)
+        settings = self.engine.state.cfg.radius.dynamic_authorization
+        sender = next((sender for sender in settings.senders if sender.enabled and sender.address == peer[0]), None)
         if sender is None:self.drop("untrusted-source");return
-        try:request = verify_dynamic_request(bytes(data), sender.secret.encode())
+        try:
+            request = verify_dynamic_request(
+                bytes(data),
+                sender.secret.encode(),
+                require_event_timestamp=settings.require_event_timestamp,
+                require_message_authenticator=settings.require_message_authenticator,
+            )
         except RadiusError:self.drop("invalid-packet");return
         if not self.clock_safe():self.drop("clock-unsafe");return
-        if abs(self.wall()-request.timestamp)>300:self.drop("timestamp-window");return
+        wall = self.wall()
+        if request.timestamp is not None and abs(wall-request.timestamp)>300:self.drop("timestamp-window");return
         fingerprint = hashlib.sha256(json.dumps(["radius-das",*peer]).encode()+request.packet).hexdigest()
         generation = self.generations[sender.id]["generation"]
         cached = self.cache.get(fingerprint)
@@ -216,9 +224,15 @@ class DynamicAuthorization:
             return
         if fingerprint in self.pending:return
         if len(set(self.cache)|set(self.pending)) >= 4096:self.drop("cache-full");return
+        if request.timestamp is not None:
+            expires_wall = request.timestamp + 300
+            expires_elapsed = self.clock() + max(0, expires_wall - wall)
+        else:
+            expires_wall = wall + 300
+            expires_elapsed = self.clock() + 300
         pending = dict(request=request, peer=peer, address=address, sender_id=sender.id, generation=generation,
-            epoch=self.engine.state.epoch, protocol=protocol, expires_wall=request.timestamp+300,
-            expires_elapsed=self.clock()+max(0,request.timestamp+300-self.wall()))
+            epoch=self.engine.state.epoch, protocol=protocol, expires_wall=expires_wall,
+            expires_elapsed=expires_elapsed)
         self.pending[fingerprint] = pending
         pending["task"] = asyncio.create_task(self._handle(fingerprint,pending))
 
@@ -249,7 +263,7 @@ class DynamicAuthorization:
                 if (not self._current(pending["protocol"]) or sender is None or current is None or
                         current["generation"]!=pending["generation"] or engine.state.epoch!=pending["epoch"] or
                         not math.isfinite(wall) or wall < self.high_water or
-                        abs(wall-pending["request"].timestamp)>300):
+                        (pending["request"].timestamp is not None and abs(wall-pending["request"].timestamp)>300)):
                     return
                 existing = self.cache.get(fingerprint)
                 if existing is not None:return
@@ -264,7 +278,7 @@ class DynamicAuthorization:
                 else:self._commit(updates)
             if (self._current(pending["protocol"]) and self.clock_safe() and not self._expired(record) and
                     self.generations.get(sender.id,{}).get("generation")==pending["generation"] and
-                    abs(self.wall()-pending["request"].timestamp)<=300):
+                    (pending["request"].timestamp is None or abs(self.wall()-pending["request"].timestamp)<=300)):
                 pending["protocol"].transport.sendto(response,pending["address"])
         except (CommandError, RadiusError):
             self.drop("processing-failed")

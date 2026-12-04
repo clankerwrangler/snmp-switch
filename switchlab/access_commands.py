@@ -260,7 +260,7 @@ def apply_access(engine, s, action, d):
         if family == "templates":
             cfg.check_profile(record.profile)
         elif previous is not None and (previous.kind != record.kind or bool(previous.certificate) != bool(record.certificate)):
-            cfg.check_material_dependents(record.id)
+            cfg.check_material_dependents(record.id, material_label=previous.label)
         s.event(action, resource_id=record.id, resource_label=event_resource_label(record))
         return {"id": record.id}
     if action in ("radius-material-delete", "radius-template-delete"):
@@ -268,7 +268,7 @@ def apply_access(engine, s, action, d):
         previous = get(collection, d["id"])
         del collection[d["id"]]
         if action == "radius-material-delete":
-            cfg.check_material_dependents(d["id"])
+            cfg.check_material_dependents(d["id"], material_label=previous.label)
         s.event(action, resource_id=d["id"], resource_label=event_resource_label(previous))
         return
     if action in ("source-supplicant-save", "source-authentication"):

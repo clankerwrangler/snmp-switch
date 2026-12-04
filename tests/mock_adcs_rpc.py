@@ -230,6 +230,42 @@ def _encode_search_entry(msg_id: int, dn: str, attrs: dict[str, list[bytes]]) ->
     return _encode_ldap_message(msg_id, _ber_wrap(0x64, entry_body))
 
 
+def encode_windows_sid(sid: str) -> bytes:
+    """Encode a 'S-1-5-21-...' Windows SID into binary [MS-DTYP] §2.4.2.2 format."""
+    parts = sid.strip().split("-")
+    assert parts[0] == "S" and len(parts) >= 3
+    rev = int(parts[1])
+    auth = int(parts[2])
+    subs = [int(p) for p in parts[3:]]
+    return bytes([rev, len(subs)]) + auth.to_bytes(6, "big") + struct.pack(f"<{len(subs)}I", *subs)
+
+
+def _eval_ldap_filter(elem, attrs: dict[str, list[bytes]]) -> bool:
+    """Evaluate RFC 4511 BER Filter (and/or/not/equality/present) against an entry's attributes."""
+    lower_map: dict[str, list[str]] = {}
+    for k, vals in attrs.items():
+        lk = k.lower().split(";", 1)[0]
+        lower_map.setdefault(lk, []).extend(v.decode("utf-8", errors="ignore").lower() for v in vals)
+    if elem.tag_class == 2 and elem.tag_num == 0:  # AND
+        return all(_eval_ldap_filter(child, attrs) for child in _parse_ber_children(elem.value))
+    if elem.tag_class == 2 and elem.tag_num == 1:  # OR
+        return any(_eval_ldap_filter(child, attrs) for child in _parse_ber_children(elem.value))
+    if elem.tag_class == 2 and elem.tag_num == 2:  # NOT
+        children = _parse_ber_children(elem.value)
+        return not _eval_ldap_filter(children[0], attrs) if children else True
+    if elem.tag_class == 2 and elem.tag_num == 3:  # equalityMatch
+        parts = _parse_ber_children(elem.value)
+        if len(parts) < 2:
+            return False
+        attr_name = parts[0].value.decode("utf-8", errors="ignore").lower()
+        target = parts[1].value.decode("utf-8", errors="ignore").lower()
+        return target in lower_map.get(attr_name, ())
+    if elem.tag_class == 2 and elem.tag_num == 7:  # present
+        attr_name = elem.value.decode("utf-8", errors="ignore").lower()
+        return bool(lower_map.get(attr_name))
+    return True
+
+
 class MockAdLdapServer:
     """Real loopback TCP/TLS AD LDAPv3 server for testing adcs_ldap.py."""
 
@@ -246,6 +282,9 @@ class MockAdLdapServer:
         ca_dns: str = "ca.corp.example",
         extra_cas: list[dict] | None = None,
         templates: list[dict] | None = None,
+        directory_objects: list[dict] | None = None,
+        template_page_size: int | None = None,
+        binary_attr_options: bool = False,
         root_key=None,
         root_cert=None,
         issuing_key=None,
@@ -267,6 +306,9 @@ class MockAdLdapServer:
         self.ca_name = ca_name
         self.ca_dns = ca_dns
         self.templates = list(templates) if templates is not None else [dict(t) for t in DEFAULT_AD_TEMPLATES]
+        self.directory_objects = list(directory_objects) if directory_objects is not None else []
+        self.template_page_size = template_page_size
+        self.binary_attr_options = binary_attr_options
         self.require_cbt = require_cbt
         self.require_signing = require_signing
 
@@ -581,23 +623,45 @@ class MockAdLdapServer:
                             self.tls_searches += 1
                     s_elems = _parse_ber_children(op.value)
                     base_dn = s_elems[0].value.decode("utf-8", errors="replace")
-                    entries = self._search_entries(base_dn)
-                    for dn, attrs in entries:
-                        send_msg(_encode_search_entry(msg_id, dn, attrs))
-                    # Echo empty paged-results cookie if paged control was requested.
-                    done_ctrl = None
+                    size_limit = int.from_bytes(s_elems[3].value, "big", signed=True) if len(s_elems) > 3 and s_elems[3].value else 0
+                    filter_elem = s_elems[6] if len(s_elems) > 6 else None
+                    entries = self._search_entries(base_dn, filter_elem=filter_elem)
+                    # Handle paged control cookie (optional multi-page split for templates).
+                    req_cookie = b""
+                    has_paged = False
                     if controls:
                         for c in controls:
                             cparts = _parse_ber_children(c.value)
                             if cparts and cparts[0].value.decode("ascii", errors="ignore") == LDAP_PAGED_RESULTS_OID:
-                                val = _ber_wrap(0x30, ber_encoder.encode(univ.Integer(0)) + ber_encoder.encode(univ.OctetString(b"")))
-                                done_ctrl = _ber_wrap(
-                                    0x30,
-                                    ber_encoder.encode(univ.OctetString(LDAP_PAGED_RESULTS_OID.encode("ascii")))
-                                    + ber_encoder.encode(univ.Boolean(False))
-                                    + ber_encoder.encode(univ.OctetString(val)),
-                                )
-                    send_msg(_encode_ldap_result(0x65, msg_id, LDAP_SUCCESS, controls_ber=done_ctrl))
+                                has_paged = True
+                                if len(cparts) >= 2 and cparts[-1].value:
+                                    inner_seq, _ = _parse_ber_tlv(cparts[-1].value, 0)
+                                    inner_parts = _parse_ber_children(inner_seq.value)
+                                    if len(inner_parts) >= 2:
+                                        req_cookie = inner_parts[1].value
+                    next_cookie = b""
+                    if has_paged and self.template_page_size and base_dn.lower().startswith("cn=certificate templates,"):
+                        start = int(req_cookie.decode("ascii")) if req_cookie else 0
+                        end = start + self.template_page_size
+                        if end < len(entries):
+                            next_cookie = str(end).encode("ascii")
+                        entries = entries[start:end]
+                    rc_done = LDAP_SUCCESS
+                    if size_limit > 0 and len(entries) > size_limit:
+                        entries = entries[:size_limit]
+                        rc_done = 4  # sizeLimitExceeded
+                    for dn, attrs in entries:
+                        send_msg(_encode_search_entry(msg_id, dn, attrs))
+                    done_ctrl = None
+                    if has_paged:
+                        val = _ber_wrap(0x30, ber_encoder.encode(univ.Integer(0)) + ber_encoder.encode(univ.OctetString(next_cookie)))
+                        done_ctrl = _ber_wrap(
+                            0x30,
+                            ber_encoder.encode(univ.OctetString(LDAP_PAGED_RESULTS_OID.encode("ascii")))
+                            + ber_encoder.encode(univ.Boolean(False))
+                            + ber_encoder.encode(univ.OctetString(val)),
+                        )
+                    send_msg(_encode_ldap_result(0x65, msg_id, rc_done, controls_ber=done_ctrl))
         except Exception:
             self.last_error = traceback.format_exc()
         finally:
@@ -606,7 +670,7 @@ class MockAdLdapServer:
             except Exception:
                 pass
 
-    def _search_entries(self, base_dn: str) -> list[tuple[str, dict[str, list[bytes]]]]:
+    def _search_entries(self, base_dn: str, *, filter_elem=None) -> list[tuple[str, dict[str, list[bytes]]]]:
         dn_l = base_dn.lower().strip()
         if dn_l == "":
             return [
@@ -620,48 +684,49 @@ class MockAdLdapServer:
                 )
             ]
         if dn_l.startswith("cn=enrollment services,"):
-            pub_names = [t["cn"].encode("utf-8") for t in self.templates]
+            cert_attr = "cACertificate;binary" if self.binary_attr_options else "cACertificate"
+            tpl_attr = "certificateTemplates;range=0-1499" if self.binary_attr_options else "certificateTemplates"
+            pub_names = [t["cn"].encode("utf-8") for t in self.templates if t.get("published", True)]
             entries = [
                 (
                     f"CN={self.ca_name},{base_dn}",
                     {
                         "cn": [self.ca_name.encode("utf-8")],
                         "dNSHostName": [self.ca_dns.encode("utf-8")],
-                        "cACertificate": [self.issuing_cert.public_bytes(serialization.Encoding.DER)],
-                        "certificateTemplates": pub_names,
+                        cert_attr: [self.issuing_cert.public_bytes(serialization.Encoding.DER)],
+                        tpl_attr: pub_names,
                     },
                 )
             ]
             for extra in self.extra_cas:
-                entries.append(
-                    (
-                        f"CN={extra['name']},{base_dn}",
-                        {
-                            "cn": [extra["name"].encode("utf-8")],
-                            "dNSHostName": [extra["dns_hostname"].encode("utf-8")],
-                            "cACertificate": [self.issuing_cert.public_bytes(serialization.Encoding.DER)],
-                            "certificateTemplates": [t.encode("utf-8") for t in extra.get("templates", ["User"])],
-                        },
-                    )
-                )
+                extra_attrs: dict[str, list[bytes]] = {
+                    "cn": [extra["name"].encode("utf-8")],
+                    "dNSHostName": [extra["dns_hostname"].encode("utf-8")],
+                    tpl_attr: [t.encode("utf-8") for t in extra.get("templates", ["User"])],
+                }
+                if extra.get("has_ca_certificate", True):
+                    extra_attrs[cert_attr] = [self.issuing_cert.public_bytes(serialization.Encoding.DER)]
+                entries.append((f"CN={extra['name']},{base_dn}", extra_attrs))
             return entries
         if dn_l.startswith("cn=certification authorities,"):
+            cert_attr = "cACertificate;binary" if self.binary_attr_options else "cACertificate"
             return [
                 (
                     f"CN=Lab Root CA,{base_dn}",
                     {
                         "cn": [b"Lab Root CA"],
-                        "cACertificate": [self.root_cert.public_bytes(serialization.Encoding.DER)],
+                        cert_attr: [self.root_cert.public_bytes(serialization.Encoding.DER)],
                     },
                 )
             ]
         if dn_l.startswith("cn=aia,"):
+            cert_attr = "cACertificate;binary" if self.binary_attr_options else "cACertificate"
             return [
                 (
                     f"CN={self.ca_name},{base_dn}",
                     {
                         "cn": [self.ca_name.encode("utf-8")],
-                        "cACertificate": [self.issuing_cert.public_bytes(serialization.Encoding.DER)],
+                        cert_attr: [self.issuing_cert.public_bytes(serialization.Encoding.DER)],
                     },
                 )
             ]
@@ -677,7 +742,26 @@ class MockAdLdapServer:
                 }
                 if tpl.get("ekus"):
                     attrs["pKIExtendedKeyUsage"] = [oid.encode("ascii") for oid in tpl["ekus"]]
+                if tpl.get("app_policies"):
+                    attrs["msPKI-Certificate-Application-Policy"] = [oid.encode("ascii") for oid in tpl["app_policies"]]
                 out.append((f"CN={tpl['cn']},{base_dn}", attrs))
+            return out
+        if dn_l == self.default_dn.lower():
+            out = []
+            for obj in self.directory_objects:
+                dn = obj["dn"]
+                attrs = {
+                    "distinguishedName": [dn.encode("utf-8")],
+                    "objectClass": [oc.encode("utf-8") for oc in obj.get("objectClass", ["top", "person", "organizationalPerson", "user"])],
+                }
+                for field_name in ("cn", "sAMAccountName", "userPrincipalName", "dNSHostName", "mail"):
+                    if obj.get(field_name):
+                        attrs[field_name] = [str(obj[field_name]).encode("utf-8")]
+                if obj.get("objectSid"):
+                    sid_val = obj["objectSid"]
+                    attrs["objectSid"] = [sid_val if isinstance(sid_val, bytes) else encode_windows_sid(sid_val)]
+                if filter_elem is None or _eval_ldap_filter(filter_elem, attrs):
+                    out.append((dn, attrs))
             return out
         return []
 
@@ -806,6 +890,8 @@ class MockAdcsRpcServer:
         self.signed_smb_requests = 0
         self.last_authority: str | None = None
         self.last_template: str | None = None
+        self.last_rpc_principal: str | None = None
+        self.last_csr_der: bytes | None = None
         self.last_error: str | None = None
 
         self._srv_sock: socket.socket | None = None
@@ -1010,6 +1096,8 @@ class MockAdcsRpcServer:
                 if rpc_ntlm is not None and auth_len > 0:
                     type3 = pdu[frag_len - auth_len : frag_len]
                     rpc_ntlm.step(type3)
+                    with self._lock:
+                        self.last_rpc_principal = getattr(rpc_ntlm, "client_principal", None)
                 return
 
             if ptype == PTYPE_REQUEST:
@@ -1343,6 +1431,7 @@ class MockAdcsRpcServer:
                 template = line.split(":", 1)[1].strip() or None
         with self._lock:
             self.last_template = template
+            self.last_csr_der = csr_der
 
         tpl_meta = next((t for t in self.templates if template and t["cn"].lower() == template.lower()), None)
         if template and tpl_meta is None:
@@ -1419,6 +1508,10 @@ class MockAdcsNativeSuite:
         ca_dns: str = "ca.corp.example",
         extra_cas: list[dict] | None = None,
         templates: list[dict] | None = None,
+        directory_objects: list[dict] | None = None,
+        extra_accounts: list[tuple[str, str]] | None = None,
+        template_page_size: int | None = None,
+        binary_attr_options: bool = False,
         default_disposition: str = "issue",
         deny_hresult: int = 0x80094800,
         legacy_adcs_ca: bool = False,
@@ -1437,6 +1530,12 @@ class MockAdcsNativeSuite:
             f":{username}@{ad_domain}:{password}",
             f":{username}:{password}",
         ]
+        for acct_user, acct_pass in extra_accounts or ():
+            lines.extend([
+                f"{domain}:{acct_user}:{acct_pass}",
+                f":{acct_user}@{ad_domain}:{acct_pass}",
+                f":{acct_user}:{acct_pass}",
+            ])
         self._ntlm_user_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self._prev_ntlm_env: str | None = None
 
@@ -1463,6 +1562,9 @@ class MockAdcsNativeSuite:
             ca_dns=ca_dns,
             extra_cas=extra_cas,
             templates=templates,
+            directory_objects=directory_objects,
+            template_page_size=template_page_size,
+            binary_attr_options=binary_attr_options,
             root_key=self.root_key,
             root_cert=self.root_cert,
             issuing_key=self.issuing_key,

@@ -307,3 +307,115 @@ async def test_startup_trust_restore_keeps_durable_replay_and_new_generation(sto
     before=engine.state
     assert await send(engine,p,packet) == [] and engine.state is before
     assert engine.state.radius_sessions[(pid,MAC)].id == "replacement"
+
+
+def request_opts(values=(), *, code=43, identifier=7, timestamp=1000, ma=True):
+    attrs = ((31, MAC.encode()), *values)
+    if timestamp is not None:
+        attrs = (*attrs, (55, timestamp.to_bytes(4, "big")))
+    return signed_request(code, identifier, attrs, ma=ma, secret=SECRET)
+
+
+@pytest.mark.asyncio
+async def test_optional_event_timestamp_and_message_authenticator_default_and_strict_toggles(store):
+    from switchlab.models import DynamicOptions
+    defaults = DynamicOptions()
+    assert defaults.require_event_timestamp is False
+    assert defaults.require_message_authenticator is False
+
+    engine, protocol, pid, sender, wall, elapsed = configured_engine(store)
+    assert engine.state.cfg.radius.dynamic_authorization.require_event_timestamp is False
+    assert engine.state.cfg.radius.dynamic_authorization.require_message_authenticator is False
+
+    # 1. Default permissive mode: omit Event-Timestamp -> accepted, cached, replayed, and expires at +300s.
+    no_ts = request_opts(vlan(), code=43, identifier=11, timestamp=None, ma=True)
+    first = await send(engine, protocol, no_ts)
+    assert len(first) == 1 and first[0][0] == 44
+    assert engine.state.session_vid(engine.state.radius_sessions[(pid, MAC)]) == 20
+    assert len(engine.dynamic.cache) == 1
+    before = engine.state
+    assert await send(engine, protocol, no_ts + b"pad") == first and engine.state is before
+
+    # Replay cache expires after wall+300 / clock+300 and still enforces clock safety.
+    wall[0] = 1300.0; elapsed[0] = 310.0
+    assert await send(engine, protocol, no_ts) == first
+    wall[0] = 1300.1; elapsed[0] = 310.1
+    await engine.dynamic.prune()
+    assert not engine.dynamic.cache and store.get("radius_replay_high_water") >= 1300.1
+    wall[0] = 1200.0
+    assert not engine.dynamic.clock_safe()
+    assert await send(engine, protocol, request_opts(code=40, identifier=12, timestamp=None, ma=False)) == []
+    assert engine.dynamic.drops.get("clock-unsafe", 0) == 1
+    wall[0] = 1301.0; elapsed[0] = 311.0
+
+    # 2. Default permissive mode: omit Message-Authenticator only, then omit both (Disconnect).
+    no_ma = request_opts(vlan(20), code=43, identifier=13, timestamp=1301, ma=False)
+    res_no_ma = await send(engine, protocol, no_ma)
+    assert len(res_no_ma) == 1 and res_no_ma[0][0] == 44
+
+    # 3. Even with both toggles off, present stale Event-Timestamp or bad Message-Authenticator is rejected.
+    stale_drops_before = engine.dynamic.drops.get("timestamp-window", 0)
+    assert await send(engine, protocol, request_opts(code=43, identifier=14, timestamp=900, ma=False)) == []
+    assert engine.dynamic.drops.get("timestamp-window", 0) == stale_drops_before + 1
+
+    invalid_before = engine.dynamic.drops.get("invalid-packet", 0)
+    bad_ma = request_opts(code=43, identifier=15, timestamp=None, ma=True)
+    tampered_ma = bad_ma[:-1] + bytes([bad_ma[-1] ^ 1])
+    resigned_bad_ma = tampered_ma[:4] + hashlib.md5(tampered_ma[:4] + bytes(16) + tampered_ma[20:] + SECRET).digest() + tampered_ma[20:]
+    assert await send(engine, protocol, resigned_bad_ma) == []
+    assert engine.dynamic.drops.get("invalid-packet", 0) == invalid_before + 1
+
+    # Disconnect omitting both attr 55 and attr 80 works in default mode.
+    minimal_disc = request_opts(code=40, identifier=16, timestamp=None, ma=False)
+    res_disc = await send(engine, protocol, minimal_disc)
+    assert len(res_disc) == 1 and res_disc[0][0] == 41
+    assert not engine.state.radius_sessions
+
+    # Restore session for strict-mode checks.
+    engine.state.radius_sessions[(pid, MAC)] = AccessSession(
+        "session-two", pid, MAC, "mab", Authorization(1, "port-default"),
+        nas_identity=NasIdentity(b"Switch Lab"), user_name=b"user",
+    )
+
+    # 4. Strict require_event_timestamp rejects packets omitting attr 55, accepts packets with valid attr 55.
+    await engine.execute("dynamic-settings", {"require_event_timestamp": True})
+    inv = engine.dynamic.drops.get("invalid-packet", 0)
+    assert await send(engine, protocol, request_opts(vlan(), code=43, identifier=17, timestamp=None, ma=True)) == []
+    assert engine.dynamic.drops.get("invalid-packet", 0) == inv + 1
+    ok_ts = await send(engine, protocol, request_opts(vlan(), code=43, identifier=18, timestamp=1301, ma=False))
+    assert len(ok_ts) == 1 and ok_ts[0][0] == 44
+
+    # 5. Strict require_message_authenticator rejects packets omitting attr 80, accepts packets with both.
+    await engine.execute("dynamic-settings", {"require_message_authenticator": True})
+    inv = engine.dynamic.drops.get("invalid-packet", 0)
+    assert await send(engine, protocol, request_opts(code=40, identifier=19, timestamp=1301, ma=False)) == []
+    assert engine.dynamic.drops.get("invalid-packet", 0) == inv + 1
+    ok_strict = await send(engine, protocol, request_opts(code=40, identifier=20, timestamp=1301, ma=True))
+    assert len(ok_strict) == 1 and ok_strict[0][0] == 41
+    assert not engine.state.radius_sessions
+
+
+@pytest.mark.asyncio
+async def test_dynamic_strict_toggles_persist_and_copy_settings(store):
+    from switchlab.models import copy_radius_settings
+    engine, protocol, pid, sender, wall, elapsed = configured_engine(store)
+    await engine.execute("dynamic-settings", {
+        "require_event_timestamp": True,
+        "require_message_authenticator": True,
+    })
+    snap = engine.snapshot()
+    dyn = snap["radius"]["dynamic_authorization"]
+    assert dyn["require_event_timestamp"] is True
+    assert dyn["require_message_authenticator"] is True
+
+    # Copy settings to another switch config preserves both strict toggles.
+    other = initial_configuration(1)
+    copied = copy_radius_settings(engine.state.cfg, other)
+    assert copied.dynamic_authorization.require_event_timestamp is True
+    assert copied.dynamic_authorization.require_message_authenticator is True
+
+    # Persist via save-startup + reload.
+    await engine.execute("save-startup")
+    reloaded = Engine(store.load(), store)
+    assert reloaded.state.cfg.radius.dynamic_authorization.require_event_timestamp is True
+    assert reloaded.state.cfg.radius.dynamic_authorization.require_message_authenticator is True

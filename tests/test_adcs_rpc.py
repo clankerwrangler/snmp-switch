@@ -785,3 +785,294 @@ def test_smb_hanging_negotiate_timeout_does_not_leak_msg_worker_thread():
             except OSError:
                 pass
         t.join(timeout=2)
+
+
+def test_ad_sid_decoding_subject_dn_lookup_and_ldap_hardening():
+    """Verify binary objectSid decoding, unambiguous AD user/computer lookup, special-char safety,
+    msPKI-Certificate-Application-Policy EKU, ;binary attribute options, paged templates, and multi-CA IP preference."""
+    from switchlab.adcs_ldap import (
+        decode_windows_sid,
+        escape_ldap_filter_value,
+        format_kb5014754_sid_uri,
+        lookup_ad_subject_dn_sync,
+    )
+    from mock_adcs_rpc import encode_windows_sid
+
+    sid_str = "S-1-5-21-3623811015-3361044348-30300820-1104"
+    assert decode_windows_sid(encode_windows_sid(sid_str)) == sid_str
+    assert decode_windows_sid(b"\x01\x01") is None  # too short
+    assert decode_windows_sid(b"\x02\x00\x00\x00\x00\x00\x00\x05") is None  # bad revision
+    assert decode_windows_sid(b"\x01\x02\x00\x00\x00\x00\x00\x05\x15\x00\x00\x00") is None  # truncated sub-auth
+    assert format_kb5014754_sid_uri(sid_str) == f"tag:microsoft.com,2022-09-14:sid:{sid_str}"
+    assert escape_ldap_filter_value("a*b(c)d\\e\x00") == "a\\2ab\\28c\\29d\\5ce\\00"
+
+    directory = [
+        {
+            "dn": "CN=testuser,CN=Users,DC=corp,DC=example",
+            "cn": "testuser",
+            "sAMAccountName": "testuser",
+            "userPrincipalName": "testuser@corp.example",
+            "mail": "testuser@corp.example",
+            "objectSid": sid_str,
+            "objectClass": ["top", "person", "organizationalPerson", "user"],
+        },
+        {
+            "dn": "CN=Alice Ops,OU=Engineering,DC=corp,DC=example",
+            "cn": "Alice Ops",
+            "sAMAccountName": "aops",
+            "userPrincipalName": "aops@corp.example",
+            "objectSid": "S-1-5-21-3623811015-3361044348-30300820-1201",
+            "objectClass": ["top", "person", "organizationalPerson", "user"],
+        },
+        # Ambiguous CN pair in two different OUs (no matching sAMAccountName/UPN when queried by CN only)
+        {
+            "dn": "CN=Shared Name,OU=SiteA,DC=corp,DC=example",
+            "cn": "Shared Name",
+            "sAMAccountName": "shared-a",
+            "objectClass": ["top", "person", "organizationalPerson", "user"],
+        },
+        {
+            "dn": "CN=Shared Name,OU=SiteB,DC=corp,DC=example",
+            "cn": "Shared Name",
+            "sAMAccountName": "shared-b",
+            "objectClass": ["top", "person", "organizationalPerson", "user"],
+        },
+        {
+            "dn": "CN=WORKSTATION-02,OU=Workstations,DC=corp,DC=example",
+            "cn": "WORKSTATION-02",
+            "sAMAccountName": "WORKSTATION-02$",
+            "dNSHostName": "WORKSTATION-02.corp.example",
+            "objectSid": "S-1-5-21-3623811015-3361044348-30300820-2002",
+            "objectClass": ["top", "person", "organizationalPerson", "user", "computer"],
+        },
+    ]
+
+    custom_templates = [
+        {
+            "cn": "CustomV4AppPolicy",
+            "displayName": "Custom V4 EAP-TLS",
+            "schema_version": 4,
+            "name_flag": 1,
+            "enroll_flag": 0,
+            # EKU set only via msPKI-Certificate-Application-Policy (no pKIExtendedKeyUsage)
+            "app_policies": ["1.3.6.1.5.5.7.3.2"],
+        },
+        {
+            "cn": "User",
+            "displayName": "User",
+            "schema_version": 1,
+            "name_flag": -2113929216,
+            "enroll_flag": 0,
+            "ekus": ["1.3.6.1.5.5.7.3.2"],
+        },
+        {
+            "cn": "Machine",
+            "displayName": "Computer",
+            "schema_version": 2,
+            "name_flag": 0x10000000,
+            "enroll_flag": 0,
+            "ekus": ["1.3.6.1.5.5.7.3.2"],
+        },
+    ]
+
+    with MockAdcsNativeSuite(
+        ldap_mode="sasl",
+        templates=custom_templates,
+        directory_objects=directory,
+        template_page_size=1,  # Force 3 paged LDAP responses!
+        binary_attr_options=True,  # Test ";binary" & ";range=0-1499" option stripping
+        extra_cas=[{"name": "stale-empty-ca", "dns_hostname": "old.corp.example", "templates": [], "has_ca_certificate": False}],
+    ) as suite:
+        ldap_cfg = AdcsLdapConfig(
+            host="127.0.0.1",
+            port=suite.ldap.port,
+            transport="sasl",
+            username="LAB\\enroll-svc",
+            password=suite.ldap.password,
+            tls_verify="none",
+        )
+
+        # 1. Discovery with paged results, ;binary/;range options, msPKI-Certificate-Application-Policy, and IP target
+        disc = discover_adcs_via_ldap_sync(ldap_cfg, target_rpc_host="127.0.0.1")
+        assert disc.selected_ca_name == "corp-DC01-CA"
+        by_name = {t.name: t for t in disc.templates}
+        assert set(by_name) == {"CustomV4AppPolicy", "User", "Machine"}
+        assert by_name["CustomV4AppPolicy"].client_auth is True
+        assert by_name["CustomV4AppPolicy"].enrollee_supplies_subject is True
+        assert by_name["CustomV4AppPolicy"].display_name == "Custom V4 EAP-TLS"
+
+        # 2. User lookup by UPN, DOMAIN\user, and OU-placed sAMAccountName
+        res_user = lookup_ad_subject_dn_sync(ldap_cfg, common_name="testuser", upn="testuser@corp.example")
+        assert res_user is not None
+        assert res_user.object_kind == "user"
+        assert res_user.distinguished_name == "CN=testuser,CN=Users,DC=corp,DC=example"
+        assert res_user.object_sid == sid_str
+
+        res_ou_user = lookup_ad_subject_dn_sync(ldap_cfg, common_name="LAB\\aops")
+        assert res_ou_user is not None
+        assert res_ou_user.distinguished_name == "CN=Alice Ops,OU=Engineering,DC=corp,DC=example"
+        assert res_ou_user.object_sid == "S-1-5-21-3623811015-3361044348-30300820-1201"
+
+        # 3. Computer lookup by dNSHostName and short host$
+        res_comp = lookup_ad_subject_dn_sync(
+            ldap_cfg,
+            common_name="workstation-02.corp.example",
+            dns_names=("workstation-02.corp.example",),
+        )
+        assert res_comp is not None
+        assert res_comp.object_kind == "computer"
+        assert res_comp.distinguished_name == "CN=WORKSTATION-02,OU=Workstations,DC=corp,DC=example"
+        assert res_comp.object_sid == "S-1-5-21-3623811015-3361044348-30300820-2002"
+
+        # 4. Ambiguous CN returns None (never picks a random wrong user)
+        assert lookup_ad_subject_dn_sync(ldap_cfg, common_name="Shared Name") is None
+
+        # 5. Not found and wildcard injection characters safely return None
+        assert lookup_ad_subject_dn_sync(ldap_cfg, common_name="nonexistent-lab-user") is None
+        assert lookup_ad_subject_dn_sync(ldap_cfg, common_name="*)(objectClass=*") is None
+
+
+def test_api_enroll_auto_ad_dn_sid_and_one_shot_account_override(tmp_path):
+    """Verify Pattern 2 (auto AD DN + KB5014754 SID URI SAN) and Pattern 1 (one-shot AD account override
+    with strict password requirement and zero saved CA mutation)."""
+    db_path = tmp_path / "switch.db"
+    key = Fernet.generate_key()
+    store = Store(str(db_path), key)
+    cfg = initial_configuration(2)
+    cfg.paused = True
+    user_sid = "S-1-5-21-3623811015-3361044348-30300820-1104"
+    override_pass = "UserOneShotPass!42"
+    directory = [
+        {
+            "dn": "CN=testuser,CN=Users,DC=corp,DC=example",
+            "cn": "testuser",
+            "sAMAccountName": "testuser",
+            "userPrincipalName": "testuser@corp.example",
+            "objectSid": user_sid,
+            "objectClass": ["top", "person", "organizationalPerson", "user"],
+        },
+        {
+            "dn": "CN=WORKSTATION-02,OU=Workstations,DC=corp,DC=example",
+            "cn": "WORKSTATION-02",
+            "sAMAccountName": "WORKSTATION-02$",
+            "dNSHostName": "workstation-02.corp.example",
+            "objectSid": "S-1-5-21-3623811015-3361044348-30300820-2002",
+            "objectClass": ["top", "person", "organizationalPerson", "user", "computer"],
+        },
+    ]
+    try:
+        with MockAdcsNativeSuite(
+            ldap_mode="sasl",
+            directory_objects=directory,
+            extra_accounts=[("testuser", override_pass)],
+        ) as suite, TestClient(create_app(store, cfg)) as client:
+            admin = identity(client, setup=True)
+            use(client, admin)
+
+            ca_res = change(
+                client,
+                "/radius/cas",
+                {
+                    "label": "Lab Native AD CS",
+                    "kind": "adcs_rpc",
+                    "url": f"127.0.0.1:{suite.rpc.port}",
+                    "username": "LAB\\enroll-svc",
+                    "password": suite.rpc.password,
+                    "ca_name": "corp-DC01-CA",
+                    "ldap_host": "127.0.0.1",
+                    "ldap_port": suite.ldap.port,
+                    "ldap_transport": "sasl",
+                    "default_template": "WorkstationEapTls",
+                },
+            )
+            assert ca_res.status_code == 200, ca_res.text
+            ca_id = ca_res.json()["id"]
+
+            # Pattern 2A: User enrollment auto-resolves full AD DN + KB5014754 SID URI SAN, zero subject_warning.
+            enr_user = change(
+                client,
+                "/radius/materials/enroll",
+                {
+                    "label": "testuser auto-dn",
+                    "common_name": "testuser",
+                    "upn": "testuser@corp.example",
+                    "key_type": "ec256",
+                    "ca_id": ca_id,
+                    "template": "WorkstationEapTls",
+                },
+            )
+            assert enr_user.status_code == 200, enr_user.text
+            ubody = enr_user.json()
+            assert ubody["status"] == "ready"
+            assert ubody["subject"] == "CN=testuser,CN=Users,DC=corp,DC=example"
+            assert ubody["subject_warning"] is None
+            assert suite.rpc.last_csr_der is not None
+            submitted_csr = x509.load_der_x509_csr(suite.rpc.last_csr_der)
+            assert submitted_csr.subject.rfc4514_string() == "CN=testuser,CN=Users,DC=corp,DC=example"
+            san = submitted_csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            assert f"tag:microsoft.com,2022-09-14:sid:{user_sid}" in san.get_values_for_type(x509.UniformResourceIdentifier)
+
+            # Pattern 2B: Synthetic identity not in AD gracefully falls back to CN=... without failing.
+            enr_synth = change(
+                client,
+                "/radius/materials/enroll",
+                {
+                    "label": "synthetic-device",
+                    "common_name": "synthetic-only.corp.example",
+                    "dns_names": ["synthetic-only.corp.example"],
+                    "key_type": "ec256",
+                    "ca_id": ca_id,
+                    "template": "WorkstationEapTls",
+                },
+            )
+            assert enr_synth.status_code == 200, enr_synth.text
+            assert enr_synth.json()["subject"] == "CN=synthetic-only.corp.example"
+
+            # Pattern 1 Security invariant: username override WITHOUT password MUST be rejected (HTTP 422)!
+            bad_override = change(
+                client,
+                "/radius/materials/enroll",
+                {
+                    "label": "bad-override",
+                    "common_name": "testuser",
+                    "upn": "testuser@corp.example",
+                    "key_type": "ec256",
+                    "ca_id": ca_id,
+                    "template": "User",
+                    "username": "testuser@corp.example",
+                },
+            )
+            assert bad_override.status_code == 422
+            assert "Password is required when enrolling as a different AD account" in bad_override.text
+
+            # Pattern 1: One-shot username + password override authenticates as testuser and never mutates saved CA!
+            suite.rpc.override_subject_cn = "Test User Display"
+            enr_override = change(
+                client,
+                "/radius/materials/enroll",
+                {
+                    "label": "testuser one-shot",
+                    "common_name": "testuser",
+                    "upn": "testuser@corp.example",
+                    "key_type": "ec256",
+                    "ca_id": ca_id,
+                    "template": "User",
+                    "username": "LAB\\testuser",
+                    "password": override_pass,
+                },
+            )
+            assert enr_override.status_code == 200, enr_override.text
+            obody = enr_override.json()
+            assert obody["status"] == "ready"
+            assert obody["subject_warning"] is None
+            assert suite.rpc.last_rpc_principal is not None
+            assert "testuser" in suite.rpc.last_rpc_principal.lower()
+
+            # Saved CA profile & events must never contain the one-shot credentials!
+            ca_after = client.get("/api/v1/radius/cas").json()["data"][ca_id]
+            assert ca_after["username"] == "LAB\\enroll-svc"
+            events_blob = json.dumps(client.get("/api/v1/events").json())
+            assert override_pass not in events_blob
+            assert "LAB\\testuser" not in events_blob
+    finally:
+        store.close()

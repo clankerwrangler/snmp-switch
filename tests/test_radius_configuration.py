@@ -304,3 +304,60 @@ async def test_dynamic_sender_uniqueness_matches_intake_and_scoped_save(store):
     await engine.execute("dynamic-sender-save",{"id":"one","enabled":False})
     await engine.execute("dynamic-sender-save",{"id":"two","enabled":True})
     assert [sender.id for sender in engine.state.cfg.radius.dynamic_authorization.senders if sender.enabled]==["two"]
+
+
+def test_radius_material_delete_names_exact_referencing_objects(configured, store):
+    supplied, _, _ = configured
+    cfg = initial_configuration(1)
+    cfg.paused = True
+    materials = list(supplied.radius.materials.values())
+    trust = next(m for m in materials if m.kind == "ca")
+    client_cert = next(m for m in materials if m.kind == "client")
+    with TestClient(create_app(store, cfg)) as client:
+        sign_in(client, store)
+        for mat in materials:
+            assert change(client, "/radius/materials", mat.model_dump()).status_code == 200
+        tpl = change(client, "/radius/templates", {
+            "label": "Corp EAP-TLS",
+            "profile": {
+                "method": "tls",
+                "identity": "host/ws-01.corp.example",
+                "trust_id": trust.id,
+                "client_identity_id": client_cert.id,
+            },
+        })
+        assert tpl.status_code == 200
+        tid = tpl.json()["id"]
+        ep_id = change(client, "/endpoints", {"name": "Workstation 01", "sources": [{"mac": "02:00:00:00:00:44"}]}).json()["id"]
+        src_id = client.get("/api/v1/state").json()["endpoints"][ep_id]["sources"][0]["id"]
+        assert change(client, f"/endpoints/{ep_id}/supplicant", {"source_id": src_id, "template_id": tid}).status_code == 200
+        ca_res = change(client, "/radius/cas", {
+            "label": "Lab AD CS",
+            "kind": "adcs_certsrv",
+            "url": "https://ca.corp.example/certsrv",
+            "username": "LAB\\enroll-svc",
+            "tls_verify": "trust_bundle",
+            "tls_trust_id": trust.id,
+        })
+        assert ca_res.status_code == 200
+
+        # Deleting the referenced CA cert names endpoint (with MAC), supplicant template, and CA profile.
+        del_ca = change(client, f"/radius/materials/{trust.id}", method="DELETE")
+        assert del_ca.status_code == 422
+        ca_msg = del_ca.json()["detail"][0]["message"]
+        assert f'Cannot delete "{trust.label}"' in ca_msg
+        assert 'endpoint "Workstation 01" (02:00:00:00:00:44, Trust CA)' in ca_msg
+        assert 'supplicant template "Corp EAP-TLS" (Trust CA)' in ca_msg
+        assert 'certificate authority "Lab AD CS" (TLS trust)' in ca_msg
+
+        # Deleting the referenced client cert names endpoint and template with Client cert role.
+        del_client = change(client, f"/radius/materials/{client_cert.id}", method="DELETE")
+        assert del_client.status_code == 422
+        client_msg = del_client.json()["detail"][0]["message"]
+        assert 'endpoint "Workstation 01" (02:00:00:00:00:44, Client cert)' in client_msg
+        assert 'supplicant template "Corp EAP-TLS" (Client cert)' in client_msg
+
+        # Unrelated template/endpoint save with nonexistent trust_id still reports the standard save message.
+        bad_save = change(client, f"/endpoints/{ep_id}/supplicant", {"source_id": src_id, "profile": {"trust_id": "missing"}})
+        assert bad_save.status_code == 422
+        assert "Select an existing RADIUS trust bundle" in bad_save.json()["detail"][0]["message"]

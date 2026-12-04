@@ -1310,6 +1310,22 @@ footer {
 }
 .ref-warning ul { margin: 6px 0 8px; padding-left: 18px; }
 .ref-warning small { display: block; color: var(--amber-fg); }
+.ref-warning .ref-list { list-style: none; padding-left: 0; margin: 8px 0 10px; display: flex; flex-direction: column; gap: 6px; }
+.ref-warning .ref-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--amber-border-soft);
+  color: var(--text);
+}
+.ref-warning .ref-item-main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.ref-warning .ref-kind { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .3px; color: var(--muted); }
+.ref-warning .ref-role { font-size: 11px; color: var(--text-3); }
+.ref-warning .ref-jump { font-size: 11px; padding: 2px 4px; flex-shrink: 0; }
 .port-quick-bar {
   display: flex;
   align-items: center;
@@ -2026,21 +2042,11 @@ input.toggle-switch:disabled { opacity: .5; cursor: not-allowed; }
 .ca-tpl-label-row .icon-btn-xs.icon-btn-labeled { padding: 0 7px; font-size: 10px; }
 .ca-tpl-label-row .icon-btn-xs .ui-icon { width: 13px; height: 13px; }
 .ca-tpl-custom-inp { margin-top: 6px; }
-.ca-tpl-meta-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 6px; }
-.ca-tpl-meta-bar[hidden] { display: none; }
-.ca-tpl-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1.5;
-  background: var(--surface-2);
-  color: var(--text-3);
-}
-.ca-tpl-badge-good { background: var(--green-bg); color: var(--green-fg); }
-.ca-tpl-badge-warn { background: var(--amber-bg); color: var(--amber-fg); }
+.ca-override-wrap { margin-bottom: 12px; }
+.ca-override-wrap[hidden] { display: none; }
+.ca-override-toggle { margin-bottom: 8px !important; }
+.ca-override-fields[hidden] { display: none; }
+.ca-override-fields { padding-top: 4px; }
 .ca-tpl-chip {
   display: inline-flex;
   flex-wrap: wrap;

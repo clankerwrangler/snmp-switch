@@ -169,7 +169,15 @@ function persistDiscoveryCache(){
 }
 function getDiscoveredCa(id:string):DiscoveredCaInfo|undefined{
   ensureDiscoveryCacheLoaded();
-  return discoveredCas.get(id);
+  const info=discoveredCas.get(id);
+  if(!info)return undefined;
+  const ca=labCas()[id];
+  if(ca){
+    const caKind=isCaRpc(ca)?'adcs_rpc':'adcs_certsrv';
+    const infoKind=info.kind==='adcs_rpc'?'adcs_rpc':'adcs_certsrv';
+    if(infoKind!==caKind)return undefined;
+  }
+  return info;
 }
 function setDiscoveredCa(id:string,info:DiscoveredCaInfo){
   ensureDiscoveryCacheLoaded();
@@ -434,17 +442,55 @@ function scopedPath(path:string){
   if(!activeSwitch||path.includes('switch_id=')||isLabScopedPath(path))return path;
   return path+(path.includes('?')?'&':'?')+'switch_id='+encodeURIComponent(activeSwitch);
 }
+function formatApiError(detail:unknown,fallback='Request failed.'):string{
+  if(typeof detail==='string'){
+    const msg=detail.replace(/^Value error,\s*/i,'').trim();
+    return msg||fallback;
+  }
+  if(Array.isArray(detail)){
+    const parts:string[]=[];
+    for(const item of detail){
+      let line='';
+      if(typeof item==='string'){
+        line=item.replace(/^Value error,\s*/i,'').trim();
+      }else if(item&&typeof item==='object'){
+        const rec=item as Record<string,unknown>;
+        const rawMsg=typeof rec.message==='string'?rec.message:(typeof rec.msg==='string'?rec.msg:'');
+        const msg=rawMsg.replace(/^Value error,\s*/i,'').trim();
+        const rawField=typeof rec.field==='string'?rec.field:(Array.isArray(rec.loc)?rec.loc.map(String).join('.'):'');
+        const field=rawField.replace(/^(?:body|query|path)(?:\.|$)/,'').trim();
+        if(field&&msg)line=`${field}: ${msg}`;
+        else if(msg)line=msg;
+        else if(field)line=`Invalid ${field}`;
+      }
+      if(line&&!parts.includes(line))parts.push(line);
+    }
+    return parts.length?parts.join('; '):fallback;
+  }
+  if(detail&&typeof detail==='object'){
+    const rec=detail as Record<string,unknown>;
+    const rawMsg=typeof rec.message==='string'?rec.message:(typeof rec.msg==='string'?rec.msg:'');
+    const msg=rawMsg.replace(/^Value error,\s*/i,'').trim();
+    if(msg)return msg;
+  }
+  return fallback;
+}
 async function api(path:string,method='GET',data?:unknown){
   if(method!=='GET'&&!path.startsWith('/auth/')){
     const permission=path.startsWith('/management/')||path.startsWith('/radius/materials')||path.startsWith('/radius/templates')||path.startsWith('/radius/cas')||path.startsWith('/radius/settings')||path.includes('/copy-settings')?'security:write':path.startsWith('/clock/')?'simulation:write':'configuration:write';
     if(!can(permission))throw Error('Your session does not allow this change.');
   }
   const epoch=sessionEpoch,response=await fetch('/api/v1'+scopedPath(path),{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:data===undefined?undefined:JSON.stringify(data)});
-  const json=await response.json();
+  const text=await response.text();
+  let json:any=null;
+  if(text){
+    try{json=JSON.parse(text);}
+    catch{if(response.ok)throw Error('Invalid server response.');}
+  }
   if(!response.ok){
     if(response.status===401&&epoch===sessionEpoch&&!path.startsWith('/auth/'))recoverAuthentication();
     if(response.status===409&&path==='/management/viewer')throw Error('Viewer access changed. Close and reopen this dialog, then try again.');
-    throw Error(typeof json.detail==='string'?json.detail:JSON.stringify(json.detail));
+    throw Error(formatApiError(json?.detail,text.trim()||`Request failed (${response.status}).`));
   }
   return json;
 }
@@ -1142,9 +1188,9 @@ function radiusSettings(){
 function certificatesSettings(){
   return `<div id="certificates-config" class="settings-grid certificates-config">${certificateAuthoritiesCard()}${caCertificateCard()}${clientCertificateCard()}</div>`;
 }
-function radiusServiceSettings(){const cur=state!,r=cur.radius,a=r.accounting,d=r.dynamic_authorization;return `<section id="radius-accounting" class="card"><div class="card-head"><div class="card-title-row"><h2>Accounting</h2>${pill(a.enabled?'Enabled':'Disabled',a.enabled?'green':'')}</div><span class="actions">${iconBtn('sliders','accounting-settings','Configure accounting')}${iconBtn('plus','accounting-target','Add accounting server')}</span></div><div class="detail-body"><p class="hint">${r.accounting_status.queued} queued · ${Object.values<number>(r.accounting_status.drops).reduce((a,b)=>a+b,0)} dropped.</p>${a.targets.map((target:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(target.label)}</b><small>${esc(target.address)}:${target.port} · ${target.enabled?'Enabled':'Disabled'}</small></div><div class="row-buttons">${iconBtn('pencil','accounting-target','Edit',{id:target.id,cls:'icon-btn-sm',tooltip:'Edit accounting server'})}</div></div>`).join('')}</div></section><section id="radius-dynamic" class="card"><div class="card-head"><div class="card-title-row"><h2>Dynamic authorization (CoA)</h2>${pill(r.dynamic_status.ready?'Listening':d.enabled?'Not ready':'Disabled',r.dynamic_status.ready?'green':d.enabled?'amber':'')}</div><span class="actions">${iconBtn('sliders','dynamic-settings','Configure dynamic authorization',{tooltip:'Configure CoA / Disconnect'})}${iconBtn('plus','dynamic-sender','Add dynamic authorization client',{tooltip:'Add CoA / Disconnect client'})}</span></div><div class="detail-body"><p class="hint">${esc(d.host)}:${cur.fixed_ports.coa??d.port} · ${r.dynamic_status.cached} replay decisions · ${r.dynamic_status.pending} pending.${!r.dynamic_status.clock_safe?' DAS is waiting for the real clock to reach its replay-safety watermark.':''}${r.dynamic_status.reason?' '+esc(r.dynamic_status.reason):''}</p>${d.senders.map((sender:any)=>`<div class="setting-row"><div><b>${esc(sender.label)}</b><small>${esc(sender.address)} · ${sender.enabled?'Enabled':'Disabled'}</small></div><div class="row-buttons">${iconBtn('pencil','dynamic-sender','Edit',{id:sender.id,cls:'icon-btn-sm',tooltip:'Edit client'})}</div></div>`).join('')}</div></section>`;}
+function radiusServiceSettings(){const cur=state!,r=cur.radius,a=r.accounting,d=r.dynamic_authorization;const coaDrops=Object.entries<number>(r.dynamic_status.drops??{}).filter(([,n])=>n>0);const coaDropTotal=coaDrops.reduce((sum,[,n])=>sum+n,0);const coaDropText=coaDropTotal?`${coaDropTotal} dropped (${coaDrops.map(([k,n])=>`${k}: ${n}`).join(', ')})`:'0 dropped';return `<section id="radius-accounting" class="card"><div class="card-head"><div class="card-title-row"><h2>Accounting</h2>${pill(a.enabled?'Enabled':'Disabled',a.enabled?'green':'')}</div><span class="actions">${iconBtn('sliders','accounting-settings','Configure accounting')}${iconBtn('plus','accounting-target','Add accounting server')}</span></div><div class="detail-body"><p class="hint">${r.accounting_status.queued} queued · ${Object.values<number>(r.accounting_status.drops).reduce((a,b)=>a+b,0)} dropped.</p>${a.targets.map((target:any,i:number)=>`<div class="setting-row"><div><b>${i+1}. ${esc(target.label)}</b><small>${esc(target.address)}:${target.port} · ${target.enabled?'Enabled':'Disabled'}</small></div><div class="row-buttons">${iconBtn('pencil','accounting-target','Edit',{id:target.id,cls:'icon-btn-sm',tooltip:'Edit accounting server'})}</div></div>`).join('')}</div></section><section id="radius-dynamic" class="card"><div class="card-head"><div class="card-title-row"><h2>Dynamic authorization (CoA)</h2>${pill(r.dynamic_status.ready?'Listening':d.enabled?'Not ready':'Disabled',r.dynamic_status.ready?'green':d.enabled?'amber':'')}</div><span class="actions">${iconBtn('sliders','dynamic-settings','Configure dynamic authorization',{tooltip:'Configure CoA / Disconnect'})}${iconBtn('plus','dynamic-sender','Add dynamic authorization client',{tooltip:'Add CoA / Disconnect client'})}</span></div><div class="detail-body"><p class="hint">${esc(d.host)}:${cur.fixed_ports.coa??d.port} · ${r.dynamic_status.cached} replay decisions · ${r.dynamic_status.pending} pending · ${esc(coaDropText)}.${!r.dynamic_status.clock_safe?' DAS is waiting for the real clock to reach its replay-safety watermark.':''}${r.dynamic_status.reason?' '+esc(r.dynamic_status.reason):''}</p>${d.senders.map((sender:any)=>`<div class="setting-row"><div><b>${esc(sender.label)}</b><small>${esc(sender.address)} · ${sender.enabled?'Enabled':'Disabled'}</small></div><div class="row-buttons">${iconBtn('pencil','dynamic-sender','Edit',{id:sender.id,cls:'icon-btn-sm',tooltip:'Edit client'})}</div></div>`).join('')}</div></section>`;}
 function editAccountingSettings(){const cur=state!,a=cur.radius.accounting;form('Accounting settings',`${check('Enable accounting','enabled',a.enabled)}${select('Interim updates','interim_mode',opt('server','Use valid server interval',a.interim_seconds===null)+opt('off','Disabled',a.interim_seconds===0)+opt('local','Local override',a.interim_seconds!==null&&a.interim_seconds>0))}${input('Local interim (sim s)','interim_seconds',a.interim_seconds&&a.interim_seconds>0?a.interim_seconds:60,'number','min="60" max="1000000"')}<div class="form-grid">${input('Response timeout (s)','response_timeout_seconds',a.response_timeout_seconds,'number','min="1" max="60" required')}${input('Attempts per server','attempts',a.attempts,'number','min="1" max="10" required')}${input('Retry backoff (s)','retry_backoff_seconds',a.retry_backoff_seconds,'number','min="0" max="30" required')}</div><p class="hint">Queued records expire after 300s.</p>`,async (f,commit)=>{const d=data(f);await commit('/radius/accounting','PATCH',{enabled:!!d.enabled,interim_seconds:d.interim_mode==='server'?null:d.interim_mode==='off'?0:Number(d.interim_seconds),response_timeout_seconds:Number(d.response_timeout_seconds),attempts:Number(d.attempts),retry_backoff_seconds:Number(d.retry_backoff_seconds)});});}
-function editDynamicSettings(){const cur=state!,d=cur.radius.dynamic_authorization;form('CoA / Disconnect settings',`${check('Enable CoA and Disconnect listener','enabled',d.enabled)}<div class="form-grid">${input('Bind IP address','host',d.host,'text','required')}${fixedPortField('coa',d.port,'SWITCHLAB_COA_PORT')}</div><p class="hint">Requires Message-Authenticator and Event-Timestamp (±300s).</p>`,async (f,commit)=>{const v=data(f);await commit('/radius/dynamic','PATCH',{enabled:!!v.enabled,host:v.host,...(cur.fixed_ports.coa?{}:{port:Number(v.port)})});});}
+function editDynamicSettings(){const cur=state!,d=cur.radius.dynamic_authorization;form('CoA / Disconnect settings',`${check('Enable CoA and Disconnect listener','enabled',d.enabled)}<div class="form-grid">${input('Bind IP address','host',d.host,'text','required')}${fixedPortField('coa',d.port,'SWITCHLAB_COA_PORT')}</div><div class="checks">${check('Require Event-Timestamp (±300s)','require_event_timestamp',!!d.require_event_timestamp)}${check('Require Message-Authenticator','require_message_authenticator',!!d.require_message_authenticator)}</div><p class="hint">Both attributes are always validated when present; enable these toggles to reject RFC 5176 requests that omit them.</p>`,async (f,commit)=>{const v=data(f);await commit('/radius/dynamic','PATCH',{enabled:!!v.enabled,host:v.host,...(cur.fixed_ports.coa?{}:{port:Number(v.port)}),require_event_timestamp:!!v.require_event_timestamp,require_message_authenticator:!!v.require_message_authenticator});});}
 // In Docker the container-side port is fixed and .env picks the host port; natively it is set here.
 function fixedPortField(service:'snmp'|'coa',port:number,variable:string){const fixed=labFixedPorts()[service];return fixed?`<div class="kv"><span>UDP port</span><span><code>${fixed}</code> in the container · host port: <code>${variable}</code> in .env</span></div>`:input('UDP port','port',port,'number','min="1" max="65535" required');}
 function editDynamicSender(id?:string){const cur=state!,s=cur.radius.dynamic_authorization.senders.find((s:any)=>s.id===id);form(s?'Edit dynamic authorization client':'Add dynamic authorization client',`${input('Label','label',s?.label??'','text','required maxlength="80"')}${input('Client IP address','address',s?.address??'','text','required')}${input('Shared secret','secret','','password',s?'placeholder="Leave blank to keep saved"':'required')}${check('Enabled','enabled',s?.enabled??true)}`,async (f,commit)=>{const d=data(f);await commit('/radius/dynamic/senders','POST',{...(id?{id}:{}),label:d.label,address:d.address,secret:d.secret,enabled:!!d.enabled});},'Apply',cur.configuration_revision,dismissForm,id?{label:'Delete',onClick:()=>openDeleteRadiusRecord('dynamic-sender-delete',id)}:undefined);}
@@ -1373,7 +1419,7 @@ function parseRpcLdapMode(mode:string):{ldap_transport:'sasl'|'ldaps'|'starttls'
     tls_verify:(tv==='trust_bundle'||tv==='insecure'?'trust_bundle'===tv?'trust_bundle':'insecure':'system'),
   };
 }
-function materialUsage(id:string){return {templates:values<any>(labTemplates()).filter(t=>t.profile.trust_id===id||t.profile.client_identity_id===id).length,copies:values(labEndpoints()).flatMap(e=>e.sources).filter(s=>s.supplicant?.trust_id===id||s.supplicant?.client_identity_id===id).length,cas:values<any>(labCas()).filter(ca=>ca.tls_trust_id===id).length};}
+function materialUsage(id:string){return {templates:values<any>(labTemplates()).filter(t=>t.profile.trust_id===id||t.profile.client_identity_id===id).length,copies:values(labEndpoints()).flatMap(e=>e.sources).filter(s=>s.supplicant?.trust_id===id||s.supplicant?.client_identity_id===id).length,cas:values<any>(labCas()).filter(ca=>ca.tls_verify==='trust_bundle'&&ca.tls_trust_id===id).length};}
 function caTlsLabel(ca:any){
   if(isCaRpc(ca)){
     const tr=ca.ldap_transport??'sasl';
@@ -1520,43 +1566,26 @@ function renderTlsPeerHint(peer:TlsPeerInfo|null|undefined,targetHost?:string,ki
   return `<div class="ca-tls-warning ca-peer-hint">${uiIcon('alert-triangle')}<span><strong>Heads-up:</strong> ${esc(issues.join(' '))}</span></div>`;
 }
 
-function renderTemplateMetaBadges(t:DiscoveredCaTemplate):string{
-  const badges:string[]=[];
-  if(typeof t.schema_version==='number')badges.push(`<span class="ca-tpl-badge">V${t.schema_version}</span>`);
-  if(t.client_auth===true)badges.push('<span class="ca-tpl-badge ca-tpl-badge-good">Client Auth</span>');
-  if(t.enrollee_supplies_subject===true)badges.push('<span class="ca-tpl-badge ca-tpl-badge-good">Custom CN/SAN</span>');
-  else if(t.enrollee_supplies_subject===false)badges.push('<span class="ca-tpl-badge ca-tpl-badge-warn">AD account CN</span>');
-  if(t.requires_manager_approval===true)badges.push('<span class="ca-tpl-badge ca-tpl-badge-warn">Approval</span>');
-  return badges.join('');
-}
-
 function caTemplateOptionLabel(t:DiscoveredCaTemplate):string{
-  const base=t.display_name!==t.name?`${t.display_name} (${t.name})`:t.display_name;
-  const notes:string[]=[];
-  if(t.client_auth===true)notes.push('Client Auth');
-  if(t.enrollee_supplies_subject===true)notes.push('Custom CN/SAN');
-  else if(t.enrollee_supplies_subject===false)notes.push('AD account CN');
-  if(t.requires_manager_approval===true)notes.push('Approval');
-  return notes.length?`${base} · ${notes.join(' · ')}`:base;
+  return t.display_name||t.name;
 }
 
-function renderSelectedTemplateHeadsUp(tpl:DiscoveredCaTemplate|undefined):{badgesHtml:string;warningHtml:string}{
-  if(!tpl)return {badgesHtml:'',warningHtml:''};
-  const badgesHtml=renderTemplateMetaBadges(tpl);
+function renderSelectedTemplateHeadsUp(tpl:DiscoveredCaTemplate|undefined,opts:{overrideAccount?:boolean;caUsername?:string}={}):string{
+  if(!tpl)return '';
   const warnings:string[]=[];
-  if(tpl.enrollee_supplies_subject===false){
-    warnings.push(`Template "${tpl.display_name}" builds the subject from Active Directory instead of the CSR (AD account CN). AD CS will replace your requested CN/SAN with the enrolling account's identity.`);
+  if(tpl.enrollee_supplies_subject===false&&!opts.overrideAccount){
+    const acctNote=opts.caUsername?` (${opts.caUsername})`:'';
+    warnings.push(`Template "${tpl.display_name||tpl.name}" builds the subject from Active Directory instead of the CSR. AD CS will issue using the enrolling account${acctNote} unless you enroll as a different AD account below.`);
   }
   if(tpl.client_auth===false){
-    warnings.push(`Template "${tpl.display_name}" does not include the Client Authentication EKU (1.3.6.1.5.5.7.3.2); EAP-TLS servers may reject certificates issued by it.`);
+    warnings.push(`Template "${tpl.display_name||tpl.name}" does not include the Client Authentication EKU (1.3.6.1.5.5.7.3.2); EAP-TLS servers may reject certificates issued by it.`);
   }
   if(tpl.requires_manager_approval===true){
-    warnings.push(`Template "${tpl.display_name}" requires CA manager approval; enrollment will pause as Pending CA approval until approved on the CA.`);
+    warnings.push(`Template "${tpl.display_name||tpl.name}" requires CA manager approval; enrollment will pause as Pending CA approval until approved on the CA.`);
   }
-  const warningHtml=warnings.length
+  return warnings.length
     ?`<div class="ca-tls-warning ca-peer-hint" role="status">${uiIcon('alert-triangle')}<span><strong>Heads-up:</strong> ${esc(warnings.join(' '))}</span></div>`
     :'';
-  return {badgesHtml,warningHtml};
 }
 
 function renderCaDiscoverySummary(res:DiscoveredCaInfo,opts:{allowImport:boolean;allowTemplatePick:boolean;targetHost?:string;imported?:{id:string;label:string;created:boolean;chain_length:number}}):string{
@@ -1586,11 +1615,10 @@ function renderCaDiscoverySummary(res:DiscoveredCaInfo,opts:{allowImport:boolean
     ?(res.templates.length
       ?`<div class="ca-template-list"><div class="ca-template-head"><strong>Discovered templates (${res.templates.length})</strong>${opts.allowTemplatePick?'<small class="muted">Click to set default</small>':''}</div><div class="ca-template-chips">${res.templates.map(t=>{
         const rec=t.client_auth===true&&t.enrollee_supplies_subject===true;
-        const badges=renderTemplateMetaBadges(t);
-        const namePart=`<span>${esc(t.display_name)}${t.display_name!==t.name?` <span class="muted">(${esc(t.name)})</span>`:''}</span>`;
+        const label=esc(t.display_name||t.name);
         return opts.allowTemplatePick
-          ?`<button type="button" class="ca-tpl-chip${rec?' ca-tpl-chip-recommended':''}" data-pick-template="${esc(t.id)}">${namePart}${badges}</button>`
-          :`<span class="ca-tpl-tag-item${rec?' ca-tpl-chip-recommended':''}">${namePart}${badges}</span>`;
+          ?`<button type="button" class="ca-tpl-chip${rec?' ca-tpl-chip-recommended':''}" data-pick-template="${esc(t.id)}">${label}</button>`
+          :`<span class="ca-tpl-tag-item${rec?' ca-tpl-chip-recommended':''}">${label}</span>`;
       }).join('')}</div></div>`
       :'<p class="hint">Enterprise CA detected, but no published templates were returned for this account.</p>')
     :'<p class="hint">Standalone CA detected. Certificate template is optional and requests may require CA manager approval.</p>';
@@ -1666,7 +1694,10 @@ function editCaDialog(id?:string){
     else if(String(d.password??'')!=='')body.password=String(d.password);
     if(body.tls_verify==='trust_bundle'&&!body.tls_trust_id)throw Error('Select a trusted CA certificate for TLS verification.');
     const saved=await commit('/radius/cas','POST',body,currentRev);
-    if(saved?.id&&lastDraftDiscovery)setDiscoveredCa(saved.id,lastDraftDiscovery);
+    if(saved?.id){
+      if(lastDraftDiscovery)setDiscoveredCa(saved.id,lastDraftDiscovery);
+      else deleteDiscoveredCa(saved.id);
+    }
     return ca?'Certificate authority updated':'Certificate authority added';
   },ca?'Save changes':'Add CA',currentRev,dismissForm,id?{label:'Delete',onClick:()=>openDeleteRadiusRecord('ca-delete',id)}:undefined);
 
@@ -1984,10 +2015,8 @@ function caTemplateControlHtml(ca:any,info:DiscoveredCaInfo|undefined,currentTem
   if(info&&info.ca_type==='enterprise'&&info.templates.length){
     const chosen=currentTemplate.trim()||info.templates[0].id;
     const inList=info.templates.some(t=>t.id===chosen);
-    const matched=inList?info.templates.find(t=>t.id===chosen):undefined;
-    const {badgesHtml}=renderSelectedTemplateHeadsUp(matched);
     const refreshBtn=canRefresh?`<button type="button" id="${prefix}-refresh-tpls" class="icon-btn icon-btn-xs" aria-label="Refresh templates" data-tooltip="Refresh templates from CA"${opts.loading?' disabled':''}>${uiIcon('refresh-cw')}</button>`:'';
-    return `<div class="field-wrap"><div class="ca-tpl-label-row"><label for="${prefix}-tpl-select">Certificate template</label>${refreshBtn}</div><select id="${prefix}-tpl-select" name="template_select">${info.templates.map(t=>opt(t.id,caTemplateOptionLabel(t),inList&&t.id===chosen)).join('')}${opt('__custom__','Custom template name…',!inList)}</select><input id="${prefix}-tpl-custom" name="template_custom" class="ca-tpl-custom-inp" type="text" maxlength="128" value="${esc(inList?'':chosen)}" placeholder="Enter AD CS template name" ${inList?'hidden':''}><div id="${prefix}-tpl-badges" class="ca-tpl-meta-bar"${badgesHtml?'':' hidden'}>${badgesHtml}</div></div>`;
+    return `<div class="field-wrap"><div class="ca-tpl-label-row"><label for="${prefix}-tpl-select">Certificate template</label>${refreshBtn}</div><select id="${prefix}-tpl-select" name="template_select">${info.templates.map(t=>opt(t.id,caTemplateOptionLabel(t),inList&&t.id===chosen)).join('')}${opt('__custom__','Custom template name…',!inList)}</select><input id="${prefix}-tpl-custom" name="template_custom" class="ca-tpl-custom-inp" type="text" maxlength="128" value="${esc(inList?'':chosen)}" placeholder="Enter AD CS template name" ${inList?'hidden':''}></div>`;
   }
   if(info&&info.ca_type==='standalone'&&opts.standaloneOptional){
     const refreshBtn=canRefresh?`<button type="button" id="${prefix}-refresh-tpls" class="icon-btn icon-btn-xs" aria-label="Refresh CA info" data-tooltip="Re-check CA type &amp; templates"${opts.loading?' disabled':''}>${uiIcon('refresh-cw')}</button>`:'';
@@ -1995,6 +2024,44 @@ function caTemplateControlHtml(ca:any,info:DiscoveredCaInfo|undefined,currentTem
   }
   const loadBtn=canRefresh?`<button type="button" id="${prefix}-refresh-tpls" class="icon-btn icon-btn-xs icon-btn-labeled" aria-label="Load templates" data-tooltip="Discover templates from this CA"${opts.loading?' disabled':''}>${uiIcon('refresh-cw')}<span>${opts.loading?'Loading…':'Load templates'}</span></button>`:'';
   return `<div class="field-wrap"><div class="ca-tpl-label-row"><label for="${prefix}-tpl-custom">Certificate template</label>${loadBtn}</div><input id="${prefix}-tpl-custom" name="template_custom" type="text" maxlength="128" value="${esc(currentTemplate)}" placeholder="${opts.loading?'Loading templates from CA…':'e.g. Machine, User — blank for Standalone CA'}"></div>`;
+}
+
+function updateSelectTemplateOptionsInPlace(slot:HTMLElement,info:DiscoveredCaInfo,fallbackTpl:string,touched:boolean):boolean{
+  const sel=slot.querySelector<HTMLSelectElement>('[name=template_select]');
+  const customInp=slot.querySelector<HTMLInputElement>('[name=template_custom]');
+  if(!sel||info.ca_type!=='enterprise'||!info.templates.length)return false;
+  const liveCustom=sel.value==='__custom__';
+  const liveVal=liveCustom?(customInp?.value??'').trim():sel.value.trim();
+  const desired=touched?liveVal:(liveVal||fallbackTpl||info.templates[0].id);
+  const matched=info.templates.find(t=>t.id===desired)||info.templates.find(t=>t.id.toLowerCase()===desired.toLowerCase());
+  const useCustom=liveCustom&&(!matched||document.activeElement===customInp);
+  const selectedVal=useCustom?'__custom__':(matched?matched.id:(desired?'__custom__':info.templates[0].id));
+  sel.innerHTML=`${info.templates.map(t=>opt(t.id,caTemplateOptionLabel(t),selectedVal===t.id)).join('')}${opt('__custom__','Custom template name…',selectedVal==='__custom__')}`;
+  sel.value=selectedVal;
+  if(customInp){
+    if(selectedVal==='__custom__'){
+      customInp.hidden=false;
+      if(!liveCustom&&desired)customInp.value=desired;
+    }else{
+      customInp.hidden=true;
+    }
+  }
+  return true;
+}
+
+function adAccountOverrideHtml(prefix:string,visible:boolean):string{
+  return `<div id="${prefix}-override-wrap" class="ca-trust-wide ca-override-wrap" ${visible?'':'hidden'}><label class="check ca-override-toggle"><input id="${prefix}-override-check" name="use_override_account" type="checkbox">Enroll as a different AD account</label><div id="${prefix}-override-fields" class="form-grid ca-override-fields" hidden>${input('AD username','override_username','','text','maxlength="255" autocomplete="username" placeholder="user@corp.example or LAB\\user"')}${secretInput('AD password','override_password','maxlength="1024" autocomplete="current-password" placeholder="Required — one-shot, never stored"')}</div></div>`;
+}
+
+function suggestOverrideAccountFromCsrSubject(subject?:string|null,domain?:string|null):string{
+  const raw=String(subject??'').trim();
+  const cnMatch=raw.match(/(?:^|,\s*)CN=([^,]+)/i);
+  const cn=cnMatch?cnMatch[1].trim():'';
+  if(!cn)return '';
+  if(cn.includes('@')||cn.includes('\\'))return cn;
+  const cleanDomain=String(domain??'').trim().replace(/^\.+|\.+$/g,'');
+  if(cleanDomain&&!cn.includes('.'))return `${cn}@${cleanDomain}`;
+  return cn;
 }
 
 function readCaTemplateFromSlot(slot:HTMLElement|null,ca:any,info:DiscoveredCaInfo|undefined):{value:string;displayName:string;template?:DiscoveredCaTemplate}{
@@ -2027,17 +2094,27 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
   const initialCa=cas.find(c=>c.id===m.enrollment_ca_id)??cas[0];
   const initialInfo=getDiscoveredCa(initialCa.id);
   const initialTpl=String(m.enrollment_template??'').trim()||pickDefaultTemplateForCa(initialCa,initialInfo);
-  const defaultHint=(c:any)=>c.has_password?'Uses saved encrypted CA credentials. Private key never leaves Switch Lab.':'Password is used once to submit this CSR and is never stored.';
+  const defaultHint=(c:any,overrideUser?:string)=>overrideUser
+    ?`Will enroll as ${overrideUser} using one-shot credentials (never stored). Private key never leaves Switch Lab.`
+    :(c.has_password?'Uses saved encrypted CA credentials. Private key never leaves Switch Lab.':'Password is used once to submit this CSR and is never stored.');
   const caSelectLabel=(c:any)=>isCaRpc(c)?`${c.label} (Native RPC)`:`${c.label} (${c.auth_mode.toUpperCase()} · /certsrv)`;
   const initialMatchedTpl=initialInfo?.templates.find(t=>t.id===initialTpl);
-  const initialHeadsUp=renderSelectedTemplateHeadsUp(initialMatchedTpl).warningHtml;
+  const initialBuildFromAd=initialMatchedTpl?.enrollee_supplies_subject===false;
+  const initialHeadsUp=renderSelectedTemplateHeadsUp(initialMatchedTpl,{caUsername:initialCa.username});
   const metaStrip=`<div class="target-strip csr-meta-strip"><code>${esc(m.csr_subject??'')}</code>${m.key_type?pill(keyTypeLabel(m.key_type)):''}</div>`;
-  form(`Enroll CSR with CA · ${esc(m.label)}`,`${metaStrip}<div class="form-grid">${select('Certificate authority','ca_id',cas.map(c=>opt(c.id,caSelectLabel(c),c.id===initialCa.id)).join(''))}<div id="enroll-tpl-slot" class="ca-mode-slot">${caTemplateControlHtml(initialCa,initialInfo,initialTpl,'enroll',{standaloneOptional:true})}</div><div id="enroll-tpl-heads-up" class="ca-trust-wide" ${initialHeadsUp?'':'hidden'}>${initialHeadsUp}</div><div id="enroll-pw-slot" class="ca-trust-wide" ${initialCa.has_password?'hidden':''}>${secretInput('One-shot CA password','password','maxlength="1024" autocomplete="current-password" placeholder="Required — not stored"')}</div></div><p id="enroll-progress-hint" class="hint">${defaultHint(initialCa)}</p>`,async (f,commit)=>{
+  form(`Enroll CSR with CA · ${esc(m.label)}`,`${metaStrip}<div class="form-grid">${select('Certificate authority','ca_id',cas.map(c=>opt(c.id,caSelectLabel(c),c.id===initialCa.id)).join(''))}<div id="enroll-tpl-slot" class="ca-mode-slot">${caTemplateControlHtml(initialCa,initialInfo,initialTpl,'enroll',{standaloneOptional:true})}</div><div id="enroll-tpl-heads-up" class="ca-trust-wide" ${initialHeadsUp?'':'hidden'}>${initialHeadsUp}</div>${adAccountOverrideHtml('enroll',initialBuildFromAd)}<div id="enroll-pw-slot" class="ca-trust-wide" ${initialCa.has_password?'hidden':''}>${secretInput('One-shot CA password','password','maxlength="1024" autocomplete="current-password" placeholder="Required — not stored"')}</div></div><p id="enroll-progress-hint" class="hint">${esc(defaultHint(initialCa))}</p>`,async (f,commit)=>{
     const d=data(f);
     const chosenCa=labCas()[String(d.ca_id)];
     if(!chosenCa)throw Error('Select a certificate authority.');
-    const pw=String(d.password??'');
-    if(!chosenCa.has_password&&!pw)throw Error('Enter the one-shot CA password.');
+    const useOverride=!!d.use_override_account;
+    const overrideUser=useOverride?String(d.override_username??'').trim():'';
+    const overridePw=useOverride?String(d.override_password??''):'';
+    if(useOverride){
+      if(!overrideUser)throw Error('Enter the AD username to enroll as.');
+      if(!overridePw)throw Error('Enter the password for this AD account.');
+    }
+    const pw=useOverride?overridePw:String(d.password??'');
+    if(!useOverride&&!chosenCa.has_password&&!pw)throw Error('Enter the one-shot CA password.');
     const info=getDiscoveredCa(chosenCa.id);
     const tplSlotEl=f.querySelector<HTMLElement>('#enroll-tpl-slot');
     const tpl=readCaTemplateFromSlot(tplSlotEl,chosenCa,info).value;
@@ -2046,12 +2123,13 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
     progress.textContent=isCaRpc(chosenCa)?'Submitting CSR via AD CS Native RPC…':'Submitting CSR to AD CS /certsrv…';
     const body:any={ca_id:chosenCa.id};
     if(tpl)body.template=tpl;
+    if(overrideUser)body.username=overrideUser;
     if(pw)body.password=pw;
     let res:any;
     try{
       res=await commit(`/radius/materials/${encodeURIComponent(id)}/enroll`,'POST',body);
     }catch(err){
-      progress.textContent=defaultHint(chosenCa);
+      progress.textContent=defaultHint(chosenCa,overrideUser||undefined);
       throw err;
     }
     if(!res)return;
@@ -2084,20 +2162,56 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
   const caSel=f.querySelector<HTMLSelectElement>('[name=ca_id]')!;
   const tplSlot=f.querySelector<HTMLElement>('#enroll-tpl-slot')!;
   const tplHeadsUp=f.querySelector<HTMLElement>('#enroll-tpl-heads-up')!;
+  const overrideWrap=f.querySelector<HTMLElement>('#enroll-override-wrap')!;
+  const overrideCheck=f.querySelector<HTMLInputElement>('#enroll-override-check')!;
+  const overrideFields=f.querySelector<HTMLElement>('#enroll-override-fields')!;
+  const overrideUserInp=f.querySelector<HTMLInputElement>('[name=override_username]')!;
+  const overridePwInp=f.querySelector<HTMLInputElement>('[name=override_password]')!;
   const pwSlot=f.querySelector<HTMLElement>('#enroll-pw-slot')!;
   const hint=f.querySelector<HTMLElement>('#enroll-progress-hint')!;
   let templateTouched=false;
   let discoverSeq=0;
 
+  const clearOverride=()=>{
+    overrideCheck.checked=false;
+    overrideFields.hidden=true;
+    overrideUserInp.value='';
+    overridePwInp.value='';
+  };
+
   const syncEnrollHeadsUp=(c:any)=>{
     const info=getDiscoveredCa(c.id);
     const {template}=readCaTemplateFromSlot(tplSlot,c,info);
-    const {badgesHtml,warningHtml}=renderSelectedTemplateHeadsUp(template);
-    const badgeEl=tplSlot.querySelector<HTMLElement>('#enroll-tpl-badges');
-    if(badgeEl){badgeEl.innerHTML=badgesHtml;badgeEl.hidden=!badgesHtml;}
+    const isBuildFromAd=template?.enrollee_supplies_subject===false;
+    if(!isBuildFromAd&&overrideCheck.checked)clearOverride();
+    overrideWrap.hidden=!isBuildFromAd;
+    overrideFields.hidden=!isBuildFromAd||!overrideCheck.checked;
+    const overrideUser=overrideCheck.checked?overrideUserInp.value.trim():'';
+    pwSlot.hidden=!!c.has_password||overrideCheck.checked;
+    const warningHtml=renderSelectedTemplateHeadsUp(template,{overrideAccount:!!overrideUser,caUsername:c.username});
     tplHeadsUp.innerHTML=warningHtml;
     tplHeadsUp.hidden=!warningHtml;
+    hint.textContent=defaultHint(c,overrideUser||undefined);
   };
+
+  overrideCheck.addEventListener('change',()=>{
+    const c=labCas()[caSel.value];
+    if(overrideCheck.checked){
+      overrideFields.hidden=false;
+      if(!overrideUserInp.value.trim()&&c){
+        const suggested=suggestOverrideAccountFromCsrSubject(m.csr_subject,inferDomainForCa(c,getDiscoveredCa(c.id)));
+        if(suggested)overrideUserInp.value=suggested;
+      }
+      overrideUserInp.focus();
+    }else{
+      clearOverride();
+    }
+    if(c)syncEnrollHeadsUp(c);
+  });
+  overrideUserInp.addEventListener('input',()=>{
+    const c=labCas()[caSel.value];
+    if(c)syncEnrollHeadsUp(c);
+  });
 
   const wireSlot=(c:any)=>{
     const sel=tplSlot.querySelector<HTMLSelectElement>('[name=template_select]');
@@ -2112,7 +2226,7 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
     });
     customInp?.addEventListener('input',()=>{templateTouched=true;syncEnrollHeadsUp(c);});
     tplSlot.querySelector<HTMLButtonElement>('#enroll-refresh-tpls')?.addEventListener('click',()=>{
-      void fetchTemplatesFor(c,true);
+      void fetchTemplatesFor(c,true,false);
     });
   };
 
@@ -2123,38 +2237,56 @@ function enrollExistingCsrDialog(id:string,returnTo?:CsrReturnTarget){
     syncEnrollHeadsUp(c);
   };
 
-  const fetchTemplatesFor=async(c:any,manual:boolean)=>{
+  const fetchTemplatesFor=async(c:any,manual:boolean,quiet=false)=>{
     if(!c?.has_password)return;
     const reqSeq=++discoverSeq;
-    const prevTpl=readCaTemplateFromSlot(tplSlot,c,getDiscoveredCa(c.id)).value;
-    renderSlot(c,prevTpl,true);
-    hint.textContent=`Loading templates from ${c.label}…`;
+    const prevInfo=getDiscoveredCa(c.id);
+    if(!quiet){
+      const prevTpl=readCaTemplateFromSlot(tplSlot,c,prevInfo).value;
+      renderSlot(c,prevTpl,true);
+      hint.textContent=`Loading templates from ${c.label}…`;
+    }else{
+      const btn=tplSlot.querySelector<HTMLButtonElement>('#enroll-refresh-tpls');
+      if(btn)btn.disabled=true;
+    }
     try{
       const res=await api('/radius/cas/test','POST',{ca_id:c.id});
       if(reqSeq!==discoverSeq||!dialog.open||caSel.value!==c.id)return;
       const info=discoveryFromApiResponse(res);
       setDiscoveredCa(c.id,info);
-      const nextTpl=templateTouched?prevTpl:(prevTpl||pickDefaultTemplateForCa(c,info));
+      if(quiet&&updateSelectTemplateOptionsInPlace(tplSlot,info,pickDefaultTemplateForCa(c,info),templateTouched)){
+        const btn=tplSlot.querySelector<HTMLButtonElement>('#enroll-refresh-tpls');
+        if(btn)btn.disabled=false;
+        syncEnrollHeadsUp(c);
+        return;
+      }
+      const liveTpl=readCaTemplateFromSlot(tplSlot,c,info).value;
+      const nextTpl=templateTouched?liveTpl:(liveTpl||pickDefaultTemplateForCa(c,info));
       renderSlot(c,nextTpl,false);
-      hint.textContent=defaultHint(c);
     }catch(err){
       if(reqSeq!==discoverSeq||!dialog.open||caSel.value!==c.id)return;
-      renderSlot(c,prevTpl,false);
+      if(quiet){
+        const btn=tplSlot.querySelector<HTMLButtonElement>('#enroll-refresh-tpls');
+        if(btn)btn.disabled=false;
+        return;
+      }
+      const liveTpl=readCaTemplateFromSlot(tplSlot,c,getDiscoveredCa(c.id)).value;
+      renderSlot(c,liveTpl,false);
       hint.textContent=manual?`Could not load templates: ${(err as Error).message}`:`${defaultHint(c)} (Could not auto-load templates.)`;
     }
   };
 
   wireSlot(initialCa);
-  if(initialCa.has_password&&!initialInfo)void fetchTemplatesFor(initialCa,false);
+  syncEnrollHeadsUp(initialCa);
+  if(initialCa.has_password)void fetchTemplatesFor(initialCa,false,!!initialInfo);
   caSel.addEventListener('change',()=>{
     const c=labCas()[caSel.value];
     if(!c)return;
     templateTouched=false;
+    clearOverride();
     const info=getDiscoveredCa(c.id);
     renderSlot(c,pickDefaultTemplateForCa(c,info),false);
-    pwSlot.hidden=!!c.has_password;
-    hint.textContent=defaultHint(c);
-    if(c.has_password&&!info)void fetchTemplatesFor(c,false);
+    if(c.has_password)void fetchTemplatesFor(c,false,!!info);
   });
 }
 
@@ -2346,12 +2478,15 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     initialMatchedTpl=initialCaInfo?.templates.find(t=>t.id===initialTpl);
     if(initialTpl)activeProfile=inferProfileFromTemplate(initialTpl,initialMatchedTpl?.display_name??initialTpl,initialProfile);
   }
-  const initialHeadsUp=renderSelectedTemplateHeadsUp(initialMatchedTpl).warningHtml;
+  const initialBuildFromAd=initialMatchedTpl?.enrollee_supplies_subject===false;
+  const initialHeadsUp=renderSelectedTemplateHeadsUp(initialMatchedTpl,{caUsername:initialCa?.username});
   const initVals=computeFields(activeProfile,currentStem,initialDomain,currentEp);
 
-  const csrCaHint=(c:any)=>c.has_password
-    ?`Will submit CSR to ${c.label} using saved encrypted credentials. Private key stays local.`
-    :`Will submit CSR to ${c.label} using a one-shot password (never stored). Private key stays local.`;
+  const csrCaHint=(c:any,overrideUser?:string)=>overrideUser
+    ?`Will enroll as ${overrideUser} using one-shot credentials (never stored). Private key stays local.`
+    :(c.has_password
+      ?`Will submit CSR to ${c.label} using saved encrypted credentials. Private key stays local.`
+      :`Will submit CSR to ${c.label} using a one-shot password (never stored). Private key stays local.`);
 
   const initialModeHtml=initialCa
     ?(isStandaloneOrManual(initialCa,initialCaInfo)
@@ -2360,10 +2495,10 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     :presetSelectHtml(activeProfile);
 
   const topFieldsHtml=hasCas
-    ?`${select('Certificate authority','enroll_ca_id',cas.map(c=>opt(c.id,caSelectLabel(c),c.id===initialCa!.id)).join('')+opt('','Manual CSR (sign offline)',false))}<div id="csr-mode-slot" class="ca-mode-slot">${initialModeHtml}</div><div id="csr-tpl-heads-up" class="ca-trust-wide" ${initialHeadsUp?'':'hidden'}>${initialHeadsUp}</div><div id="csr-ca-pw-slot" class="ca-trust-wide" ${initialCa!.has_password?'hidden':''}>${secretInput('One-shot CA password','enroll_password','maxlength="1024" autocomplete="current-password" placeholder="Required — not stored"')}</div><p id="csr-enroll-status" class="hint ca-trust-wide">${esc(csrCaHint(initialCa!))}</p><div id="csr-domain-wrap">${input('Domain','csr_domain',initialDomain,'text','placeholder="corp.example"')}</div>${select('Endpoint','endpoint_id',opt('','None',!currentEp)+epList.map(item=>opt(item.id,item.name,item.id===currentEp?.id)).join(''))}${input('Label','label',initVals.label,'text','required maxlength="80" placeholder="e.g. workstation-01"')}${input('Common Name','common_name',initVals.cn,'text','required maxlength="64" placeholder="e.g. workstation-01.corp.example"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${input('DNS SANs','dns_names',initVals.dns,'text','placeholder="workstation-01.corp.example"')}${input('UPN','upn',initVals.upn,'text','placeholder="alice@corp.example"')}${input('Email SAN','email',initVals.email,'email','placeholder="alice@corp.example"')}`
+    ?`${select('Certificate authority','enroll_ca_id',cas.map(c=>opt(c.id,caSelectLabel(c),c.id===initialCa!.id)).join('')+opt('','Manual CSR (sign offline)',false))}<div id="csr-mode-slot" class="ca-mode-slot">${initialModeHtml}</div><div id="csr-tpl-heads-up" class="ca-trust-wide" ${initialHeadsUp?'':'hidden'}>${initialHeadsUp}</div>${adAccountOverrideHtml('csr',initialBuildFromAd)}<div id="csr-ca-pw-slot" class="ca-trust-wide" ${initialCa!.has_password?'hidden':''}>${secretInput('One-shot CA password','enroll_password','maxlength="1024" autocomplete="current-password" placeholder="Required — not stored"')}</div><p id="csr-enroll-status" class="hint ca-trust-wide">${esc(csrCaHint(initialCa!))}</p><div id="csr-domain-wrap">${input('Domain','csr_domain',initialDomain,'text','placeholder="corp.example"')}</div>${select('Endpoint','endpoint_id',opt('','None',!currentEp)+epList.map(item=>opt(item.id,item.name,item.id===currentEp?.id)).join(''))}${input('Label','label',initVals.label,'text','required maxlength="80" placeholder="e.g. workstation-01"')}${input('Common Name','common_name',initVals.cn,'text','required maxlength="64" placeholder="e.g. workstation-01.corp.example"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${input('DNS SANs','dns_names',initVals.dns,'text','placeholder="workstation-01.corp.example"')}${input('UPN','upn',initVals.upn,'text','placeholder="alice@corp.example"')}${input('Email SAN','email',initVals.email,'email','placeholder="alice@corp.example"')}`
     :`<div id="csr-mode-slot" class="ca-mode-slot">${initialModeHtml}</div><div id="csr-domain-wrap">${input('Domain','csr_domain',initialDomain,'text','placeholder="corp.example"')}</div>${input('Label','label',initVals.label,'text','required maxlength="80" placeholder="e.g. workstation-01"')}${input('Common Name','common_name',initVals.cn,'text','required maxlength="64" placeholder="e.g. workstation-01.corp.example"')}${select('Key type','key_type',opt('rsa2048','RSA 2048',true)+opt('rsa3072','RSA 3072')+opt('ec256','ECDSA P-256'))}${select('Endpoint','endpoint_id',opt('','None',!currentEp)+epList.map(item=>opt(item.id,item.name,item.id===currentEp?.id)).join(''))}${input('DNS SANs','dns_names',initVals.dns,'text','placeholder="workstation-01.corp.example"')}${input('UPN','upn',initVals.upn,'text','placeholder="alice@corp.example"')}${input('Email SAN','email',initVals.email,'email','placeholder="alice@corp.example"')}`;
 
-  form(currentEp?`Generate CSR · ${esc(currentEp.name)}`:'Generate CSR',`<div class="form-grid">${topFieldsHtml}</div><details class="csr-subject-drawer"><summary>Subject attributes <span class="badge-tag">O / OU / C</span></summary><div class="form-grid">${input('Organization','organization','','text','maxlength="64"')}${input('Organizational Unit','organizational_unit','','text','maxlength="64"')}${input('Country','country','','text','maxlength="2" placeholder="US"')}</div></details>`,async (f,commit)=>{
+  form(currentEp?`Generate CSR · ${esc(currentEp.name)}`:'Generate CSR',`<div class="form-grid">${topFieldsHtml}</div><details class="csr-subject-drawer"><summary>Subject attributes <span class="badge-tag">O / OU / C / DN</span></summary><div class="form-grid">${input('Organization','organization','','text','maxlength="64"')}${input('Organizational Unit','organizational_unit','','text','maxlength="64"')}${input('Country','country','','text','maxlength="2" placeholder="US"')}${input('Subject DN (optional override)','subject_dn','','text','maxlength="512" placeholder="Auto from AD (or CN=user,CN=Users,DC=corp,DC=example)"')}</div></details>`,async (f,commit)=>{
     const d=data(f);
     const body:any={
       label:String(d.label).trim(),
@@ -2376,6 +2511,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     if(String(d.organization??'').trim())body.organization=String(d.organization).trim();
     if(String(d.organizational_unit??'').trim())body.organizational_unit=String(d.organizational_unit).trim();
     if(String(d.country??'').trim())body.country=String(d.country).trim();
+    if(String(d.subject_dn??'').trim())body.subject_dn=String(d.subject_dn).trim();
     if(String(d.endpoint_id??'').trim())body.endpoint_id=String(d.endpoint_id).trim();
     const saveDomain=()=>{
       const profileVal=f.querySelector<HTMLSelectElement>('[name=csr_profile]')?.value;
@@ -2392,14 +2528,22 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     if(chosenCaId){
       const chosenCa=labCas()[chosenCaId];
       if(!chosenCa)throw Error('Selected certificate authority no longer exists.');
-      const pw=String(d.enroll_password??'');
-      if(!chosenCa.has_password&&!pw)throw Error('Enter the one-shot CA password.');
+      const useOverride=!!d.use_override_account;
+      const overrideUser=useOverride?String(d.override_username??'').trim():'';
+      const overridePw=useOverride?String(d.override_password??''):'';
+      if(useOverride){
+        if(!overrideUser)throw Error('Enter the AD username to enroll as.');
+        if(!overridePw)throw Error('Enter the password for this AD account.');
+      }
+      const pw=useOverride?overridePw:String(d.enroll_password??'');
+      if(!useOverride&&!chosenCa.has_password&&!pw)throw Error('Enter the one-shot CA password.');
       const info=getDiscoveredCa(chosenCaId);
       const slotEl=f.querySelector<HTMLElement>('#csr-mode-slot');
       const tpl=readCaTemplateFromSlot(slotEl,chosenCa,info).value;
       if(info?.ca_type==='enterprise'&&!tpl)throw Error('Select or enter a certificate template (required for Enterprise AD CS).');
       body.ca_id=chosenCaId;
       if(tpl)body.template=tpl;
+      if(overrideUser)body.username=overrideUser;
       if(pw)body.password=pw;
       const statusEl=f.querySelector<HTMLElement>('#csr-enroll-status');
       if(statusEl){statusEl.hidden=false;statusEl.textContent=isCaRpc(chosenCa)?'Generating key & enrolling via AD CS Native RPC…':'Generating key & enrolling with AD CS /certsrv…';}
@@ -2407,7 +2551,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
       try{
         enrolled=await commit('/radius/materials/enroll','POST',body);
       }catch(err){
-        if(statusEl){statusEl.hidden=false;statusEl.textContent=csrCaHint(chosenCa);}
+        if(statusEl){statusEl.hidden=false;statusEl.textContent=csrCaHint(chosenCa,overrideUser||undefined);}
         throw err;
       }
       if(!enrolled)return;
@@ -2450,6 +2594,11 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   const enrollCaSel=f.querySelector<HTMLSelectElement>('[name=enroll_ca_id]');
   const modeSlot=f.querySelector<HTMLElement>('#csr-mode-slot')!;
   const csrHeadsUp=f.querySelector<HTMLElement>('#csr-tpl-heads-up');
+  const csrOverrideWrap=f.querySelector<HTMLElement>('#csr-override-wrap');
+  const csrOverrideCheck=f.querySelector<HTMLInputElement>('#csr-override-check');
+  const csrOverrideFields=f.querySelector<HTMLElement>('#csr-override-fields');
+  const csrOverrideUserInp=f.querySelector<HTMLInputElement>('[name=override_username]');
+  const csrOverridePwInp=f.querySelector<HTMLInputElement>('[name=override_password]');
   const csrPwSlot=f.querySelector<HTMLElement>('#csr-ca-pw-slot');
   const csrEnrollStatus=f.querySelector<HTMLElement>('#csr-enroll-status');
   const csrSubmitBtn=dialog.querySelector<HTMLButtonElement>('button[type=submit]');
@@ -2465,6 +2614,13 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
 
   const dirty={label:false,cn:false,dns:false,upn:false,email:false,key_type:false,profile:false,template:false,domain:false};
   let discoverSeq=0;
+
+  const clearCsrOverride=()=>{
+    if(csrOverrideCheck)csrOverrideCheck.checked=false;
+    if(csrOverrideFields)csrOverrideFields.hidden=true;
+    if(csrOverrideUserInp)csrOverrideUserInp.value='';
+    if(csrOverridePwInp)csrOverridePwInp.value='';
+  };
 
   const getCurrentCa=()=>enrollCaSel?.value?labCas()[enrollCaSel.value]:undefined;
   const effectiveProfile=():CsrProfileKind=>{
@@ -2494,15 +2650,50 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   const syncTemplateHeadsUp=(c?:any)=>{
     if(!csrHeadsUp)return;
     const activeCa=c??getCurrentCa();
-    if(!activeCa){csrHeadsUp.innerHTML='';csrHeadsUp.hidden=true;return;}
+    if(!activeCa){
+      csrHeadsUp.innerHTML='';csrHeadsUp.hidden=true;
+      if(csrOverrideWrap){clearCsrOverride();csrOverrideWrap.hidden=true;}
+      return;
+    }
     const info=getDiscoveredCa(activeCa.id);
     const {template}=readCaTemplateFromSlot(modeSlot,activeCa,info);
-    const {badgesHtml,warningHtml}=renderSelectedTemplateHeadsUp(template);
-    const badgeEl=modeSlot.querySelector<HTMLElement>('#csr-ca-tpl-badges');
-    if(badgeEl){badgeEl.innerHTML=badgesHtml;badgeEl.hidden=!badgesHtml;}
+    const isBuildFromAd=template?.enrollee_supplies_subject===false;
+    if(csrOverrideWrap&&csrOverrideCheck&&csrOverrideFields){
+      if(!isBuildFromAd&&csrOverrideCheck.checked)clearCsrOverride();
+      csrOverrideWrap.hidden=!isBuildFromAd;
+      csrOverrideFields.hidden=!isBuildFromAd||!csrOverrideCheck.checked;
+    }
+    const overrideUser=csrOverrideCheck?.checked?(csrOverrideUserInp?.value.trim()??''):'';
+    if(csrPwSlot)csrPwSlot.hidden=!!activeCa.has_password||!!csrOverrideCheck?.checked;
+    const warningHtml=renderSelectedTemplateHeadsUp(template,{overrideAccount:!!overrideUser,caUsername:activeCa.username});
     csrHeadsUp.innerHTML=warningHtml;
     csrHeadsUp.hidden=!warningHtml;
+    if(csrEnrollStatus&&!csrEnrollStatus.hidden){
+      csrEnrollStatus.textContent=csrCaHint(activeCa,overrideUser||undefined);
+    }
   };
+
+  csrOverrideCheck?.addEventListener('change',()=>{
+    const c=getCurrentCa();
+    if(csrOverrideCheck.checked){
+      if(csrOverrideFields)csrOverrideFields.hidden=false;
+      if(csrOverrideUserInp&&!csrOverrideUserInp.value.trim()){
+        const upnVal=upnInp.value.trim();
+        const cnVal=cnInp.value.trim();
+        const domVal=domainInp.value.trim().replace(/^\.+|\.+$/g,'');
+        const suggested=upnVal||(cnVal&&(cnVal.includes('@')||cnVal.includes('\\'))?cnVal:(cnVal&&domVal&&!cnVal.includes('.')?`${cnVal}@${domVal}`:cnVal));
+        if(suggested)csrOverrideUserInp.value=suggested;
+      }
+      csrOverrideUserInp?.focus();
+    }else{
+      clearCsrOverride();
+    }
+    if(c)syncTemplateHeadsUp(c);
+  });
+  csrOverrideUserInp?.addEventListener('input',()=>{
+    const c=getCurrentCa();
+    if(c)syncTemplateHeadsUp(c);
+  });
 
   const wireModeSlot=()=>{
     const pSel=modeSlot.querySelector<HTMLSelectElement>('[name=csr_profile]');
@@ -2538,7 +2729,7 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     });
     modeSlot.querySelector<HTMLButtonElement>('#csr-ca-refresh-tpls')?.addEventListener('click',()=>{
       const c=getCurrentCa();
-      if(c)void discoverTemplatesFor(c,true);
+      if(c)void discoverTemplatesFor(c,true,false);
     });
   };
 
@@ -2559,25 +2750,45 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
     syncTemplateHeadsUp(c);
   };
 
-  const discoverTemplatesFor=async(c:any,manual:boolean)=>{
+  const discoverTemplatesFor=async(c:any,manual:boolean,quiet=false)=>{
     if(!c?.has_password)return;
     const reqSeq=++discoverSeq;
-    const prevTpl=readCaTemplateFromSlot(modeSlot,c,getDiscoveredCa(c.id)).value;
-    renderModeForCa(c,prevTpl,true);
-    if(csrEnrollStatus){csrEnrollStatus.hidden=false;csrEnrollStatus.textContent=`Loading templates from ${c.label}…`;}
+    const prevInfo=getDiscoveredCa(c.id);
+    if(!quiet){
+      const prevTpl=readCaTemplateFromSlot(modeSlot,c,prevInfo).value;
+      renderModeForCa(c,prevTpl,true);
+      if(csrEnrollStatus){csrEnrollStatus.hidden=false;csrEnrollStatus.textContent=`Loading templates from ${c.label}…`;}
+    }else{
+      const btn=modeSlot.querySelector<HTMLButtonElement>('#csr-ca-refresh-tpls');
+      if(btn)btn.disabled=true;
+    }
     try{
       const res=await api('/radius/cas/test','POST',{ca_id:c.id});
       if(reqSeq!==discoverSeq||!dialog.open||enrollCaSel?.value!==c.id)return;
       const info=discoveryFromApiResponse(res);
       setDiscoveredCa(c.id,info);
-      const nextTpl=dirty.template?prevTpl:(prevTpl||pickDefaultTemplateForCa(c,info,activeProfile==='custom'?initialProfile:activeProfile));
+      const fallbackTpl=pickDefaultTemplateForCa(c,info,activeProfile==='custom'?initialProfile:activeProfile);
+      if(quiet&&updateSelectTemplateOptionsInPlace(modeSlot,info,fallbackTpl,dirty.template)){
+        const btn=modeSlot.querySelector<HTMLButtonElement>('#csr-ca-refresh-tpls');
+        if(btn)btn.disabled=false;
+        applyCaDomainAutofill(c,info);
+        syncTemplateHeadsUp(c);
+        return;
+      }
+      const liveTpl=readCaTemplateFromSlot(modeSlot,c,info).value;
+      const nextTpl=dirty.template?liveTpl:(liveTpl||fallbackTpl);
       renderModeForCa(c,nextTpl,false);
       applyCaDomainAutofill(c,info);
       applyPreset();
-      if(csrEnrollStatus){csrEnrollStatus.hidden=false;csrEnrollStatus.textContent=csrCaHint(c);}
     }catch(err){
       if(reqSeq!==discoverSeq||!dialog.open||enrollCaSel?.value!==c.id)return;
-      renderModeForCa(c,prevTpl,false);
+      if(quiet){
+        const btn=modeSlot.querySelector<HTMLButtonElement>('#csr-ca-refresh-tpls');
+        if(btn)btn.disabled=false;
+        return;
+      }
+      const liveTpl=readCaTemplateFromSlot(modeSlot,c,getDiscoveredCa(c.id)).value;
+      renderModeForCa(c,liveTpl,false);
       if(csrEnrollStatus){
         csrEnrollStatus.hidden=false;
         csrEnrollStatus.textContent=manual?`Could not load templates: ${(err as Error).message}`:`${csrCaHint(c)} (Could not auto-load templates.)`;
@@ -2587,14 +2798,15 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
 
   wireModeSlot();
   syncTemplateHeadsUp(initialCa);
-  if(initialCa&&initialCa.has_password&&!initialCaInfo){
-    void discoverTemplatesFor(initialCa,false);
+  if(initialCa&&initialCa.has_password){
+    void discoverTemplatesFor(initialCa,false,!!initialCaInfo);
   }
 
   enrollCaSel?.addEventListener('change',()=>{
     const cid=enrollCaSel.value;
     const c=cid?labCas()[cid]:undefined;
     dirty.template=false;
+    clearCsrOverride();
     if(!c){
       renderModeForCa(undefined);
       if(csrPwSlot)csrPwSlot.hidden=true;
@@ -2604,16 +2816,12 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
       return;
     }
     const info=getDiscoveredCa(c.id);
+    if(csrEnrollStatus)csrEnrollStatus.hidden=false;
     renderModeForCa(c);
     applyCaDomainAutofill(c,info);
-    if(csrPwSlot)csrPwSlot.hidden=!!c.has_password;
-    if(csrEnrollStatus){
-      csrEnrollStatus.hidden=false;
-      csrEnrollStatus.textContent=csrCaHint(c);
-    }
     if(csrSubmitBtn)csrSubmitBtn.textContent='Generate & enroll';
     applyPreset();
-    if(c.has_password&&!info)void discoverTemplatesFor(c,false);
+    if(c.has_password)void discoverTemplatesFor(c,false,!!info);
   });
 
   domainInp.addEventListener('input',()=>{
@@ -3712,17 +3920,107 @@ function openDeleteRecord(action:string,id:string){
   const refBox=refs.length?`<div class="ref-warning"><strong>Currently referenced by:</strong><ul>${refs.map(r=>`<li>${esc(r)}</li>`).join('')}</ul><small>Remove or reassign these references before deleting.</small></div>`:'<p>Permanently remove this record?</p>';
   form('Delete saved record',refBox,async (_f,commit)=>{await commit(`/${route}/${id}`,'DELETE',{});},'Delete record');
 }
+type MaterialReference = {
+  kind:'endpoint'|'template'|'ca';
+  label:string;
+  detail?:string;
+  roles:string[];
+  onEdit?:()=>void;
+};
+function radiusMaterialReferences(id:string):MaterialReference[]{
+  const refs:MaterialReference[]=[];
+  const canEditSec=can('security:write');
+  for(const ep of values(labEndpoints())){
+    for(const src of ep.sources){
+      if(!src.supplicant)continue;
+      const roles:string[]=[];
+      if(src.supplicant.trust_id===id)roles.push('Trust CA');
+      if(src.supplicant.client_identity_id===id)roles.push('Client cert');
+      if(roles.length){
+        refs.push({
+          kind:'endpoint',
+          label:ep.name,
+          detail:src.mac,
+          roles,
+          onEdit:canEditSec?()=>editSupplicant(ep.id,src.id):undefined,
+        });
+      }
+    }
+  }
+  for(const t of values<any>(labTemplates())){
+    const roles:string[]=[];
+    if(t.profile?.trust_id===id)roles.push('Trust CA');
+    if(t.profile?.client_identity_id===id)roles.push('Client cert');
+    if(roles.length){
+      refs.push({
+        kind:'template',
+        label:t.label,
+        roles,
+        onEdit:canEditSec?()=>editRadiusTemplate(t.id):undefined,
+      });
+    }
+  }
+  for(const ca of values<any>(labCas())){
+    if(ca.tls_verify==='trust_bundle'&&ca.tls_trust_id===id){
+      refs.push({
+        kind:'ca',
+        label:ca.label,
+        roles:['TLS trust'],
+        onEdit:canEditSec?()=>editCaDialog(ca.id):undefined,
+      });
+    }
+  }
+  return refs;
+}
 function openDeleteRadiusRecord(action:string,id:string){
-  if(action==='accounting-target-delete'||action==='dynamic-sender-delete'){
-    form(action==='accounting-target-delete'?'Delete accounting server':'Delete dynamic authorization client','<p>Queued work using this configuration is canceled; other grants are retained.</p>',async (_f,commit)=>{await commit(action==='accounting-target-delete'?`/radius/accounting/targets/${encodeURIComponent(id)}`:`/radius/dynamic/senders/${encodeURIComponent(id)}`,'DELETE',{});},'Delete');
+  if(action==='accounting-target-delete'){
+    const target=state?.radius?.accounting?.targets?.find((t:any)=>t.id===id);
+    const nameHtml=target?` <b>${esc(target.label)}</b> (<code>${esc(target.address)}:${target.port}</code>)`:' this accounting server';
+    form('Delete accounting server',`<p>Delete${nameHtml}? Queued accounting work for this server is canceled.</p>`,async (_f,commit)=>{await commit(`/radius/accounting/targets/${encodeURIComponent(id)}`,'DELETE',{});},'Delete');
+    return;
+  }
+  if(action==='dynamic-sender-delete'){
+    const sender=state?.radius?.dynamic_authorization?.senders?.find((s:any)=>s.id===id);
+    const nameHtml=sender?` <b>${esc(sender.label)}</b> (<code>${esc(sender.address)}</code>)`:' this dynamic authorization client';
+    form('Delete dynamic authorization client',`<p>Delete${nameHtml}? Existing grants are retained.</p>`,async (_f,commit)=>{await commit(`/radius/dynamic/senders/${encodeURIComponent(id)}`,'DELETE',{});},'Delete');
     return;
   }
   if(action==='ca-delete'){
-    form('Delete certificate authority','<p>Remove this CA enrollment profile? Already-issued certificates are kept; pending CSRs retain their ReqID for manual import.</p>',async (_f,commit)=>{await commit(`/radius/cas/${encodeURIComponent(id)}`,'DELETE',{});deleteDiscoveredCa(id);},'Delete');
+    const ca=labCas()[id];
+    const linkedCsrs=values<any>(labMaterials()).filter(m=>isPendingCsr(m)&&m.enrollment_ca_id===id);
+    const csrNote=linkedCsrs.length
+      ?`<div class="ref-warning"><strong>Pending CSRs linked to this CA</strong><ul>${linkedCsrs.map(m=>`<li>${esc(m.label)}${m.enrollment_request_id?` (ReqID #${esc(m.enrollment_request_id)})`:''}</li>`).join('')}</ul><small>Pending CSRs are kept and retain their ReqID for manual import.</small></div>`
+      :'';
+    form('Delete certificate authority',`<p>Delete certificate authority${ca?` <b>${esc(ca.label)}</b>`:''}? Already-issued certificates are kept.</p>${csrNote}`,async (_f,commit)=>{await commit(`/radius/cas/${encodeURIComponent(id)}`,'DELETE',{});deleteDiscoveredCa(id);},'Delete');
     return;
   }
-  const family=action==='radius-server-delete'?'servers':action==='radius-material-delete'?'materials':'templates';
-  form('Delete RADIUS record','<p>Existing references must be removed first. Other records and credentials are retained.</p>',async (_f,commit)=>{await commit(`/radius/${family}/${encodeURIComponent(id)}`,'DELETE',{});},'Delete');
+  if(action==='radius-server-delete'){
+    const srv=state?.radius?.servers?.find((s:any)=>s.id===id);
+    const nameHtml=srv?` <b>${esc(srv.label)}</b> (<code>${esc(srv.address)}:${srv.port}</code>)`:' this authentication server';
+    form('Delete authentication server',`<p>Delete${nameHtml}? Active sessions are kept; new requests will use remaining servers.</p>`,async (_f,commit)=>{await commit(`/radius/servers/${encodeURIComponent(id)}`,'DELETE',{});},'Delete');
+    return;
+  }
+  if(action==='radius-template-delete'){
+    const tpl=labTemplates()[id];
+    form('Delete supplicant template',`<p>Delete supplicant template${tpl?` <b>${esc(tpl.label)}</b>`:''}? Existing endpoint supplicant copies are kept.</p>`,async (_f,commit)=>{await commit(`/radius/templates/${encodeURIComponent(id)}`,'DELETE',{});},'Delete');
+    return;
+  }
+  const m=labMaterials()[id];
+  const title=m?(m.kind==='ca'?'Delete CA certificate':(isPendingCsr(m)?'Delete pending CSR':'Delete client certificate')):'Delete certificate';
+  const refs=radiusMaterialReferences(id);
+  const kindLabel=(k:MaterialReference['kind'])=>k==='endpoint'?'Endpoint':k==='template'?'Template':'CA';
+  const body=refs.length
+    ?`<div class="ref-warning"><strong>In use by</strong><ul class="ref-list">${refs.map((r,i)=>`<li class="ref-item"><span class="ref-item-main"><span class="ref-kind">${kindLabel(r.kind)}</span><b>${esc(r.label)}</b>${r.detail?`<code>${esc(r.detail)}</code>`:''}<span class="ref-role">· ${esc(r.roles.join(', '))}</span></span>${r.onEdit?`<button type="button" class="text-button ref-jump" data-ref-idx="${i}">Edit</button>`:''}</li>`).join('')}</ul><small>Reassign or remove these references before deleting${m?` "${esc(m.label)}"`:''}.</small></div>`
+    :`<p>Delete ${m?`<b>${esc(m.label)}</b>`:'this certificate'}?${m&&isPendingCsr(m)?' Its stored private key and CSR will be removed.':''}</p>`;
+  form(title,body,async (_f,commit)=>{await commit(`/radius/materials/${encodeURIComponent(id)}`,'DELETE',{});},'Delete');
+  if(refs.length){
+    const submitBtn=dialog.querySelector<HTMLButtonElement>('button[type=submit]');
+    if(submitBtn)submitBtn.disabled=true;
+    dialog.querySelectorAll<HTMLButtonElement>('[data-ref-idx]').forEach(btn=>{
+      const ref=refs[Number(btn.dataset.refIdx)];
+      if(ref?.onEdit)btn.addEventListener('click',()=>{ref.onEdit!();});
+    });
+  }
 }
 function confirmReboot(){
   const cur=state!;

@@ -41,6 +41,7 @@ from .csr import certificate_summary, parse_ca_certificate_bundle
 LDAP_STARTTLS_OID = "1.3.6.1.4.1.1466.20037"
 LDAP_PAGED_RESULTS_OID = "1.2.840.113556.1.4.319"
 CLIENT_AUTH_EKU_OID = "1.3.6.1.5.5.7.3.2"
+KB5014754_SID_URI_PREFIX = "tag:microsoft.com,2022-09-14:sid:"
 
 # [MS-CRTD] bitmasks
 CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT = 0x00000001
@@ -48,6 +49,7 @@ CT_FLAG_PEND_ALL_REQUESTS = 0x00000002
 
 # LDAP result codes (RFC 4511 §4.1.9)
 LDAP_SUCCESS = 0
+LDAP_SIZE_LIMIT_EXCEEDED = 4
 LDAP_SASL_BIND_IN_PROGRESS = 14
 LDAP_NO_SUCH_OBJECT = 32
 LDAP_INVALID_CREDENTIALS = 49
@@ -93,6 +95,40 @@ class DiscoveredEnterpriseCa:
     dns_hostname: str | None
     templates: list[str]
     has_ca_certificate: bool
+
+
+@dataclass(frozen=True)
+class AdSubjectLookupResult:
+    distinguished_name: str
+    object_kind: Literal["user", "computer"]
+    cn: str | None = None
+    sam_account_name: str | None = None
+    user_principal_name: str | None = None
+    dns_hostname: str | None = None
+    mail: str | None = None
+    object_sid: str | None = None
+
+
+def decode_windows_sid(raw: bytes | bytearray | None) -> str | None:
+    """Decode a binary Windows Security Identifier ([MS-DTYP] §2.4.2.2) into 'S-1-5-...' form."""
+    if not raw or len(raw) < 8:
+        return None
+    revision = raw[0]
+    sub_auth_count = raw[1]
+    if revision != 1 or sub_auth_count > 15:
+        return None
+    if len(raw) != 8 + 4 * sub_auth_count:
+        return None
+    authority = int.from_bytes(raw[2:8], "big")
+    if sub_auth_count == 0:
+        return f"S-{revision}-{authority}"
+    subs = struct.unpack_from(f"<{sub_auth_count}I", raw, 8)
+    return f"S-{revision}-{authority}-" + "-".join(str(s) for s in subs)
+
+
+def format_kb5014754_sid_uri(sid: str) -> str:
+    """Format a Windows SID string as Microsoft's KB5014754 strong-mapping URI SAN."""
+    return f"{KB5014754_SID_URI_PREFIX}{sid.strip()}"
 
 
 @dataclass(frozen=True)
@@ -165,17 +201,59 @@ def encode_unbind_request(message_id: int) -> bytes:
     return _encode_ldap_message(message_id, _ber_wrap(0x42, b""))  # [APPLICATION 2] NULL
 
 
+def escape_ldap_filter_value(value: str) -> str:
+    """Escape a string for RFC 4515 LDAP search filter assertion values."""
+    out: list[str] = []
+    for ch in value:
+        if ch == "\\":
+            out.append("\\5c")
+        elif ch == "*":
+            out.append("\\2a")
+        elif ch == "(":
+            out.append("\\28")
+        elif ch == ")":
+            out.append("\\29")
+        elif ch == "\x00":
+            out.append("\\00")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def encode_filter_present(attr: str) -> bytes:
     """Encode RFC 4511 Filter::present [7] IMPLICIT AttributeDescription."""
     return ber_encoder.encode(_ctx_octets(7, attr.encode("ascii")))
 
 
 def encode_filter_equality(attr: str, value: str) -> bytes:
-    """Encode RFC 4511 Filter::equalityMatch [3] IMPLICIT AttributeValueAssertion."""
+    """Encode RFC 4511 Filter::equalityMatch [3] IMPLICIT AttributeValueAssertion.
+
+    Because RFC 4511 BER transmits the assertion value directly as an OCTET STRING,
+    special filter characters (*, (, ), \\, NUL) are matched literally without string injection.
+    """
     inner = ber_encoder.encode(univ.OctetString(attr.encode("ascii"))) + ber_encoder.encode(
         univ.OctetString(value.encode("utf-8"))
     )
     return _ber_wrap(0xA3, inner)
+
+
+def encode_filter_and(filters: list[bytes]) -> bytes:
+    """Encode RFC 4511 Filter::and [0] IMPLICIT SET OF Filter."""
+    if not filters:
+        raise ValueError("AND filter requires at least one subfilter")
+    return _ber_wrap(0xA0, b"".join(filters))
+
+
+def encode_filter_or(filters: list[bytes]) -> bytes:
+    """Encode RFC 4511 Filter::or [1] IMPLICIT SET OF Filter."""
+    if not filters:
+        raise ValueError("OR filter requires at least one subfilter")
+    return _ber_wrap(0xA1, b"".join(filters))
+
+
+def encode_filter_not(inner: bytes) -> bytes:
+    """Encode RFC 4511 Filter::not [2] Filter (explicit tag wrapping a CHOICE)."""
+    return _ber_wrap(0xA2, inner)
 
 
 def encode_paged_results_control(page_size: int, cookie: bytes = b"") -> bytes:
@@ -329,7 +407,10 @@ def _parse_search_entry(op: BerElement) -> tuple[str, dict[str, list[bytes]]]:
         parts = _parse_ber_children(attr_seq.value)
         if len(parts) < 2:
             continue
-        name = parts[0].value.decode("utf-8", errors="replace").lower()
+        raw_name = parts[0].value.decode("utf-8", errors="replace").lower()
+        # Strip LDAP attribute options (e.g. ";binary", ";range=0-1499") so callers
+        # always find values under the canonical lowercase attribute name.
+        name = raw_name.split(";", 1)[0]
         vals = [v.value for v in _parse_ber_children(parts[1].value)]
         attrs.setdefault(name, []).extend(vals)
     return dn, attrs
@@ -345,7 +426,7 @@ def _extract_paged_cookie(controls: list[BerElement]) -> bytes:
             continue
         # Control value is the last OCTET STRING element.
         val_elem = parts[-1]
-        if len(parts) >= 2 and val_elem.tag_class == 0 and val_elem.tag_num == 4:
+        if len(parts) >= 2 and val_elem.tag_class == 0 and val_elem.tag_num == 4 and val_elem.value:
             inner_seq, _ = _parse_ber_tlv(val_elem.value, 0)
             inner_parts = _parse_ber_children(inner_seq.value)
             if len(inner_parts) >= 2:
@@ -670,6 +751,7 @@ class _LdapClient:
         filter_ber: bytes,
         attributes: list[str],
         paged: bool = False,
+        size_limit: int = 0,
         allow_not_found: bool = False,
     ) -> list[tuple[str, dict[str, list[bytes]]]]:
         results: list[tuple[str, dict[str, list[bytes]]]] = []
@@ -685,6 +767,7 @@ class _LdapClient:
                     filter_ber=filter_ber,
                     attributes=attributes,
                     time_limit=max(3, int(self._config.timeout_seconds)),
+                    size_limit=size_limit,
                     controls_ber=ctrl,
                 )
             )
@@ -698,6 +781,8 @@ class _LdapClient:
                 elif op.tag_class == 1 and op.tag_num == 5:  # SearchResultDone
                     rc, _, diag, _ = _parse_ldap_result(op)
                     if rc == LDAP_NO_SUCH_OBJECT and allow_not_found:
+                        return results
+                    if rc == LDAP_SIZE_LIMIT_EXCEEDED and size_limit > 0:
                         return results
                     if rc == LDAP_INSUFFICIENT_ACCESS_RIGHTS:
                         raise AdcsLdapError(
@@ -743,14 +828,14 @@ def _first_str(attrs: dict[str, list[bytes]], name: str) -> str | None:
     vals = attrs.get(name.lower())
     if not vals:
         return None
-    text = vals[0].decode("utf-8", errors="replace").strip()
+    text = vals[0].decode("utf-8", errors="replace").strip(" \t\r\n\x00")
     return text or None
 
 
 def _all_strs(attrs: dict[str, list[bytes]], name: str) -> list[str]:
     out: list[str] = []
     for raw in attrs.get(name.lower(), ()):
-        text = raw.decode("utf-8", errors="replace").strip()
+        text = raw.decode("utf-8", errors="replace").strip(" \t\r\n\x00")
         if text:
             out.append(text)
     return out
@@ -882,7 +967,13 @@ def _select_enrollment_service(
         return indexed[0][1], discovered
 
     # Multiple Enterprise CAs and target host did not match dNSHostName (e.g. IP address):
-    # select first entry so discovery still reports all discovered_cas for user selection.
+    # prefer an issuing CA with published templates (and a CA cert) over stale/empty entries.
+    for item, attrs in indexed:
+        if item.templates and item.has_ca_certificate:
+            return attrs, discovered
+    for item, attrs in indexed:
+        if item.templates:
+            return attrs, discovered
     return indexed[0][1], discovered
 
 
@@ -977,6 +1068,7 @@ def discover_adcs_via_ldap_sync(
                 "msPKI-Certificate-Name-Flag",
                 "msPKI-Enrollment-Flag",
                 "pKIExtendedKeyUsage",
+                "msPKI-Certificate-Application-Policy",
             ],
             paged=True,
             allow_not_found=True,
@@ -989,12 +1081,15 @@ def discover_adcs_via_ldap_sync(
             if not cn:
                 continue
             cn_lower = cn.lower()
-            if published_lookup and cn_lower not in published_lookup:
+            display_name = _first_str(attrs, "displayName") or cn
+            display_lower = display_name.lower()
+            if published_lookup and cn_lower not in published_lookup and display_lower not in published_lookup:
                 continue
             if cn_lower in seen_tpls:
                 continue
             seen_tpls.add(cn_lower)
-            display_name = _first_str(attrs, "displayName") or cn
+            if display_lower in published_lookup:
+                seen_tpls.add(display_lower)
             schema_raw = _first_str(attrs, "msPKI-Template-Schema-Version")
             try:
                 schema_version = int(schema_raw) if schema_raw is not None else 1
@@ -1002,7 +1097,7 @@ def discover_adcs_via_ldap_sync(
                 schema_version = None
             name_flags = _parse_int32_flags(_first_str(attrs, "msPKI-Certificate-Name-Flag"))
             enroll_flags = _parse_int32_flags(_first_str(attrs, "msPKI-Enrollment-Flag"))
-            ekus = _all_strs(attrs, "pKIExtendedKeyUsage")
+            ekus = _all_strs(attrs, "pKIExtendedKeyUsage") + _all_strs(attrs, "msPKI-Certificate-Application-Policy")
             enrollee_supplies = (
                 bool(name_flags & CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT)
                 if name_flags is not None
@@ -1075,5 +1170,322 @@ def discover_adcs_via_ldap_sync(
         if _is_tls_exception(exc):
             raise AdcsLdapError(_format_tls_error(exc), code="tls_error") from None
         raise AdcsLdapError(f"AD LDAP network error: {exc.strerror or exc}", code="connection_error") from None
+    finally:
+        client.close()
+
+
+def _dedupe_ci(values: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
+def _build_subject_candidates(
+    *,
+    common_name: str,
+    upn: str | None,
+    dns_names: tuple[str, ...] | list[str],
+    email: str | None,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    cn = (common_name or "").strip()
+    upn_clean = (upn or "").strip()
+    email_clean = (email or "").strip()
+
+    # User candidates
+    user_upns: list[str] = []
+    user_sams: list[str] = []
+    user_cns: list[str] = []
+    user_mails: list[str] = []
+
+    if upn_clean and not upn_clean.split("@", 1)[0].endswith("$"):
+        user_upns.append(upn_clean)
+        prefix = upn_clean.split("@", 1)[0].strip()
+        if prefix:
+            user_sams.append(prefix)
+            user_cns.append(prefix)
+    if email_clean:
+        user_mails.append(email_clean)
+    if cn:
+        if "\\" in cn:
+            _, acct = cn.split("\\", 1)
+            acct = acct.strip()
+            if acct and not acct.endswith("$"):
+                user_sams.append(acct)
+                user_cns.append(acct)
+        elif "@" in cn:
+            prefix = cn.split("@", 1)[0].strip()
+            if prefix and not prefix.endswith("$"):
+                user_upns.append(cn)
+                user_sams.append(prefix)
+                user_cns.append(prefix)
+        elif not cn.lower().startswith("host/"):
+            user_cns.append(cn)
+            if not cn.endswith("$"):
+                user_sams.append(cn)
+
+    # Computer candidates
+    comp_dns: list[str] = []
+    comp_shorts: list[str] = []
+
+    def _add_host_token(raw: str) -> None:
+        tok = raw.strip()
+        if not tok:
+            return
+        if tok.lower().startswith("host/"):
+            tok = tok[5:].strip()
+        if "\\" in tok:
+            tok = tok.split("\\", 1)[1].strip()
+        if "@" in tok:
+            left = tok.split("@", 1)[0].strip()
+            if left.endswith("$"):
+                tok = left[:-1].strip()
+            else:
+                return
+        tok = tok.rstrip(".")
+        if not tok:
+            return
+        if "." in tok:
+            comp_dns.append(tok)
+            short = tok.split(".", 1)[0].rstrip("$").strip()
+            if short:
+                comp_shorts.append(short)
+        else:
+            short = tok.rstrip("$").strip()
+            if short:
+                comp_shorts.append(short)
+
+    for d in dns_names or ():
+        _add_host_token(d)
+    if cn:
+        _add_host_token(cn)
+    if upn_clean and upn_clean.split("@", 1)[0].endswith("$"):
+        _add_host_token(upn_clean)
+
+    user_cands = {
+        "upn": _dedupe_ci(user_upns),
+        "sam": _dedupe_ci(user_sams),
+        "cn": _dedupe_ci(user_cns),
+        "mail": _dedupe_ci(user_mails),
+    }
+    comp_cands = {
+        "dns": _dedupe_ci(comp_dns),
+        "short": _dedupe_ci(comp_shorts),
+    }
+    return user_cands, comp_cands
+
+
+def _select_unambiguous_subject(
+    entries: list[tuple[str, dict[str, list[bytes]]]],
+    *,
+    object_kind: Literal["user", "computer"],
+    cands: dict[str, list[str]],
+) -> AdSubjectLookupResult | None:
+    if not entries:
+        return None
+    tiered: list[tuple[int, AdSubjectLookupResult]] = []
+    seen_dns: set[str] = set()
+
+    if object_kind == "user":
+        upn_set = {v.lower() for v in cands["upn"]}
+        sam_set = {v.lower() for v in cands["sam"]}
+        cn_set = {v.lower() for v in cands["cn"]}
+        mail_set = {v.lower() for v in cands["mail"]}
+    else:
+        dns_set = {v.lower() for v in cands["dns"]}
+        sam_set = {f"{v.lower()}$" for v in cands["short"]}
+        cn_set = {v.lower() for v in cands["short"]}
+
+    for entry_dn, attrs in entries:
+        dn = _first_str(attrs, "distinguishedName") or entry_dn.strip()
+        if not dn:
+            continue
+        try:
+            parsed = x509.Name.from_rfc4514_string(dn)
+            if not parsed.rdns:
+                continue
+            canonical_dn = parsed.rfc4514_string()
+        except ValueError:
+            continue
+        dn_key = canonical_dn.lower()
+        if dn_key in seen_dns:
+            continue
+        seen_dns.add(dn_key)
+
+        cn = _first_str(attrs, "cn")
+        sam = _first_str(attrs, "sAMAccountName")
+        upn = _first_str(attrs, "userPrincipalName")
+        dns_host = _first_str(attrs, "dNSHostName")
+        mail = _first_str(attrs, "mail")
+        raw_sids = attrs.get("objectsid")
+        object_sid = decode_windows_sid(raw_sids[0]) if raw_sids else None
+
+        tier: int | None = None
+        if object_kind == "user":
+            if upn and upn.lower() in upn_set:
+                tier = 0
+            elif sam and sam.lower() in sam_set:
+                tier = 1
+            elif cn and cn.lower() in cn_set:
+                tier = 2
+            elif mail and mail.lower() in mail_set:
+                tier = 3
+        else:
+            if dns_host and dns_host.rstrip(".").lower() in dns_set:
+                tier = 0
+            elif sam and sam.lower() in sam_set:
+                tier = 1
+            elif cn and cn.lower() in cn_set:
+                tier = 2
+
+        if tier is None:
+            continue
+        tiered.append((
+            tier,
+            AdSubjectLookupResult(
+                distinguished_name=canonical_dn,
+                object_kind=object_kind,
+                cn=cn,
+                sam_account_name=sam,
+                user_principal_name=upn,
+                dns_hostname=dns_host,
+                mail=mail,
+                object_sid=object_sid,
+            ),
+        ))
+
+    if not tiered:
+        return None
+    best_tier = min(t for t, _ in tiered)
+    best = [res for t, res in tiered if t == best_tier]
+    if len(best) != 1:
+        return None
+    return best[0]
+
+
+def lookup_ad_subject_dn_sync(
+    config: AdcsLdapConfig,
+    *,
+    common_name: str,
+    upn: str | None = None,
+    dns_names: tuple[str, ...] | list[str] = (),
+    email: str | None = None,
+    prefer_kind: Literal["auto", "user", "computer"] = "auto",
+) -> AdSubjectLookupResult | None:
+    """Resolve an unambiguous Active Directory Distinguished Name for a user or computer CSR identity."""
+    user_cands, comp_cands = _build_subject_candidates(
+        common_name=common_name,
+        upn=upn,
+        dns_names=dns_names,
+        email=email,
+    )
+    has_user_cands = any(user_cands.values())
+    has_comp_cands = any(comp_cands.values())
+    if not has_user_cands and not has_comp_cands:
+        return None
+
+    if prefer_kind == "user":
+        order: list[Literal["user", "computer"]] = ["user"]
+    elif prefer_kind == "computer":
+        order = ["computer"]
+    else:
+        cn_clean = (common_name or "").strip()
+        upn_clean = (upn or "").strip()
+        looks_computer = (
+            bool(dns_names)
+            or cn_clean.lower().startswith("host/")
+            or cn_clean.endswith("$")
+            or (bool(upn_clean) and upn_clean.split("@", 1)[0].endswith("$"))
+        )
+        looks_user = bool(upn_clean) and not upn_clean.split("@", 1)[0].endswith("$") and not dns_names
+        if looks_computer and not looks_user:
+            order = ["computer", "user"]
+        else:
+            order = ["user", "computer"]
+
+    client = _LdapClient(config)
+    try:
+        client.connect_and_bind()
+        root_entries = client.search(
+            base_dn="",
+            scope=0,
+            filter_ber=encode_filter_present("objectClass"),
+            attributes=["defaultNamingContext"],
+        )
+        root_attrs = root_entries[0][1] if root_entries else {}
+        default_dn = _first_str(root_attrs, "defaultNamingContext")
+        if not default_dn:
+            return None
+
+        attrs = [
+            "distinguishedName",
+            "cn",
+            "sAMAccountName",
+            "userPrincipalName",
+            "dNSHostName",
+            "mail",
+            "objectSid",
+            "objectClass",
+        ]
+
+        for kind in order:
+            if kind == "user":
+                or_terms: list[bytes] = []
+                for v in user_cands["sam"]:
+                    or_terms.append(encode_filter_equality("sAMAccountName", v))
+                for v in user_cands["upn"]:
+                    or_terms.append(encode_filter_equality("userPrincipalName", v))
+                for v in user_cands["cn"]:
+                    or_terms.append(encode_filter_equality("cn", v))
+                for v in user_cands["mail"]:
+                    or_terms.append(encode_filter_equality("mail", v))
+                if not or_terms:
+                    continue
+                filt = encode_filter_and([
+                    encode_filter_equality("objectClass", "user"),
+                    encode_filter_not(encode_filter_equality("objectClass", "computer")),
+                    encode_filter_or(or_terms) if len(or_terms) > 1 else or_terms[0],
+                ])
+                entries = client.search(
+                    base_dn=default_dn,
+                    scope=2,
+                    filter_ber=filt,
+                    attributes=attrs,
+                    size_limit=5,
+                    allow_not_found=True,
+                )
+                if entries:
+                    return _select_unambiguous_subject(entries, object_kind="user", cands=user_cands)
+            else:
+                or_terms = []
+                for v in comp_cands["dns"]:
+                    or_terms.append(encode_filter_equality("dNSHostName", v))
+                for v in comp_cands["short"]:
+                    or_terms.append(encode_filter_equality("sAMAccountName", f"{v}$"))
+                    or_terms.append(encode_filter_equality("cn", v))
+                if not or_terms:
+                    continue
+                filt = encode_filter_and([
+                    encode_filter_equality("objectClass", "computer"),
+                    encode_filter_or(or_terms) if len(or_terms) > 1 else or_terms[0],
+                ])
+                entries = client.search(
+                    base_dn=default_dn,
+                    scope=2,
+                    filter_ber=filt,
+                    attributes=attrs,
+                    size_limit=5,
+                    allow_not_found=True,
+                )
+                if entries:
+                    return _select_unambiguous_subject(entries, object_kind="computer", cands=comp_cands)
+        return None
     finally:
         client.close()

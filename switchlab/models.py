@@ -504,6 +504,8 @@ class DynamicOptions(Record):
     enabled: bool = False
     host: str = "127.0.0.1"
     port: int = Field(default=3799, ge=1, le=65535)
+    require_event_timestamp: bool = False
+    require_message_authenticator: bool = False
 
     @field_validator("host")
     @classmethod
@@ -827,6 +829,51 @@ class SnmpSettings(Record):
         return str(ipaddress.ip_address(value))
 
 
+def check_material_dependents(
+    materials: dict[str, RadiusMaterial],
+    templates: dict[str, SupplicantTemplate],
+    endpoints: dict[str, Endpoint],
+    material_id: str,
+    certificate_authorities: dict[str, CertificateAuthority] | None = None,
+    *,
+    material_label: str | None = None,
+) -> None:
+    current = materials.get(material_id)
+    refs: list[str] = []
+    for ep in endpoints.values():
+        for src in ep.sources:
+            if src.supplicant is None:
+                continue
+            roles: list[str] = []
+            if src.supplicant.trust_id == material_id and (current is None or current.kind != "ca"):
+                roles.append("Trust CA")
+            if src.supplicant.client_identity_id == material_id and (current is None or current.kind != "client"):
+                roles.append("Client cert")
+            if roles:
+                refs.append(f'endpoint "{ep.name}" ({src.mac}, {", ".join(roles)})')
+    for tpl in templates.values():
+        roles = []
+        if tpl.profile.trust_id == material_id and (current is None or current.kind != "ca"):
+            roles.append("Trust CA")
+        if tpl.profile.client_identity_id == material_id and (current is None or current.kind != "client"):
+            roles.append("Client cert")
+        if roles:
+            refs.append(f'supplicant template "{tpl.label}" ({", ".join(roles)})')
+    if certificate_authorities:
+        for ca in certificate_authorities.values():
+            if ca.tls_verify == "trust_bundle" and ca.tls_trust_id == material_id and (current is None or current.kind != "ca"):
+                refs.append(f'certificate authority "{ca.label}" (TLS trust)')
+    if not refs:
+        return
+    preview = "; ".join(refs[:5])
+    if len(refs) > 5:
+        preview += f"; and {len(refs) - 5} more"
+    subject = f'"{material_label}"' if material_label else "this certificate"
+    if current is None:
+        configuration_error(f"Cannot delete {subject}: still in use by {preview}")
+    configuration_error(f"Cannot change {subject}: still in use by {preview}")
+
+
 class Configuration(Record):
     schema_version: Literal[5] = 5
     radius: RadiusSettings = Field(default_factory=RadiusSettings)
@@ -1045,15 +1092,17 @@ class Configuration(Record):
             if trust is None or trust.kind != "ca":
                 configuration_error("Select an existing CA trust bundle for TLS verification")
 
-    def check_material_dependents(self, ident):
+    def check_material_dependents(self, ident, *, material_label: str | None = None):
         # Deletion/kind conversion can invalidate unchanged, even inactive,
         # templates, copied profiles, and CA TLS trust bundles. No certificate needs reparsing here.
-        for profile in self.supplicant_profiles():
-            if ident in (profile.trust_id, profile.client_identity_id):
-                self.check_profile(profile)
-        for ca in self.radius.certificate_authorities.values():
-            if ca.tls_trust_id == ident:
-                self.check_ca(ca)
+        check_material_dependents(
+            self.radius.materials,
+            self.radius.templates,
+            self.endpoints,
+            ident,
+            self.radius.certificate_authorities,
+            material_label=material_label,
+        )
 
     def check_policy(self, policy):
         if policy.polling.enabled and policy.polling.view_id not in self.views:
@@ -1169,6 +1218,8 @@ def copy_radius_settings(src_cfg: Configuration, dst_cfg: Configuration) -> Radi
         "enabled": src_r.dynamic_authorization.enabled,
         "host": dst_r.dynamic_authorization.host,
         "port": dst_r.dynamic_authorization.port,
+        "require_event_timestamp": src_r.dynamic_authorization.require_event_timestamp,
+        "require_message_authenticator": src_r.dynamic_authorization.require_message_authenticator,
         "senders": [sender.model_dump() for sender in src_r.dynamic_authorization.senders],
     })
     return RadiusSettings(

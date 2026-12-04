@@ -675,3 +675,77 @@ async def test_pending_csr_and_missing_cert_eap_tls_live_failure_and_promotion()
     assert outcome3["accepted"] is True
     assert len(seen_cert) == 1
     assert len(engine.snapshot()["authentication_sessions"]) == 1
+
+
+def test_csr_subject_dn_rdn_order_uri_sans_and_override_warning():
+    from cryptography.x509.oid import NameOID
+    from switchlab.csr import adcs_subject_override_warning, generate_csr, validate_csr_parameters
+
+    # Full AD Distinguished Name with duplicate DC & CN RDNs preserves root-to-leaf X.509 order.
+    params = validate_csr_parameters(
+        common_name="testuser",
+        subject_dn="CN=testuser,CN=Users,DC=corp,DC=example",
+        upn="testuser@corp.example",
+        uri_sans=["tag:microsoft.com,2022-09-14:sid:S-1-5-21-1000-2000-3000-1104"],
+        key_type="ec256",
+    )
+    gen = generate_csr(params)
+    csr = x509.load_pem_x509_csr(gen.csr_pem.encode("utf-8"))
+    assert csr.is_signature_valid
+    assert gen.subject == "CN=testuser,CN=Users,DC=corp,DC=example"
+    # Verify root-to-leaf RDN sequence (/DC=example/DC=corp/CN=Users/CN=testuser)
+    rdn_pairs = [(attr.oid, attr.value) for rdn in csr.subject.rdns for attr in rdn]
+    assert rdn_pairs == [
+        (NameOID.DOMAIN_COMPONENT, "example"),
+        (NameOID.DOMAIN_COMPONENT, "corp"),
+        (NameOID.COMMON_NAME, "Users"),
+        (NameOID.COMMON_NAME, "testuser"),
+    ]
+    san = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    uris = san.get_values_for_type(x509.UniformResourceIdentifier)
+    assert uris == ["tag:microsoft.com,2022-09-14:sid:S-1-5-21-1000-2000-3000-1104"]
+
+    # Signing the CSR with its exact full AD Subject DN produces ZERO false subject_warning.
+    root_key, root_cert = _make_ca("Corp Root CA")
+    signed_exact = _sign_csr(gen.csr_pem, root_key, root_cert)
+    assert adcs_subject_override_warning(
+        issued_cert=signed_exact,
+        csr_pem=gen.csr_pem,
+        requested_subject=gen.subject,
+    ) is None
+
+    # Issuing a different leaf CN (e.g. service account) under CN=Users still flags the override!
+    now = datetime.datetime.now(datetime.timezone.utc)
+    wrong_subject_cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name.from_rfc4514_string("CN=enroll-svc,CN=Users,DC=corp,DC=example"))
+        .issuer_name(root_cert.subject)
+        .public_key(csr.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(hours=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .sign(root_key, hashes.SHA256())
+    )
+    warn = adcs_subject_override_warning(
+        issued_cert=wrong_subject_cert,
+        csr_pem=gen.csr_pem,
+        requested_subject=gen.subject,
+    )
+    assert warn is not None
+    assert "CN=enroll-svc" in warn and "CN=testuser" in warn
+
+    # Explicit one-shot override enrollment suppresses the Build-from-AD override warning.
+    assert adcs_subject_override_warning(
+        issued_cert=wrong_subject_cert,
+        csr_pem=gen.csr_pem,
+        requested_subject=gen.subject,
+        enrolling_as_override=True,
+    ) is None
+
+    # Invalid RFC 4514 subject_dn and URI SANs are cleanly rejected.
+    with pytest.raises(ValueError, match="RFC 4514"):
+        validate_csr_parameters(common_name="testuser", subject_dn="not-a-valid-dn")
+    with pytest.raises(ValueError, match="control characters"):
+        validate_csr_parameters(common_name="testuser", subject_dn="CN=bad\nline,DC=corp")
+    with pytest.raises(ValueError, match="Invalid URI SAN"):
+        validate_csr_parameters(common_name="testuser", uri_sans=["not a uri"])

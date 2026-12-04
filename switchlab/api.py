@@ -9,6 +9,7 @@ import sys
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +22,7 @@ from cryptography.fernet import Fernet
 from pydantic import Field, ValidationError, create_model, model_validator
 
 from .engine import CommandError
+from .adcs_ldap import format_kb5014754_sid_uri, lookup_ad_subject_dn_sync
 from .adcs_rpc import (
     AdcsRpcConfig,
     AdcsRpcError,
@@ -217,14 +219,16 @@ class CertificateAuthorityTest(Record):
 
 class RadiusMaterialCsrCreate(Revision):
     label: str = Field(min_length=1, max_length=80)
-    common_name: str = Field(min_length=1, max_length=64)
+    common_name: str = Field(default="", max_length=64)
     key_type: Literal["rsa2048", "rsa3072", "ec256"] = "rsa2048"
     dns_names: list[str] | str | None = None
+    uri_sans: list[str] | str | None = None
     upn: str | None = Field(default=None, max_length=256)
     email: str | None = Field(default=None, max_length=254)
     organization: str | None = Field(default=None, max_length=64)
     organizational_unit: str | None = Field(default=None, max_length=64)
     country: str | None = Field(default=None, max_length=2)
+    subject_dn: str | None = Field(default=None, max_length=512)
     endpoint_id: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
@@ -236,19 +240,23 @@ class RadiusMaterialCsrCreate(Revision):
             common_name=self.common_name,
             key_type=self.key_type,
             dns_names=self.dns_names,
+            uri_sans=self.uri_sans,
             upn=self.upn,
             email=self.email,
             organization=self.organization,
             organizational_unit=self.organizational_unit,
             country=self.country,
+            subject_dn=self.subject_dn,
         )
         self.common_name = params.common_name
         self.dns_names = list(params.dns_names)
+        self.uri_sans = list(params.uri_sans)
         self.upn = params.upn
         self.email = params.email
         self.organization = params.organization
         self.organizational_unit = params.organizational_unit
         self.country = params.country
+        self.subject_dn = params.subject_dn
         if self.endpoint_id is not None:
             cleaned = self.endpoint_id.strip()
             self.endpoint_id = cleaned or None
@@ -268,10 +276,23 @@ class RadiusMaterialCompleteCsr(Revision):
         return self
 
 
+def _clean_override_username(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("Username cannot contain control characters")
+    return cleaned
+
+
 class RadiusMaterialEnrollCreate(RadiusMaterialCsrCreate):
     ca_id: str = Field(min_length=1, max_length=128)
     template: str | None = Field(default=None, max_length=128)
+    username: str | None = Field(default=None, max_length=255, repr=False)
     password: str | None = Field(default=None, max_length=1024, repr=False)
+    auto_ad_subject_dn: bool = True
 
     @model_validator(mode="after")
     def valid_enroll_create(self):
@@ -279,6 +300,7 @@ class RadiusMaterialEnrollCreate(RadiusMaterialCsrCreate):
         if not self.ca_id:
             raise ValueError("Select a certificate authority")
         self.template = normalize_template_name(self.template)
+        self.username = _clean_override_username(self.username)
         if self.password == "":
             self.password = None
         return self
@@ -287,6 +309,7 @@ class RadiusMaterialEnrollCreate(RadiusMaterialCsrCreate):
 class RadiusMaterialEnrollExisting(Revision):
     ca_id: str = Field(min_length=1, max_length=128)
     template: str | None = Field(default=None, max_length=128)
+    username: str | None = Field(default=None, max_length=255, repr=False)
     password: str | None = Field(default=None, max_length=1024, repr=False)
 
     @model_validator(mode="after")
@@ -295,6 +318,7 @@ class RadiusMaterialEnrollExisting(Revision):
         if not self.ca_id:
             raise ValueError("Select a certificate authority")
         self.template = normalize_template_name(self.template)
+        self.username = _clean_override_username(self.username)
         if self.password == "":
             self.password = None
         return self
@@ -302,12 +326,14 @@ class RadiusMaterialEnrollExisting(Revision):
 
 class RadiusMaterialCheckEnrollment(Revision):
     ca_id: str | None = Field(default=None, max_length=128)
+    username: str | None = Field(default=None, max_length=255, repr=False)
     password: str | None = Field(default=None, max_length=1024, repr=False)
 
     @model_validator(mode="after")
     def valid_check_enrollment(self):
         if self.ca_id is not None:
             self.ca_id = self.ca_id.strip() or None
+        self.username = _clean_override_username(self.username)
         if self.password == "":
             self.password = None
         return self
@@ -699,9 +725,23 @@ def create_app(store=None, configuration=None):
         topology: Topology,
         *,
         ca: CertificateAuthority,
+        override_username: str | None = None,
         override_password: str | None = None,
     ) -> CertSrvConfig | AdcsRpcConfig:
-        password = override_password if override_password else ca.password
+        clean_override_user = (override_username or "").strip() or None
+        is_different_account = (
+            clean_override_user is not None
+            and clean_override_user.lower() != ca.username.strip().lower()
+        )
+        # Security invariant: never pair the CA profile's saved service-account password
+        # with a different username.
+        if is_different_account and not override_password:
+            raise HTTPException(
+                422,
+                "Password is required when enrolling as a different AD account",
+            )
+        username = clean_override_user if clean_override_user else ca.username
+        password = override_password if override_password else (None if is_different_account else ca.password)
         if not password:
             raise HTTPException(
                 422,
@@ -718,7 +758,7 @@ def create_app(store=None, configuration=None):
             return AdcsRpcConfig(
                 host=host,
                 port=port,
-                username=ca.username,
+                username=username,
                 password=password,
                 ca_name=ca.ca_name,
                 ldap_host=ca.ldap_host,
@@ -731,7 +771,7 @@ def create_app(store=None, configuration=None):
         return CertSrvConfig(
             url=ca.url,
             auth_mode=ca.auth_mode,
-            username=ca.username,
+            username=username,
             password=password,
             tls_verify=ca.tls_verify,
             tls_trust_pem=trust_pem,
@@ -872,11 +912,13 @@ def create_app(store=None, configuration=None):
             common_name=body.common_name,
             key_type=body.key_type,
             dns_names=body.dns_names,
+            uri_sans=body.uri_sans,
             upn=body.upn,
             email=body.email,
             organization=body.organization,
             organizational_unit=body.organizational_unit,
             country=body.country,
+            subject_dn=body.subject_dn,
         )
         generated = await asyncio.to_thread(generate_csr, params)
         payload = {
@@ -906,11 +948,13 @@ def create_app(store=None, configuration=None):
             common_name=body.common_name,
             key_type=body.key_type,
             dns_names=body.dns_names,
+            uri_sans=body.uri_sans,
             upn=body.upn,
             email=body.email,
             organization=body.organization,
             organizational_unit=body.organizational_unit,
             country=body.country,
+            subject_dn=body.subject_dn,
         )
         async with topology.io_lock:
             enforce(request, ACTION_PERMISSIONS["radius-material-enroll-csr"])
@@ -920,8 +964,48 @@ def create_app(store=None, configuration=None):
                 raise HTTPException(404, "Certificate authority not found")
             if len(topology.materials) >= LAB_MATERIAL_LIMIT:
                 raise HTTPException(422, f"At most {LAB_MATERIAL_LIMIT} RADIUS materials")
-            runtime_cfg = _resolve_ca_runtime_config(topology, ca=ca, override_password=body.password)
+            enrolling_as_override = bool(
+                body.username and body.username.strip().lower() != ca.username.strip().lower()
+            )
+            runtime_cfg = _resolve_ca_runtime_config(
+                topology,
+                ca=ca,
+                override_username=body.username,
+                override_password=body.password,
+            )
             effective_template = body.template or ca.default_template
+
+        if (
+            isinstance(runtime_cfg, AdcsRpcConfig)
+            and not params.subject_dn
+            and body.auto_ad_subject_dn
+            and not enrolling_as_override
+        ):
+            try:
+                ad_subject = await asyncio.to_thread(
+                    lookup_ad_subject_dn_sync,
+                    runtime_cfg.effective_ldap_config(),
+                    common_name=params.common_name,
+                    upn=params.upn,
+                    dns_names=params.dns_names,
+                    email=params.email,
+                )
+            except Exception:
+                ad_subject = None
+            if ad_subject is not None:
+                next_uris = list(params.uri_sans)
+                if ad_subject.object_sid:
+                    sid_uri = format_kb5014754_sid_uri(ad_subject.object_sid)
+                    if sid_uri not in next_uris:
+                        next_uris.append(sid_uri)
+                try:
+                    params = replace(
+                        params,
+                        subject_dn=ad_subject.distinguished_name,
+                        uri_sans=tuple(next_uris),
+                    )
+                except ValueError:
+                    pass
 
         generated = await asyncio.to_thread(generate_csr, params)
         key_spki = private_key_spki(generated.private_key_pem)
@@ -952,6 +1036,7 @@ def create_app(store=None, configuration=None):
             "key_type": generated.key_type,
             "endpoint_id": body.endpoint_id,
             "request_id": outcome.request_id,
+            "enrolling_as_override": enrolling_as_override,
         }
         if outcome.status == "issued":
             payload["certificate"] = outcome.certificate_pem
@@ -986,7 +1071,15 @@ def create_app(store=None, configuration=None):
             ca = topology.certificate_authorities.get(body.ca_id)
             if ca is None:
                 raise HTTPException(404, "Certificate authority not found")
-            runtime_cfg = _resolve_ca_runtime_config(topology, ca=ca, override_password=body.password)
+            enrolling_as_override = bool(
+                body.username and body.username.strip().lower() != ca.username.strip().lower()
+            )
+            runtime_cfg = _resolve_ca_runtime_config(
+                topology,
+                ca=ca,
+                override_username=body.username,
+                override_password=body.password,
+            )
             effective_template = body.template or ca.default_template
             csr_pem = mat.csr
             try:
@@ -1016,6 +1109,7 @@ def create_app(store=None, configuration=None):
             "id": id,
             "outcome": outcome.status,
             "request_id": outcome.request_id,
+            "enrolling_as_override": enrolling_as_override,
         }
         if outcome.status == "issued":
             payload["certificate"] = outcome.certificate_pem
@@ -1055,7 +1149,15 @@ def create_app(store=None, configuration=None):
             ca = topology.certificate_authorities.get(ca_id)
             if ca is None:
                 raise HTTPException(404, "Certificate authority not found")
-            runtime_cfg = _resolve_ca_runtime_config(topology, ca=ca, override_password=body.password)
+            enrolling_as_override = bool(
+                body.username and body.username.strip().lower() != ca.username.strip().lower()
+            )
+            runtime_cfg = _resolve_ca_runtime_config(
+                topology,
+                ca=ca,
+                override_username=body.username,
+                override_password=body.password,
+            )
             req_id = mat.enrollment_request_id
             try:
                 key_spki = private_key_spki(mat.private_key, mat.key_password)
@@ -1096,6 +1198,7 @@ def create_app(store=None, configuration=None):
                     "id": id,
                     "certificate": outcome.certificate_pem,
                     "request_id": req_id,
+                    "enrolling_as_override": enrolling_as_override,
                 },
                 body.expected_revision,
                 request.headers.get("idempotency-key"),
