@@ -1168,6 +1168,26 @@ const path = require('node:path');
   await page.getByRole('button',{name:'Cancel',exact:true}).click();
   await page.locator('dialog[open]').waitFor({state:'hidden'});
   await page.locator('nav button[data-id=radius]').click();
+  // Verify method switching clears stale "Leave blank to keep saved" and enforces required password,
+  // and TEAP inline CSR seeds from machine_identity rather than outer identity.
+  await radiusCard.locator('.setting-row').filter({hasText:'Browser TTLS PAP'}).getByRole('button',{name:'Edit',exact:true}).click();
+  assert.equal(await page.locator('dialog [name=password]').getAttribute('placeholder'),'Leave blank to keep saved');
+  assert.equal(await page.locator('dialog [name=password]').getAttribute('required'),null);
+  await page.locator('dialog [name=method]').selectOption('peap');
+  assert.equal(await page.locator('dialog [name=password]').getAttribute('placeholder'),null);
+  assert.notEqual(await page.locator('dialog [name=password]').getAttribute('required'),null);
+  await page.locator('dialog [name=method]').selectOption('ttls');
+  assert.equal(await page.locator('dialog [name=password]').getAttribute('placeholder'),'Leave blank to keep saved');
+  await page.getByRole('button',{name:'Cancel',exact:true}).click();
+  await page.locator('dialog[open]').waitFor({state:'hidden'});
+  await radiusCard.locator('.setting-row').filter({hasText:'Browser TEAP Chained'}).getByRole('button',{name:'Edit',exact:true}).click();
+  await page.locator('dialog button.csr-inline-generate[data-csr-field="machine_client_identity_id"]').click();
+  assert.equal(await page.locator('dialog [name=common_name]').inputValue(),'workstation-01.corp.example');
+  assert.equal(await page.locator('dialog [name=dns_names]').inputValue(),'workstation-01.corp.example');
+  await page.locator('dialog button.cancel').click();
+  await page.locator('dialog [name=teap_mode]').waitFor();
+  await page.getByRole('button',{name:'Cancel',exact:true}).click();
+  await page.locator('dialog[open]').waitFor({state:'hidden'});
   for(const tplLabel of ['Browser TTLS PAP','Browser TEAP Chained']){
     await radiusCard.locator('.setting-row').filter({hasText:tplLabel}).getByRole('button',{name:'Edit',exact:true}).click();
     await page.locator('dialog').getByRole('button',{name:'Delete',exact:true}).click();

@@ -1281,6 +1281,20 @@ function materialSuggestedIdentity(id?:string|null):string{
   if(!mat)return '';
   return String(mat.suggested_identity||extractCnFromSubject(mat.csr_subject)||'').trim();
 }
+function escapeRegExp(s:string){return s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
+function isEndpointFallbackIdentity(val:string,eid?:string):boolean{
+  const cur=val.trim();
+  if(!cur||!eid)return false;
+  const ep=labEndpoints()[eid];
+  if(!ep)return false;
+  const name=ep.name.trim();
+  if(!name)return false;
+  const lower=cur.toLowerCase();
+  if(lower===name.toLowerCase()||lower===`host/${name.toLowerCase()}`)return true;
+  const stem=dnsSafeStem(name);
+  if(stem&&new RegExp(`^host/${escapeRegExp(stem)}(?:\\.[^/\\s@]+)?$`,'i').test(cur))return true;
+  return false;
+}
 function defaultTlsIdentityForEndpoint(eid?:string){
   if(!eid)return '';
   const ep=labEndpoints()[eid];
@@ -1570,7 +1584,7 @@ function returnToDialog(target:CsrReturnTarget,selectedClientCertId?:string){
     const identityKey=isTeap?(certField==='machine_client_identity_id'?'machine_identity':'username'):'identity';
     const currentId=String(target.draft?.[identityKey]??'').trim();
     const prevCertId=target.draft?.[certField];
-    const wasAuto=!!target.autoIdentity||!currentId||(!!eid&&currentId===defaultTlsIdentityForEndpoint(eid))||(!!prevCertId&&currentId===materialSuggestedIdentity(prevCertId));
+    const wasAuto=!!target.autoIdentity||!currentId||(!!eid&&(currentId===defaultTlsIdentityForEndpoint(eid)||isEndpointFallbackIdentity(currentId,eid)))||(!!prevCertId&&currentId===materialSuggestedIdentity(prevCertId));
     if(suggested&&wasAuto)certPatch[identityKey]=suggested;
   }
   const nextDraft={...target.draft,...certPatch};
@@ -2477,11 +2491,27 @@ function generateCsrDialog(endpointId?:string,returnTo?:CsrReturnTarget){
   const allEps=labEndpoints();
   let currentEp=endpointId?allEps[endpointId]:undefined;
   const epList=values(allEps);
-  const endpointSeed=(ep?:Endpoint)=>ep?.sources.find(s=>s.supplicant?.identity?.trim())?.supplicant?.identity?.trim()||ep?.name?.trim()||'';
-  const initialRawSeed=String(returnTo?.draft?.identity??'').trim()||endpointSeed(currentEp);
+  const endpointSeed=(ep?:Endpoint)=>{
+    if(!ep)return '';
+    for(const s of ep.sources){
+      const sup=s.supplicant;
+      if(!sup)continue;
+      if(sup.method==='tls'&&sup.identity?.trim())return sup.identity.trim();
+      if(sup.method==='teap'&&sup.machine_identity?.trim())return sup.machine_identity.trim();
+    }
+    return ep.name?.trim()||'';
+  };
+  const isTeapReturn=returnTo?.draft?.method==='teap';
+  const isTeapMachineSlot=isTeapReturn&&returnTo?.certField==='machine_client_identity_id';
+  const isTeapUserSlot=isTeapReturn&&!isTeapMachineSlot;
+  const initialRawSeed=isTeapMachineSlot
+    ?(String(returnTo?.draft?.machine_identity??'').trim()||endpointSeed(currentEp))
+    :(isTeapUserSlot
+      ?String(returnTo?.draft?.username??'').trim()
+      :(String(returnTo?.draft?.identity??'').trim()||endpointSeed(currentEp)));
   const initialParsed=parseCsrSeed(initialRawSeed);
   let currentStem=initialParsed.stem;
-  const initialProfile:CsrProfileKind=initialParsed.profile;
+  const initialProfile:CsrProfileKind=(isTeapUserSlot&&!/^host\//i.test(initialRawSeed)&&(!initialRawSeed||!initialRawSeed.includes('.')))?'user':initialParsed.profile;
   const computeFields=(profile:CsrProfileKind,stem:string,domain:string,ep?:Endpoint)=>{
     const cleanDomain=domain.trim().replace(/^\.+|\.+$/g,'');
     const cleanStem=stem.trim().replace(/^host\//i,'');
@@ -3051,11 +3081,11 @@ function supplicantFields(profile:any,method:string,endpointId?:string){
     return `<div class="form-grid">${select('Client certificate','client_identity_id',buildClientOptions(profile?.client_identity_id))}${input('EAP identity','identity',profile?.identity??'','text','required')}${trustSelect}${serverNameInput}</div>${supplicantCsrBar(endpointId,'client_identity_id','Client CSR')}${noCaHint}`;
   }
   if(method==='peap'){
-    return `<div class="form-grid">${input('Outer identity','identity',profile?.identity??'','text','required')}${trustSelect}${serverNameInput}${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'')}</div>${noCaHint}`;
+    return `<div class="form-grid">${input('Outer identity','identity',profile?.identity??'','text','required')}${trustSelect}${serverNameInput}${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'required')}</div>${noCaHint}`;
   }
   if(method==='ttls'){
     const inner=profile?.inner_method??'pap';
-    return `<div class="form-grid">${input('Outer identity','identity',profile?.identity??'','text','required')}${trustSelect}${serverNameInput}${select('Inner method','inner_method',opt('pap','PAP',inner==='pap')+opt('mschapv2','MSCHAPv2',inner==='mschapv2')+opt('eap-mschapv2','EAP-MSCHAPv2',inner==='eap-mschapv2'))}${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'')}</div>${noCaHint}`;
+    return `<div class="form-grid">${input('Outer identity','identity',profile?.identity??'','text','required')}${trustSelect}${serverNameInput}${select('Inner method','inner_method',opt('pap','PAP',inner==='pap')+opt('mschapv2','MSCHAPv2',inner==='mschapv2')+opt('eap-mschapv2','EAP-MSCHAPv2',inner==='eap-mschapv2'))}${input('Inner username','username',profile?.username??'','text','required')}${input('Password','password',profile?.password??'','password',profile?.has_password?'placeholder="Leave blank to keep saved"':'required')}</div>${noCaHint}`;
   }
   // EAP-TEAP (RFC 7170): single User, single Machine, or Chained Machine + User.
   const teapMode=teapModeFromProfile(profile);
@@ -3110,10 +3140,17 @@ function supplicantTypeOptions(selected:string,includeNone=false){
     + opt('ttls','EAP-TTLS',selected==='ttls')
     + opt('teap','EAP-TEAP',selected==='teap');
 }
-function wireProfileFields(profile:any,endpointId?:string,captureReturn?:(certField?:'client_identity_id'|'machine_client_identity_id',autoIdentity?:boolean)=>CsrReturnTarget){
+function wireProfileFields(profile:any,endpointId?:string,captureReturn?:(certField?:'client_identity_id'|'machine_client_identity_id',autoIdentity?:boolean)=>CsrReturnTarget,savedProfile:any=profile){
   const method=dialog.querySelector<HTMLSelectElement>('[name=method]')!;
   const slot=dialog.querySelector<HTMLElement>('#profile-fields')!;
-  let draft={...profile,password:'',machine_password:''};
+  let savedMethod=savedProfile?.method??'none';
+  let savedHasPw=!!savedProfile?.has_password;
+  let savedHasMachPw=!!savedProfile?.has_machine_password;
+  const withSavedSecrets=(p:any,activeMethod:string)=>{
+    const keep=activeMethod===savedMethod;
+    return {...p,has_password:keep&&savedHasPw,has_machine_password:keep&&savedHasMachPw};
+  };
+  let draft=withSavedSecrets({...profile,password:'',machine_password:''},method.value);
   const autoIdentities=new Set<string>();
   const registerAuto=(val:string)=>{const t=val.trim();if(t)autoIdentities.add(t);};
   if(endpointId)registerAuto(defaultTlsIdentityForEndpoint(endpointId));
@@ -3123,16 +3160,14 @@ function wireProfileFields(profile:any,endpointId?:string,captureReturn?:(certFi
     const cur=currentVal.trim();
     if(!cur)return true;
     if(autoIdentities.has(cur))return true;
-    if(endpointId&&cur===defaultTlsIdentityForEndpoint(endpointId))return true;
+    if(endpointId&&(cur===defaultTlsIdentityForEndpoint(endpointId)||isEndpointFallbackIdentity(cur,endpointId)))return true;
     if(prevCertId&&cur===materialSuggestedIdentity(prevCertId))return true;
     return false;
   };
   const captureCurrent=()=>{
     const f=dialog.querySelector('form')!;
     const current=data(f);
-    const keepHasPw=draft.has_password;
-    const keepHasMachPw=draft.has_machine_password;
-    draft={...draft,...current,has_password:keepHasPw,has_machine_password:keepHasMachPw,teap_compat_freeradius:!!current.teap_compat_freeradius};
+    draft=withSavedSecrets({...draft,...current,teap_compat_freeradius:!!current.teap_compat_freeradius},method.value);
   };
   const suggestEndpointDefaults=()=>{
     if(!endpointId)return;
@@ -3195,7 +3230,7 @@ function wireProfileFields(profile:any,endpointId?:string,captureReturn?:(certFi
         captureCurrent();
         if(method.value==='teap'){
           suggestEndpointDefaults();
-          slot.innerHTML=supplicantFields(draft,method.value,endpointId);
+          slot.innerHTML=supplicantFields(withSavedSecrets(draft,method.value),method.value,endpointId);
           wireSlotControls();
         }
       });
@@ -3212,12 +3247,15 @@ function wireProfileFields(profile:any,endpointId?:string,captureReturn?:(certFi
       if(!['tls','mschapv2'].includes(String(draft.machine_method??'')))draft.machine_method='tls';
     }
     suggestEndpointDefaults();
-    slot.innerHTML=supplicantFields(draft,method.value,endpointId);
+    slot.innerHTML=supplicantFields(withSavedSecrets(draft,method.value),method.value,endpointId);
     wireSlotControls();
   });
   wireSlotControls();
   return (nextProfile?:any)=>{
-    draft={...nextProfile,password:'',machine_password:''};
+    savedMethod=nextProfile?.method??'none';
+    savedHasPw=!!nextProfile?.has_password;
+    savedHasMachPw=!!nextProfile?.has_machine_password;
+    draft=withSavedSecrets({...nextProfile,password:'',machine_password:''},savedMethod);
     registerAuto(materialSuggestedIdentity(nextProfile?.client_identity_id));
     registerAuto(materialSuggestedIdentity(nextProfile?.machine_client_identity_id));
     wireSlotControls();
@@ -3225,27 +3263,33 @@ function wireProfileFields(profile:any,endpointId?:string,captureReturn?:(certFi
 }
 function editRadiusTemplate(id?:string,restored?:{label:string;profile:any}){
   const t=id?labTemplates()[id]:undefined;
-  const p=restored?.profile??t?.profile;
+  const savedProfile=t?.profile;
+  const rawProfile=restored?.profile??savedProfile;
   const initialLabel=restored?.label??t?.label??'';
-  const initialMethod=p?.method??'tls';
+  const initialMethod=rawProfile?.method??'tls';
+  const keepSavedSecrets=!!savedProfile&&initialMethod===savedProfile.method;
+  const p=rawProfile?{...rawProfile,has_password:keepSavedSecrets&&!!savedProfile?.has_password,has_machine_password:keepSavedSecrets&&!!savedProfile?.has_machine_password}:undefined;
   form(t?'Edit supplicant template':'Add supplicant template',`${input('Template label','label',initialLabel,'text','required maxlength="80"')}${select('Supplicant type','method',supplicantTypeOptions(initialMethod,false))}<div id="profile-fields">${supplicantFields(p,initialMethod)}</div>`,async (f,commit)=>{await commit('/radius/templates','POST',{...(id?{id}:{}),label:data(f).label,profile:profileData(f)});},'Save changes',labRevision(),dismissForm,id?{label:'Delete',onClick:()=>openDeleteRadiusRecord('radius-template-delete',id)}:undefined);
   wireProfileFields(p,undefined,(certField,autoIdentity)=>{
     const f=dialog.querySelector('form')!;
     const d=data(f);
     return {kind:'template',tid:id,label:String(d.label??''),draft:{...profileData(f),teap_mode:d.teap_mode},certField,autoIdentity};
-  });
+  },savedProfile);
 }
 function editSupplicant(eid:string,sid?:string,restored?:{profile:any;templateId:string;restart:boolean}){
   const e=labEndpoints()[eid],s=e?.sources.find(s=>s.id===sid)??e?.sources[0];
   if(!e||!s){toast('Add a source to this endpoint first.',true);return;}
-  const profile=restored?.profile??s.supplicant;
-  const initialMethod=profile?.method??'none';
+  const savedProfile=restored?.templateId?labTemplates()[restored.templateId]?.profile:s.supplicant;
+  const rawProfile=restored?.profile??savedProfile;
+  const initialMethod=rawProfile?.method??'none';
+  const keepSavedSecrets=!!savedProfile&&initialMethod===savedProfile.method;
+  const profile=rawProfile?{...rawProfile,has_password:keepSavedSecrets&&!!savedProfile?.has_password,has_machine_password:keepSavedSecrets&&!!savedProfile?.has_machine_password}:null;
   form('Supplicant profiles · '+esc(s.mac),`${select('Traffic source','source_id',e.sources.map(s2=>opt(s2.id,s2.mac,s2.id===s.id)).join(''))}${select('Copy from template','template_id',opt('','Keep/edit this copy',!restored?.templateId)+values<any>(labTemplates()).map(t=>opt(t.id,`${t.label} · revision ${t.revision}`,t.id===restored?.templateId)).join(''))}${select('Supplicant type','method',supplicantTypeOptions(initialMethod,true))}<div id="profile-fields">${supplicantFields(profile,initialMethod,eid)}</div>${check('Restart authentication after saving','restart',restored?.restart??false)}<p class="hint">Restart re-runs auth without bouncing link carrier.</p>`,async (f,commit)=>{const d=data(f);const body:any={source_id:s.id,restart:!!d.restart,profile:d.method==='none'?null:profileData(f)};if(d.template_id&&d.method!=='none')body.template_id=d.template_id;await commit(`/endpoints/${encodeURIComponent(eid)}/supplicant`,'POST',body);},'Save changes',labRevision());
   const resetProfileControls=wireProfileFields(profile,eid,(certField,autoIdentity)=>{
     const f=dialog.querySelector('form')!;
     const d=data(f);
     return {kind:'supplicant',eid,sid:s.id!,templateId:String(d.template_id??''),restart:!!d.restart,draft:{...profileData(f),teap_mode:d.teap_mode},certField,autoIdentity};
-  });
+  },savedProfile);
   dialog.querySelector<HTMLSelectElement>('[name=source_id]')!.addEventListener('change',e2=>{const id=(e2.target as HTMLSelectElement).value;dialog.close();editSupplicant(eid,id);});
   dialog.querySelector<HTMLSelectElement>('[name=template_id]')!.addEventListener('change',e2=>{const id=(e2.target as HTMLSelectElement).value;const selected=id?labTemplates()[id].profile:s.supplicant;dialog.querySelector<HTMLSelectElement>('[name=method]')!.value=selected?.method??'none';dialog.querySelector('#profile-fields')!.innerHTML=supplicantFields(selected,selected?.method??'none',eid);resetProfileControls(selected);});
 }
