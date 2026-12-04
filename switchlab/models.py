@@ -162,15 +162,21 @@ class PortAuthentication(Record):
 
 
 class SupplicantProfile(Record):
-    method: Literal["tls", "peap"]
+    method: Literal["tls", "peap", "ttls", "teap"]
     identity: str = Field(min_length=1, max_length=1024)
     username: str = Field(default="", max_length=1024)
     password: str | None = Field(default=None, max_length=1024, repr=False)
     trust_id: str
     client_identity_id: str | None = None
     server_name: str | None = Field(default=None, max_length=253)
+    inner_method: Literal["pap", "mschapv2", "eap-mschapv2", "tls"] | None = None
+    machine_method: Literal["tls", "mschapv2"] | None = None
+    machine_identity: str = Field(default="", max_length=1024)
+    machine_client_identity_id: str | None = None
+    machine_password: str | None = Field(default=None, max_length=1024, repr=False)
+    teap_compat_freeradius: bool = False
 
-    @field_validator("identity", "username", "password")
+    @field_validator("identity", "username", "password", "machine_identity", "machine_password")
     @classmethod
     def utf8_credentials(cls, value):
         if value is not None:
@@ -201,8 +207,40 @@ class SupplicantProfile(Record):
     def credentials(self):
         if self.client_identity_id == "":
             self.client_identity_id = None
-        if self.method == "peap" and (not self.username or not self.password):
-            raise ValueError("PEAP requires an inner username and password")
+        if self.machine_client_identity_id == "":
+            self.machine_client_identity_id = None
+        if self.method != "teap":
+            self.teap_compat_freeradius = False
+        if self.method == "peap":
+            if self.inner_method is not None or self.machine_method is not None:
+                raise ValueError("PEAP does not accept custom inner or machine method options")
+            if not self.username or not self.password:
+                raise ValueError("PEAP requires an inner username and password")
+        elif self.method == "tls":
+            if self.inner_method is not None or self.machine_method is not None:
+                raise ValueError("EAP-TLS does not accept inner or machine method options")
+        elif self.method == "ttls":
+            if self.inner_method is None:
+                self.inner_method = "pap"
+            if self.inner_method not in ("pap", "mschapv2", "eap-mschapv2"):
+                raise ValueError("EAP-TTLS inner method must be PAP, MSCHAPv2, or EAP-MSCHAPv2")
+            if self.machine_method is not None:
+                raise ValueError("EAP-TTLS does not support TEAP machine authentication")
+            if not self.username or not self.password:
+                raise ValueError("EAP-TTLS requires an inner username and password")
+        elif self.method == "teap":
+            if self.inner_method is not None and self.inner_method not in ("tls", "mschapv2"):
+                raise ValueError("EAP-TEAP inner method must be EAP-TLS or EAP-MSCHAPv2")
+            if self.machine_method is not None and self.machine_method not in ("tls", "mschapv2"):
+                raise ValueError("EAP-TEAP machine method must be EAP-TLS or EAP-MSCHAPv2")
+            if self.inner_method is None and self.machine_method is None:
+                raise ValueError("EAP-TEAP requires a user inner method, a machine inner method, or both")
+            if self.inner_method == "mschapv2" and (not self.username or not self.password):
+                raise ValueError("EAP-TEAP with inner EAP-MSCHAPv2 requires an inner username and password")
+            if self.machine_method is not None and not self.machine_identity:
+                raise ValueError("EAP-TEAP machine authentication requires a machine identity")
+            if self.machine_method == "mschapv2" and not self.machine_password:
+                raise ValueError("EAP-TEAP machine EAP-MSCHAPv2 requires a machine password")
         return self
 
 
@@ -849,6 +887,8 @@ def check_material_dependents(
                 roles.append("Trust CA")
             if src.supplicant.client_identity_id == material_id and (current is None or current.kind != "client"):
                 roles.append("Client cert")
+            if src.supplicant.machine_client_identity_id == material_id and (current is None or current.kind != "client"):
+                roles.append("Machine cert")
             if roles:
                 refs.append(f'endpoint "{ep.name}" ({src.mac}, {", ".join(roles)})')
     for tpl in templates.values():
@@ -857,6 +897,8 @@ def check_material_dependents(
             roles.append("Trust CA")
         if tpl.profile.client_identity_id == material_id and (current is None or current.kind != "client"):
             roles.append("Client cert")
+        if tpl.profile.machine_client_identity_id == material_id and (current is None or current.kind != "client"):
+            roles.append("Machine cert")
         if roles:
             refs.append(f'supplicant template "{tpl.label}" ({", ".join(roles)})')
     if certificate_authorities:
@@ -1084,6 +1126,10 @@ class Configuration(Record):
         if profile.client_identity_id is not None:
             identity = self.radius.materials.get(profile.client_identity_id)
             if identity is None or identity.kind != "client":
+                configuration_error("Select an existing client certificate or CSR")
+        if profile.machine_client_identity_id is not None:
+            machine_identity = self.radius.materials.get(profile.machine_client_identity_id)
+            if machine_identity is None or machine_identity.kind != "client":
                 configuration_error("Select an existing client certificate or CSR")
 
     def check_ca(self, ca):

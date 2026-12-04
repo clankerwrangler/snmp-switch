@@ -634,20 +634,29 @@ class Engine:
     def _redact_endpoint(e):
         for src in e["sources"]:
             if src["supplicant"] is not None:
-                src["supplicant"]["has_password"] = bool(src["supplicant"].pop("password"))
+                src["supplicant"]["has_password"] = bool(src["supplicant"].pop("password", None))
+                src["supplicant"]["has_machine_password"] = bool(src["supplicant"].pop("machine_password", None))
         return e
 
     @staticmethod
     def _redact_material(material):
+        cert_pem = material.get("certificate")
+        csr_pem = material.get("csr")
         for name in ("certificate", "private_key", "key_password"):
             material["has_" + name] = bool(material.pop(name))
-        material["has_csr"] = bool(material.get("csr"))
+        material["has_csr"] = bool(csr_pem)
         material["status"] = "pending_csr" if (material["kind"] == "client" and not material["has_certificate"] and material["has_csr"]) else "ready"
+        if material["kind"] == "client":
+            from .csr import suggested_eap_identity
+            material["suggested_identity"] = suggested_eap_identity(cert_pem, csr_pem)
+        else:
+            material["suggested_identity"] = None
         return material
 
     @staticmethod
     def _redact_template(template):
-        template["profile"]["has_password"] = bool(template["profile"].pop("password"))
+        template["profile"]["has_password"] = bool(template["profile"].pop("password", None))
+        template["profile"]["has_machine_password"] = bool(template["profile"].pop("machine_password", None))
         return template
 
     @staticmethod

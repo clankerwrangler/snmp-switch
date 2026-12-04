@@ -1,7 +1,9 @@
 # RADIUS access, accounting, and dynamic authorization
 
 Switch Lab is a RADIUS/UDP NAS client, not a policy server. It uses real MAB,
-EAP-TLS, and PEAP-MSCHAPv2 exchanges to authorize simulated ingress activity.
+EAP-TLS, PEAP-MSCHAPv2, EAP-TTLS (PAP, MSCHAPv2, EAP-MSCHAPv2), and EAP-TEAP
+(single User/Machine or chained Machine + User inner EAP-TLS / EAP-MSCHAPv2)
+exchanges to authorize simulated ingress activity.
 It does not forward Ethernet frames, transmit EAPOL on host interfaces, or use
 RADIUS for web-administrator login. Link state remains independent of access.
 
@@ -25,7 +27,11 @@ RADIUS for web-administrator login. Link state remains independent of access.
    create a supplicant template or edit an endpoint's **Supplicant profiles** directly.
    **Expected server DNS name** is optional (leave blank to validate only against the
    selected CA trust bundle, or set an explicit DNS name for server-name matching).
-   PEAP additionally requires an inner username and password.
+   PEAP and EAP-TTLS additionally require an inner username and password (EAP-TTLS
+   supports PAP, MSCHAPv2, and EAP-MSCHAPv2). EAP-TEAP (RFC 7170) supports single
+   User, single Machine, or chained Machine + User inner authentication using
+   EAP-TLS client certificates and/or EAP-MSCHAPv2 credentials, with optional
+   FreeRADIUS 3.2.x compound-MAC compatibility for chained exchanges.
 3. In **Switch overview**, select the port and **Configure port**. Choose
    **Auto (authentication required)**, the method, and host mode. Existing and new ports
    default to force-authorized; adding a server does not change their access.

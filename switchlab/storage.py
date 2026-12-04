@@ -139,6 +139,18 @@ def compose_configuration(lab, startup, *, legacy=False):
     if isinstance(raw.get("radius"), dict) and isinstance(raw["radius"].get("dynamic_authorization"), dict):
         raw["radius"]["dynamic_authorization"].setdefault("require_event_timestamp", False)
         raw["radius"]["dynamic_authorization"].setdefault("require_message_authenticator", False)
+    def _default_supplicant(profile):
+        if isinstance(profile, dict):
+            profile.setdefault("inner_method", None)
+            profile.setdefault("machine_method", None)
+            profile.setdefault("machine_identity", "")
+            profile.setdefault("machine_client_identity_id", None)
+            profile.setdefault("machine_password", None)
+            profile.setdefault("teap_compat_freeradius", False)
+    if isinstance(raw.get("radius"), dict) and isinstance(raw["radius"].get("templates"), dict):
+        for tpl in raw["radius"]["templates"].values():
+            if isinstance(tpl, dict):
+                _default_supplicant(tpl.get("profile"))
     if isinstance(raw.get("vlans"), dict):
         for vlan in raw["vlans"].values():
             if isinstance(vlan, dict):
@@ -150,6 +162,7 @@ def compose_configuration(lab, startup, *, legacy=False):
                     if isinstance(src, dict):
                         src.setdefault("ip_address", None)
                         src.setdefault("target_ip", None)
+                        _default_supplicant(src.get("supplicant"))
     cfg = Configuration.model_validate(raw)
     _complete_shape(raw, cfg.model_dump(mode="json"))
     return cfg

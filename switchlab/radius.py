@@ -906,17 +906,161 @@ def eap_capability(executable="/usr/local/bin/eapol_test"):
     return dict(result)
 
 
-def client_identity_issue(settings, profile) -> str | None:
-    if profile.method != "tls":
-        return None
-    if not profile.client_identity_id:
-        return "Client certificate not configured"
-    identity = settings.materials.get(profile.client_identity_id)
+def _check_client_material(settings, material_id: str | None, *, prefix: str = "Client certificate") -> str | None:
+    if not material_id:
+        return f"{prefix} not configured"
+    identity = settings.materials.get(material_id)
     if identity is None or identity.kind != "client":
-        return "Client certificate not configured"
+        return f"{prefix} not configured"
     if not identity.certificate or not identity.private_key:
-        return "Client certificate pending CSR"
+        return f"{prefix} pending CSR"
     return None
+
+
+def client_identity_issue(settings, profile) -> str | None:
+    if profile.method == "tls":
+        return _check_client_material(settings, profile.client_identity_id)
+    if profile.method == "teap":
+        if profile.inner_method == "tls":
+            if issue := _check_client_material(settings, profile.client_identity_id):
+                return issue
+        if profile.machine_method == "tls":
+            if issue := _check_client_material(settings, profile.machine_client_identity_id, prefix="Machine client certificate"):
+                return issue
+    return None
+
+
+_TLS12_FLAGS = "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_3=1"
+_TTLS_PHASE2 = {
+    "pap": "auth=PAP",
+    "mschapv2": "auth=MSCHAPV2",
+    "eap-mschapv2": "autheap=MSCHAPV2",
+}
+
+
+def build_eapol_network_config(settings, profile, write) -> str:
+    """Build one wpa_supplicant 2.12 eapol_test network={} block using hex-encoded values."""
+    def text(value: str) -> str:
+        return value.encode("utf-8").hex()
+
+    def write_client_pair(material_id: str, stem: str) -> tuple[str, str, str | None]:
+        identity = settings.materials[material_id]
+        cert_path = write(f"{stem}.pem", identity.certificate.encode())
+        key_path = write(f"{stem}.key", identity.private_key.encode())
+        return str(cert_path), str(key_path), identity.key_password
+
+    trust = settings.materials[profile.trust_id]
+    ca = write("ca.pem", trust.certificate.encode())
+    ca_hex = text(str(ca))
+
+    phase1_parts = [_TLS12_FLAGS]
+    if profile.method == "teap" and profile.teap_compat_freeradius and profile.inner_method and profile.machine_method:
+        phase1_parts.append("teap_compat=freeradius")
+
+    config = [
+        "network={",
+        "key_mgmt=IEEE8021X",
+        "eap=" + profile.method.upper(),
+        "ca_cert=" + ca_hex,
+    ]
+    if profile.server_name:
+        config.append("domain_match=" + text(profile.server_name))
+    config += [
+        f'phase1="{" ".join(phase1_parts)}"',
+        "fragment_size=1024",
+        "eapol_flags=0",
+    ]
+
+    if profile.method == "tls":
+        config.append("identity=" + text(profile.identity))
+        cert_path, key_path, key_pw = write_client_pair(profile.client_identity_id, "client")
+        config += ["client_cert=" + text(cert_path), "private_key=" + text(key_path)]
+        if key_pw:
+            config.append("private_key_passwd=" + text(key_pw))
+    elif profile.method == "peap":
+        config += [
+            "identity=" + text(profile.username),
+            "anonymous_identity=" + text(profile.identity),
+            "password=" + text(profile.password),
+            'phase2="auth=MSCHAPV2"',
+        ]
+    elif profile.method == "ttls":
+        phase2 = _TTLS_PHASE2[profile.inner_method or "pap"]
+        config += [
+            "identity=" + text(profile.username),
+            "anonymous_identity=" + text(profile.identity),
+            "password=" + text(profile.password),
+            f'phase2="{phase2}"',
+        ]
+    elif profile.method == "teap":
+        config.append("anonymous_identity=" + text(profile.identity))
+        inner = profile.inner_method
+        machine = profile.machine_method
+
+        # Machine credentials (TEAP Identity-Type = Machine (2), or Machine-only fallback).
+        machine_pair: tuple[str, str, str | None] | None = None
+        if machine == "tls":
+            machine_pair = write_client_pair(profile.machine_client_identity_id, "machine-client")
+            config += [
+                "machine_identity=" + text(profile.machine_identity),
+                "machine_ca_cert=" + ca_hex,
+                "machine_client_cert=" + text(machine_pair[0]),
+                "machine_private_key=" + text(machine_pair[1]),
+                f'machine_phase2="auth=TLS {_TLS12_FLAGS}"',
+            ]
+            if profile.server_name:
+                config.append("machine_domain_match=" + text(profile.server_name))
+            if machine_pair[2]:
+                config.append("machine_private_key_passwd=" + text(machine_pair[2]))
+        elif machine == "mschapv2":
+            config += [
+                "machine_identity=" + text(profile.machine_identity),
+                "machine_password=" + text(profile.machine_password),
+                'machine_phase2="auth=MSCHAPV2"',
+            ]
+
+        # User/primary credentials (TEAP Identity-Type = User (1), or single-auth fallback).
+        if inner == "tls":
+            cert_path, key_path, key_pw = write_client_pair(profile.client_identity_id, "client")
+            config += [
+                "identity=" + text(profile.username or profile.identity),
+                "ca_cert2=" + ca_hex,
+                "client_cert2=" + text(cert_path),
+                "private_key2=" + text(key_path),
+                f'phase2="auth=TLS {_TLS12_FLAGS}"',
+            ]
+            if profile.server_name:
+                config.append("domain_match2=" + text(profile.server_name))
+            if key_pw:
+                config.append("private_key2_passwd=" + text(key_pw))
+        elif inner == "mschapv2":
+            config += [
+                "identity=" + text(profile.username),
+                "password=" + text(profile.password),
+                'phase2="auth=MSCHAPV2"',
+            ]
+        elif machine == "tls" and machine_pair is not None:
+            # Machine-only TEAP: mirror onto phase2 so ALLOW_ANY servers (no Identity-Type TLV) also work.
+            config += [
+                "identity=" + text(profile.machine_identity),
+                "ca_cert2=" + ca_hex,
+                "client_cert2=" + text(machine_pair[0]),
+                "private_key2=" + text(machine_pair[1]),
+                f'phase2="auth=TLS {_TLS12_FLAGS}"',
+            ]
+            if profile.server_name:
+                config.append("domain_match2=" + text(profile.server_name))
+            if machine_pair[2]:
+                config.append("private_key2_passwd=" + text(machine_pair[2]))
+        elif machine == "mschapv2":
+            config += [
+                "identity=" + text(profile.machine_identity),
+                "password=" + text(profile.machine_password),
+                'phase2="auth=MSCHAPV2"',
+            ]
+
+    config += ["}", ""]
+    return "\n".join(config)
 
 
 async def native_exchange(settings, server, profile, port, address, session_id, *, nas_identity, state=None, on_response=None, on_eap_events=None,
@@ -949,29 +1093,8 @@ async def native_exchange(settings, server, profile, port, address, session_id, 
                 os.chmod(path, 0o600)
                 output.write(value)
             return path
-        def text(value):
-            return value.encode().hex()
-        trust = settings.materials[profile.trust_id]
-        ca = write("ca.pem", trust.certificate.encode())
-        config = ["network={", "key_mgmt=IEEE8021X", "eap=" + profile.method.upper(),
-                  "identity=" + text(profile.username if profile.method == "peap" else profile.identity),
-                  "ca_cert=" + text(str(ca))]
-        if profile.server_name:
-            config.append("domain_match=" + text(profile.server_name))
-        config += ['phase1="tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_3=1"',
-                   "fragment_size=1024", "eapol_flags=0"]
-        if profile.method == "peap":
-            config += ["anonymous_identity=" + text(profile.identity), "password=" + text(profile.password),
-                       'phase2="auth=MSCHAPV2"']
-        else:
-            identity = settings.materials[profile.client_identity_id]
-            certificate = write("client.pem", identity.certificate.encode())
-            key = write("client.key", identity.private_key.encode())
-            config += ["client_cert=" + text(str(certificate)), "private_key=" + text(str(key))]
-            if identity.key_password:
-                config.append("private_key_passwd=" + text(identity.key_password))
-        config += ["}", ""]
-        config_path = write("network.conf", "\n".join(config).encode())
+        config_text = build_eapol_network_config(settings, profile, write)
+        config_path = write("network.conf", config_text.encode())
         secret = server.secret.encode()
         secret_path = write("secret", secret)
         attribute_path = write("attributes", b"".join(str(k).encode() + b":x:" + v.hex().encode() + b"\n" for k,v in attributes))

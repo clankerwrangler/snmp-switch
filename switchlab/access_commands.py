@@ -32,16 +32,47 @@ def merge_supplicant(previous, fields):
         return None
     fields = dict(fields)
     method = fields.get("method", previous.method if previous else None)
-    if fields.get("server_name") == "":
-        fields["server_name"] = None
-    if fields.get("client_identity_id") == "":
-        fields["client_identity_id"] = None
+    for key in ("server_name", "client_identity_id", "machine_client_identity_id", "inner_method", "machine_method"):
+        if fields.get(key) == "":
+            fields[key] = None
     if previous is None or method != previous.method:
-        required = {"identity", "trust_id"} | ({"username", "password"} if method == "peap" else set())
+        if method == "teap":
+            inner = fields.get("inner_method")
+            machine = fields.get("machine_method")
+            required = {"identity", "trust_id"}
+            if inner == "mschapv2":
+                required |= {"username", "password"}
+            if machine == "mschapv2":
+                required |= {"machine_identity", "machine_password"}
+            elif machine == "tls":
+                required |= {"machine_identity"}
+        else:
+            required = {"identity", "trust_id"} | ({"username", "password"} if method in ("peap", "ttls") else set())
         require(required <= fields.keys(), "Select the active identity, trust and credentials for this supplicant type", 422)
-    elif fields.get("password") == "":
-        fields.pop("password")
-    return SupplicantProfile.model_validate({**(previous.model_dump() if previous else {}), **fields})
+        base = {}
+    else:
+        for secret_key in ("password", "machine_password"):
+            if fields.get(secret_key) == "":
+                fields.pop(secret_key)
+        base = previous.model_dump()
+        if method == "teap":
+            next_inner = fields.get("inner_method", base.get("inner_method"))
+            next_machine = fields.get("machine_method", base.get("machine_method"))
+            if next_inner is None:
+                base.update(username="", password=None, client_identity_id=None)
+            elif next_inner == "tls":
+                base["password"] = None
+            elif next_inner == "mschapv2":
+                base["client_identity_id"] = None
+            if next_machine is None:
+                base.update(machine_identity="", machine_client_identity_id=None, machine_password=None, teap_compat_freeradius=False)
+            elif next_machine == "tls":
+                base["machine_password"] = None
+            elif next_machine == "mschapv2":
+                base["machine_client_identity_id"] = None
+            if not (next_inner and next_machine):
+                base["teap_compat_freeradius"] = False
+    return SupplicantProfile.model_validate({**base, **fields})
 
 
 def apply_access(engine, s, action, d):

@@ -262,6 +262,10 @@ def _check_catalog_profile(materials: dict[str, RadiusMaterial], profile) -> Non
         identity = materials.get(profile.client_identity_id)
         if identity is None or identity.kind != "client":
             configuration_error("Select an existing client certificate or CSR")
+    if profile.machine_client_identity_id is not None:
+        machine_identity = materials.get(profile.machine_client_identity_id)
+        if machine_identity is None or machine_identity.kind != "client":
+            configuration_error("Select an existing client certificate or CSR")
 
 
 def _check_catalog_ca(materials: dict[str, RadiusMaterial], ca: CertificateAuthority) -> None:
@@ -1157,7 +1161,7 @@ class Topology:
             materials[record.id] = record
             changed_endpoints = [
                 eid for eid, ep in endpoints.items()
-                if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id) for src in ep.sources)
+                if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id, src.supplicant.machine_client_identity_id) for src in ep.sources)
             ]
             ep_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in endpoints else {}
             event_info = {
@@ -1219,7 +1223,7 @@ class Topology:
                     materials[record.id] = record
                     changed_endpoints = [
                         eid for eid, ep in endpoints.items()
-                        if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id) for src in ep.sources)
+                        if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id, src.supplicant.machine_client_identity_id) for src in ep.sources)
                     ]
                     ep_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in endpoints else {}
                     event_info = {
@@ -1409,7 +1413,7 @@ class Topology:
             materials[record.id] = record
             changed_endpoints = [
                 eid for eid, ep in endpoints.items()
-                if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id) for src in ep.sources)
+                if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id, src.supplicant.machine_client_identity_id) for src in ep.sources)
             ]
             ep_extra = {"endpoint_id": record.endpoint_id} if record.endpoint_id and record.endpoint_id in endpoints else {}
             event_info = {
@@ -1497,7 +1501,7 @@ class Topology:
                 _check_catalog_material_dependents(materials, templates, endpoints, record.id, cas, material_label=previous.label)
             changed_endpoints = [
                 eid for eid, ep in endpoints.items()
-                if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id) for src in ep.sources)
+                if any(src.supplicant and record.id in (src.supplicant.trust_id, src.supplicant.client_identity_id, src.supplicant.machine_client_identity_id) for src in ep.sources)
             ]
             event_info = {
                 "kind": action,

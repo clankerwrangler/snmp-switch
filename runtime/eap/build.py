@@ -62,6 +62,7 @@ for line in linkage.splitlines():
 (output / "runtime-packages.txt").write_text("\n".join(sorted(packages)) + "\n")
 receipt = {"interface": "SLR1", "upstream": manifest["version"], "security_fix": manifest["security_fix"],
     "managed_patch_sha256": manifest["patches"]["0005-switchlab-managed-result.patch"],
+    "config_sha256": manifest["config_sha256"],
     "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
     "source_sha256": manifest["sha256"], "runtime_packages": sorted(packages)}
 (output / "eapol_test.switchlab.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")

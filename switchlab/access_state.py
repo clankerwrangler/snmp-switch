@@ -254,7 +254,8 @@ class AccessState:
         for server in settings["servers"]:
             server.pop("label")
         material_ids = {ref for _, _, src in sources if src["supplicant"] for ref in
-                        (src["supplicant"]["trust_id"], src["supplicant"]["client_identity_id"]) if ref}
+                        (src["supplicant"]["trust_id"], src["supplicant"]["client_identity_id"],
+                         src["supplicant"].get("machine_client_identity_id")) if ref}
         settings["materials"] = {mid: self.cfg.radius.materials[mid].model_dump(mode="json", exclude={"label"})
                                  for mid in material_ids}
         return hashlib.sha256(json.dumps([p.name, p.authentication.model_dump(), sorted(p.forbidden), sources, settings], sort_keys=True).encode()).hexdigest()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import re
 from dataclasses import dataclass
 from typing import Literal
@@ -621,3 +622,51 @@ def adcs_subject_override_warning(
         "This template likely uses 'Build from this Active Directory information' instead of "
         "'Supply in the request' under Subject Name in Certificate Templates (certtmpl.msc)."
     )
+
+
+@functools.lru_cache(maxsize=512)
+def suggested_eap_identity(certificate_pem: str | None, csr_pem: str | None = None) -> str | None:
+    """Derive a default EAP identity from an issued leaf client certificate (or pending CSR).
+
+    Priority:
+      1. Microsoft UPN SAN (1.3.6.1.4.1.311.20.2.3) -> e.g. alice@corp.example
+      2. RFC822 Email SAN -> e.g. alice@corp.example
+      3. DNSName SAN -> host/<dns> (preserving an existing host/ prefix)
+      4. Leaf Subject CN (cns[-1] in root-to-leaf RDN order)
+    """
+    obj = None
+    if certificate_pem:
+        try:
+            obj = x509.load_pem_x509_certificate(certificate_pem.encode("utf-8"))
+        except Exception:
+            obj = None
+    if obj is None and csr_pem:
+        try:
+            obj = x509.load_pem_x509_csr(csr_pem.encode("utf-8"))
+        except Exception:
+            obj = None
+    if obj is None:
+        return None
+    try:
+        san = obj.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        san = None
+    if san is not None:
+        for other in san.get_values_for_type(x509.OtherName):
+            if other.type_id == UPN_OID:
+                try:
+                    upn = der_decode_utf8_string(other.value).strip()
+                    if upn:
+                        return upn
+                except ValueError:
+                    continue
+        for email in san.get_values_for_type(x509.RFC822Name):
+            cleaned = email.strip()
+            if cleaned:
+                return cleaned
+        for dns in san.get_values_for_type(x509.DNSName):
+            cleaned = dns.strip()
+            if cleaned:
+                return cleaned if cleaned.lower().startswith("host/") else f"host/{cleaned}"
+    leaf = _leaf_cn(obj.subject)
+    return leaf or None

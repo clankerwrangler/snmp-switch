@@ -749,3 +749,87 @@ def test_csr_subject_dn_rdn_order_uri_sans_and_override_warning():
         validate_csr_parameters(common_name="testuser", subject_dn="CN=bad\nline,DC=corp")
     with pytest.raises(ValueError, match="Invalid URI SAN"):
         validate_csr_parameters(common_name="testuser", uri_sans=["not a uri"])
+
+
+def test_suggested_eap_identity_priority_and_serialized_metadata(store):
+    from switchlab.csr import (
+        generate_csr,
+        suggested_eap_identity,
+        validate_csr_parameters,
+    )
+
+    root_key, root_cert = _make_ca("Suggested ID Root CA")
+
+    # 1. UPN SAN wins over email, DNS, and CN.
+    gen_upn = generate_csr(validate_csr_parameters(
+        common_name="Alice Smith",
+        upn="alice@corp.example",
+        email="alice.mail@corp.example",
+        dns_names=["ws-01.corp.example"],
+        key_type="ec256",
+    ))
+    assert suggested_eap_identity(None, gen_upn.csr_pem) == "alice@corp.example"
+    signed_upn = _sign_csr(gen_upn.csr_pem, root_key, root_cert)
+    assert suggested_eap_identity(_pem(signed_upn)) == "alice@corp.example"
+
+    # 2. RFC822 Email SAN wins over DNS and CN when UPN is absent.
+    gen_email = generate_csr(validate_csr_parameters(
+        common_name="Bob Jones",
+        email="bob@corp.example",
+        dns_names=["ws-02.corp.example"],
+        key_type="ec256",
+    ))
+    signed_email = _sign_csr(gen_email.csr_pem, root_key, root_cert)
+    assert suggested_eap_identity(_pem(signed_email)) == "bob@corp.example"
+
+    # 3. DNS SAN prefixes host/ (unless already host/-prefixed).
+    gen_dns = generate_csr(validate_csr_parameters(
+        common_name="workstation-03.corp.example",
+        dns_names=["workstation-03.corp.example"],
+        key_type="ec256",
+    ))
+    signed_dns = _sign_csr(gen_dns.csr_pem, root_key, root_cert)
+    assert suggested_eap_identity(_pem(signed_dns)) == "host/workstation-03.corp.example"
+
+    # 4. CN-only multi-CN AD DN falls back to leaf CN (cns[-1]), preserving host/ if present.
+    gen_cn = generate_csr(validate_csr_parameters(
+        common_name="carol",
+        subject_dn="CN=carol,CN=Users,DC=corp,DC=example",
+        key_type="ec256",
+    ))
+    signed_cn = _sign_csr(gen_cn.csr_pem, root_key, root_cert)
+    assert suggested_eap_identity(_pem(signed_cn)) == "carol"
+
+    gen_host_cn = generate_csr(validate_csr_parameters(
+        common_name="host/pc-04.corp.example",
+        key_type="ec256",
+    ))
+    assert suggested_eap_identity(None, gen_host_cn.csr_pem) == "host/pc-04.corp.example"
+
+    # 5. Exposed on /api/v1/state and /api/v1/topology for client materials (None for CA), zero secrets leaked.
+    cfg = initial_configuration(2)
+    cfg.paused = True
+    with TestClient(create_app(store, cfg)) as client:
+        sign_in(client, store)
+        ca_id = change(client, "/radius/materials", {
+            "kind": "ca", "label": "Root CA", "certificate": _pem(root_cert),
+        }).json()["id"]
+        cli_id = change(client, "/radius/materials", {
+            "kind": "client", "label": "Alice Cert",
+            "certificate": _pem(signed_upn), "private_key": gen_upn.private_key_pem,
+        }).json()["id"]
+        csr_id = change(client, "/radius/materials/csr", {
+            "label": "Pending Machine CSR",
+            "common_name": "workstation-05.corp.example",
+            "dns_names": ["workstation-05.corp.example"],
+            "key_type": "ec256",
+        }).json()["id"]
+
+        for endpoint_url in ("/api/v1/state", "/api/v1/topology"):
+            body = client.get(endpoint_url).json()
+            mats = body["radius"]["materials"]
+            assert mats[ca_id]["suggested_identity"] is None
+            assert mats[cli_id]["suggested_identity"] == "alice@corp.example"
+            assert mats[csr_id]["suggested_identity"] == "host/workstation-05.corp.example"
+            assert "PRIVATE KEY" not in json.dumps(body)
+

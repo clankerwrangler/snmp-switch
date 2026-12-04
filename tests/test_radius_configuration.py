@@ -376,3 +376,433 @@ def test_compose_configuration_defaults_additive_dynamic_authorization_flags():
     assert loaded.radius.dynamic_authorization.require_event_timestamp is False
     assert loaded.radius.dynamic_authorization.require_message_authenticator is False
 
+
+@pytest.mark.asyncio
+async def test_stored_db_backward_compatibility_across_all_models(configured, tmp_path):
+    """Frozen historical DB snapshot (a796343 schema) covering every persisted model.
+
+    IMPORTANT: NEVER add newly-introduced model fields to the frozen `lab` or `startup`
+    dicts below! If adding a field to any persisted Pydantic model causes this test to
+    fail with `ValueError: Invalid stored configuration fragment`, add its
+    backward-compatible `.setdefault(...)` in `switchlab/storage.py:compose_configuration()`
+    (and `switchlab/topology.py` `lab_catalog` loading if applicable) instead.
+    """
+    from cryptography.fernet import Fernet
+    from switchlab.storage import Store, compose_configuration
+
+    supplied, _pid, _eid = configured
+    trust = next(m for m in supplied.radius.materials.values() if m.kind == "ca")
+    client_mat = next(m for m in supplied.radius.materials.values() if m.kind == "client")
+
+    port_id = "11111111-1111-4111-8111-111111111111"
+    ep_id = "22222222-2222-4222-8222-222222222222"
+    src_tls_id = "33333333-3333-4333-8333-333333333333"
+    src_peap_id = "44444444-4444-4444-8444-444444444444"
+    ca_mat_id = "55555555-5555-4555-8555-555555555555"
+    cli_mat_id = "66666666-6666-4666-8666-666666666666"
+    tpl_tls_id = "77777777-7777-4777-8777-777777777777"
+    tpl_peap_id = "88888888-8888-4888-8888-888888888888"
+
+    # Frozen literal a796343 `lab_configuration` shape (pre-CoA toggles, pre-TTLS/TEAP).
+    frozen_lab = {
+        "switch": {
+            "id": "97a383ba-2756-4ede-8c8a-6cc12ae83aa6",
+            "port_count": 1,
+            "next_bridge_port": 2,
+            "next_if_index": 102,
+            "base_mac": "02:00:00:00:00:01",
+            "description": "Generic Ethernet switch management simulation",
+            "fdb_limit": 16384,
+            "endpoint_limit": 10000,
+            "source_limit": 40000,
+            "powered_on": True,
+        },
+        "ports": {
+            port_id: {
+                "id": port_id,
+                "if_index": 101,
+                "bridge_port": 1,
+                "name": "Ethernet1",
+                "mode": "direct",
+                "shared_partner": False,
+                "forced_down": False,
+                "speed": 1000000000,
+                "mtu": 1500,
+            },
+        },
+        "radius": {
+            "materials": {
+                ca_mat_id: {
+                    "id": ca_mat_id,
+                    "label": "Frozen Root CA",
+                    "kind": "ca",
+                    "certificate": trust.certificate,
+                    "private_key": None,
+                    "key_password": None,
+                    "csr": None,
+                    "csr_subject": None,
+                    "key_type": None,
+                    "endpoint_id": None,
+                    "enrollment_ca_id": None,
+                    "enrollment_request_id": None,
+                    "enrollment_template": None,
+                    "enrollment_status": None,
+                },
+                cli_mat_id: {
+                    "id": cli_mat_id,
+                    "label": "Frozen Client Cert",
+                    "kind": "client",
+                    "certificate": client_mat.certificate,
+                    "private_key": client_mat.private_key,
+                    "key_password": client_mat.key_password,
+                    "csr": None,
+                    "csr_subject": None,
+                    "key_type": None,
+                    "endpoint_id": None,
+                    "enrollment_ca_id": None,
+                    "enrollment_request_id": None,
+                    "enrollment_template": None,
+                    "enrollment_status": None,
+                },
+            },
+            "templates": {
+                tpl_tls_id: {
+                    "id": tpl_tls_id,
+                    "label": "Frozen TLS Template",
+                    "revision": 1,
+                    "profile": {
+                        "method": "tls",
+                        "identity": "host/ws-01.corp.example",
+                        "username": "",
+                        "password": None,
+                        "trust_id": ca_mat_id,
+                        "client_identity_id": cli_mat_id,
+                        "server_name": "radius.corp.example",
+                    },
+                },
+                tpl_peap_id: {
+                    "id": tpl_peap_id,
+                    "label": "Frozen PEAP Template",
+                    "revision": 1,
+                    "profile": {
+                        "method": "peap",
+                        "identity": "anon@corp.example",
+                        "username": "alice",
+                        "password": "frozen-peap-password",
+                        "trust_id": ca_mat_id,
+                        "client_identity_id": None,
+                        "server_name": None,
+                    },
+                },
+            },
+            "certificate_authorities": {
+                "ca-1": {
+                    "id": "ca-1",
+                    "label": "Frozen Web AD CS",
+                    "kind": "adcs_certsrv",
+                    "url": "https://ca.corp.example/certsrv",
+                    "auth_mode": "ntlm",
+                    "username": "LAB\\svc",
+                    "password": None,
+                    "default_template": None,
+                    "tls_verify": "trust_bundle",
+                    "tls_trust_id": ca_mat_id,
+                    "timeout_seconds": 15.0,
+                    "ca_name": None,
+                    "ldap_host": None,
+                    "ldap_port": None,
+                    "ldap_transport": None,
+                },
+            },
+        },
+        "endpoints": {
+            ep_id: {
+                "id": ep_id,
+                "name": "Frozen Workstation",
+                "active": True,
+                "revision": 1,
+                "metadata": {"role": "fixture"},
+                "sources": [
+                    {
+                        "id": src_tls_id,
+                        "mac": "02:00:00:00:00:44",
+                        "tag": "untagged",
+                        "ip_address": "192.0.2.44",
+                        "target_ip": None,
+                        "initial_delay_ms": 100,
+                        "interval_ms": 1000,
+                        "octets": 64,
+                        "supplicant": {
+                            "method": "tls",
+                            "identity": "host/ws-01.corp.example",
+                            "username": "",
+                            "password": None,
+                            "trust_id": ca_mat_id,
+                            "client_identity_id": cli_mat_id,
+                            "server_name": "radius.corp.example",
+                        },
+                    },
+                    {
+                        "id": src_peap_id,
+                        "mac": "02:00:00:00:00:45",
+                        "tag": 20,
+                        "ip_address": None,
+                        "target_ip": None,
+                        "initial_delay_ms": 100,
+                        "interval_ms": 1000,
+                        "octets": 64,
+                        "supplicant": {
+                            "method": "peap",
+                            "identity": "anon@corp.example",
+                            "username": "alice",
+                            "password": "frozen-peap-password",
+                            "trust_id": ca_mat_id,
+                            "client_identity_id": None,
+                            "server_name": None,
+                        },
+                    },
+                ],
+            },
+        },
+        "attachments": {ep_id: port_id},
+        "paused": True,
+    }
+
+    # Frozen literal a796343 `startup_configuration` shape (pre-CoA toggles).
+    frozen_startup = {
+        "schema_version": 5,
+        "radius": {
+            "response_timeout_seconds": 3,
+            "attempts": 3,
+            "exchange_timeout_seconds": 60,
+            "failed_cycle_retry_seconds": 60,
+            "discovery_seconds": 3,
+            "reauthentication_seconds": 0,
+            "inactivity_seconds": 0,
+            "nas_identifier": None,
+            "nas_ip_address": None,
+            "mab_case": "lower",
+            "mab_separator": "",
+            "station_case": "upper",
+            "station_separator": "-",
+            "accept_non_rfc_attributes": True,
+            "accounting": {
+                "enabled": False,
+                "response_timeout_seconds": 3,
+                "attempts": 3,
+                "retry_backoff_seconds": 1,
+                "interim_seconds": None,
+                "targets": [
+                    {
+                        "id": "acct-1",
+                        "label": "Acct",
+                        "enabled": True,
+                        "address": "192.0.2.11",
+                        "port": 1813,
+                        "secret": "frozen-acct-secret",
+                        "source_address": None,
+                    },
+                ],
+            },
+            "dynamic_authorization": {
+                "enabled": False,
+                "host": "127.0.0.1",
+                "port": 3799,
+                "senders": [
+                    {
+                        "id": "das-1",
+                        "label": "CoA",
+                        "enabled": True,
+                        "address": "192.0.2.12",
+                        "secret": "frozen-coa-secret",
+                    },
+                ],
+            },
+            "servers": [
+                {
+                    "id": "srv-1",
+                    "label": "Auth",
+                    "enabled": True,
+                    "address": "192.0.2.10",
+                    "port": 1812,
+                    "secret": "frozen-auth-secret",
+                    "source_address": None,
+                },
+            ],
+        },
+        "switch": {
+            "name": "Frozen Switch",
+            "contact": "",
+            "location": "",
+            "identity": {
+                "sys_descr": "Generic SNMP Switch Emulator",
+                "sys_object_id": None,
+            },
+            "management_ip": None,
+            "lldp_enabled": True,
+            "legacy_vlan": 1,
+            "aging_seconds": 300,
+            "arp_aging_seconds": 300,
+            "queue_limit": 1024,
+        },
+        "ports": {
+            port_id: {
+                "alias": "Access 1",
+                "admin_up": True,
+                "pvid": 1,
+                "admitted": [1, 20],
+                "untagged": [1],
+                "forbidden": [],
+                "link_notifications": True,
+                "lldp_mode": "txAndRx",
+                "authentication": {
+                    "control": "force-authorized",
+                    "method": "dot1x-mab",
+                    "host_mode": "single-host",
+                    "fallback_no_supplicant": True,
+                    "fallback_reject": False,
+                },
+            },
+        },
+        "vlans": {
+            "1": {"vid": 1, "name": "Default", "fdb_id": 1001, "svi_ip": None},
+            "20": {"vid": 20, "name": "Corp", "fdb_id": 1020, "svi_ip": "192.0.2.1"},
+        },
+        "snmp": {"enabled": False, "host": "127.0.0.1", "port": 161, "max_varbinds": 256},
+        "views": {
+            "all": {"id": "all", "name": "iso", "includes": ["1"]},
+            "internet": {"id": "internet", "name": "internet", "includes": ["1.3.6.1"]},
+            "interfaces": {"id": "interfaces", "name": "Identity and interfaces", "includes": ["1.3.6.1.2.1.1"]},
+        },
+        "credentials": {
+            "c2c": {
+                "label": "RO",
+                "version": "2c",
+                "username": "",
+                "security_level": "noAuthNoPriv",
+                "auth_protocol": "sha256",
+                "priv_protocol": "aes128",
+                "community": "frozen-community",
+                "auth_key": None,
+                "priv_key": None,
+                "id": "c2c",
+                "enabled": True,
+                "polling": {"enabled": False, "view_id": "all", "networks": []},
+                "writing": {"enabled": False, "view_id": None, "networks": []},
+            },
+            "c3": {
+                "label": "Admin",
+                "version": "3",
+                "username": "admin",
+                "security_level": "authPriv",
+                "auth_protocol": "sha256",
+                "priv_protocol": "aes128",
+                "community": None,
+                "auth_key": "frozen-auth-key-123",
+                "priv_key": "frozen-priv-key-123",
+                "id": "c3",
+                "enabled": True,
+                "group_id": "g1",
+            },
+        },
+        "groups": {
+            "g1": {
+                "id": "g1",
+                "label": "Ops",
+                "minimum_security_level": "authPriv",
+                "polling": {"enabled": False, "view_id": "all", "networks": []},
+                "writing": {"enabled": False, "view_id": None, "networks": []},
+            },
+        },
+        "targets": {
+            "t1": {
+                "id": "t1",
+                "address": "192.0.2.20",
+                "port": 162,
+                "credential_id": "c2c",
+                "enabled": True,
+                "types": ["linkUp", "linkDown", "coldStart"],
+                "source_address": None,
+            },
+        },
+        "static_arp": {
+            "eb3cf6cb-4e4a-44bd-83fd-82720e7e70fe": {
+                "id": "eb3cf6cb-4e4a-44bd-83fd-82720e7e70fe",
+                "ip_address": "192.0.2.9",
+                "mac": "02:00:00:00:00:99",
+                "vid": 20,
+                "port_id": port_id,
+            },
+        },
+    }
+
+    # 1. Direct compose_configuration() check across every persisted model.
+    composed = compose_configuration(frozen_lab, frozen_startup)
+    assert composed.switch.name == "Frozen Switch"
+    assert composed.radius.dynamic_authorization.require_event_timestamp is False
+    assert composed.radius.dynamic_authorization.require_message_authenticator is False
+    assert composed.radius.templates[tpl_tls_id].profile.method == "tls"
+    assert composed.radius.templates[tpl_peap_id].profile.password == "frozen-peap-password"
+    assert composed.endpoints[ep_id].sources[0].supplicant.client_identity_id == cli_mat_id
+
+    # 2. Boot Engine directly + reboot against a persisted single-switch SQLite DB.
+    db_v1 = tmp_path / "frozen_single.db"
+    key = Fernet.generate_key()
+    store_v1 = Store(str(db_v1), key)
+    try:
+        with store_v1.transaction():
+            store_v1.put("configuration_format", 2)
+            store_v1.put("lab_configuration", copy.deepcopy(frozen_lab))
+            store_v1.put("startup_configuration", copy.deepcopy(frozen_startup))
+            store_v1.put("startup_revision", 1)
+        loaded_v1 = store_v1.load()
+        eng = Engine(loaded_v1, store_v1)
+        await eng.execute("reboot")
+        assert eng.state.cfg.switch.name == "Frozen Switch"
+    finally:
+        store_v1.close()
+
+    # 3. Boot full Topology / FastAPI app + HTTP /switch/reboot against a persisted multi-switch DB.
+    db_v2 = tmp_path / "frozen_topology.db"
+    store_v2 = Store(str(db_v2), key)
+    try:
+        sw = store_v2.scoped("sw-1")
+        with store_v2.transaction():
+            store_v2.put("topology", {
+                "schema_version": 2,
+                "initialized": True,
+                "paused": True,
+                "revision": 1,
+                "configuration_revision": 1,
+                "switches": ["sw-1"],
+                "links": {},
+            })
+            store_v2.put("lab_catalog", {
+                "materials": copy.deepcopy(frozen_lab["radius"]["materials"]),
+                "templates": copy.deepcopy(frozen_lab["radius"]["templates"]),
+                "endpoints": copy.deepcopy(frozen_lab["endpoints"]),
+                "certificate_authorities": copy.deepcopy(frozen_lab["radius"]["certificate_authorities"]),
+            })
+            store_v2.put("lab_idempotency", {})
+            sw.put("configuration_format", 2)
+            sw.put("lab_configuration", copy.deepcopy(frozen_lab))
+            sw.put("startup_configuration", copy.deepcopy(frozen_startup))
+            sw.put("startup_revision", 1)
+    finally:
+        store_v2.close()
+
+    reopened = Store(str(db_v2), key)
+    try:
+        with TestClient(create_app(reopened)) as client:
+            sign_in(client, reopened)
+            state = client.get("/api/v1/state").json()
+            assert state["switch"]["name"] == "Frozen Switch"
+            assert state["radius"]["dynamic_authorization"]["require_event_timestamp"] is False
+            assert state["radius"]["templates"][tpl_peap_id]["profile"]["has_password"] is True
+            assert change(client, "/switch/reboot").status_code == 200
+            after = client.get("/api/v1/state").json()
+            assert after["endpoints"][ep_id]["sources"][1]["supplicant"]["has_password"] is True
+    finally:
+        reopened.close()
+
+
