@@ -99,6 +99,7 @@ async def test_live_edit_and_vlan_fallback_on_wire(engine):
     finally:a.close()
 
 
+@pytest.mark.skipif(shutil.which('snmptrapd') is None, reason='snmptrapd required; install snmptrapd or run Docker test stage')
 async def test_authenticated_notification_with_independent_snmptrapd(engine,tmp_path):
     from test_wire import free_port
     e=engine;a,port=await start(e)
@@ -152,6 +153,7 @@ async def test_protocol_change_replaces_wire_credentials(engine):
     finally:a.close()
 
 
+@pytest.mark.skipif(shutil.which('snmptrapd') is None, reason='snmptrapd required; install snmptrapd or run Docker test stage')
 async def test_shared_v3_credential_polling_and_traps_are_independent(engine, tmp_path):
     from test_wire import free_port
     e = engine
