@@ -8,7 +8,17 @@ import uuid
 
 from pysnmp.proto import rfc1902 as a, rfc1905 as exceptions
 
-from .models import Configuration, Vlan, effective_management_ip, port_mac_bytes, switch_l3_interfaces
+from .models import (
+    Configuration,
+    Vlan,
+    effective_management_ip,
+    lldp_basic_tlv_bits,
+    lldp_dot3_tlv_bits,
+    port_mac_bytes,
+    resolve_lldp_port_desc,
+    resolve_lldp_port_id,
+    switch_l3_interfaces,
+)
 
 
 def oid(value):
@@ -36,6 +46,8 @@ ENTITY = oid("1.3.6.1.2.1.47")
 PAE = oid("1.0.8802.1.1.1.1")
 PAE_SESSION_TIME = PAE + (2, 4, 1, 7)
 LLDP = oid("1.0.8802.1.1.2")
+LLDP_DOT1 = LLDP + (1, 5, 32962)
+LLDP_DOT3 = LLDP + (1, 5, 4623)
 LLDP_PORT_ADMIN = {"txOnly": 1, "rxOnly": 2, "txAndRx": 3, "disabled": 4}
 
 
@@ -565,12 +577,25 @@ class Projection:
         self.table(PAE+(2,3,1), (3,4,5,6), lambda: pae_rows()[3])
         self.table(PAE+(2,4,1), (1,3,5,6,7,8), lambda: pae_rows()[4])
 
-        # LLDP-MIB (IEEE 802.1AB, 1.0.8802.1.1.2)
+        # LLDP-MIB (IEEE 802.1AB-2005, 1.0.8802.1.1.2)
         lldp_stats = getattr(s, "lldp_stats", None) or {"last_change": 0, "inserts": 0, "deletes": 0, "drops": 0, "ageouts": 0}
-        self.table(LLDP + (1, 1, 6, 1), (2,), lambda: [
-            ((p.bridge_port,), {2: I(LLDP_PORT_ADMIN[p.lldp_mode] if sw.lldp_enabled else 4)})
+        self.table(LLDP + (1, 1, 6, 1), (2, 3, 4), lambda: [
+            ((p.bridge_port,), {
+                2: I(LLDP_PORT_ADMIN[p.lldp_mode] if sw.lldp_enabled else 4),
+                3: I(1 if p.lldp_notification_enable else 2),
+                4: O(lldp_basic_tlv_bits(p.lldp_tx_tlvs)),
+            })
             for p in s.cfg.ports.values()
         ])
+
+        def lldp_cfg_man_addr():
+            ip = effective_management_ip(s.cfg)
+            if not ip:
+                return []
+            octs = tuple(ipaddress.IPv4Address(ip).packed)
+            return [((1, 4) + octs, {1: O(port_list(s, lambda p: p.lldp_tx_tlvs.mgmt_addr))})]
+        self.table(LLDP + (1, 1, 7, 1), (1,), lldp_cfg_man_addr)
+
         self.put(LLDP + (1, 2, 1), (0,), T(lldp_stats["last_change"] % 2**32))
         self.put(LLDP + (1, 2, 2), (0,), G(lldp_stats["inserts"] % 2**32))
         self.put(LLDP + (1, 2, 3), (0,), G(lldp_stats["deletes"] % 2**32))
@@ -584,10 +609,17 @@ class Projection:
         self.put(LLDP + (1, 3, 5), (0,), O(b"\x20"))  # bridge(2)
         self.put(LLDP + (1, 3, 6), (0,), O(b"\x20"))  # bridge(2)
 
-        self.table(LLDP + (1, 3, 7, 1), (2, 3, 4), lambda: [
-            ((p.bridge_port,), {2: I(5), 3: O(p.name), 4: O(p.alias or p.name)})
-            for p in s.cfg.ports.values()
-        ])
+        def lldp_loc_port_rows():
+            rows = []
+            for p in s.cfg.ports.values():
+                subtype_code, port_id_bytes, _ = resolve_lldp_port_id(s.cfg, p)
+                rows.append(((p.bridge_port,), {
+                    2: I(subtype_code),
+                    3: O(port_id_bytes),
+                    4: O(resolve_lldp_port_desc(p)),
+                }))
+            return rows
+        self.table(LLDP + (1, 3, 7, 1), (2, 3, 4), lldp_loc_port_rows)
 
         def lldp_loc_man_addr():
             ip = effective_management_ip(s.cfg)
@@ -609,16 +641,23 @@ class Projection:
                 if neighbor is None or port is None:
                     continue
                 index = (0, port.bridge_port, neighbor["rem_index"])
+                port_id_wire = (
+                    bytes.fromhex(neighbor["port_id_hex"])
+                    if "port_id_hex" in neighbor
+                    else neighbor["port_name"]
+                )
+                cap_sup = b"\x20" if neighbor.get("sys_cap_supported", ["bridge"]) else b"\x00"
+                cap_en = b"\x20" if neighbor.get("sys_cap_enabled", ["bridge"]) else b"\x00"
                 rows.append((index, {
                     4: I(4),
                     5: O(bytes.fromhex(neighbor["chassis_mac"].replace(":", ""))),
-                    6: I(5),
-                    7: O(neighbor["port_name"]),
+                    6: I(neighbor.get("port_id_subtype_code", 5)),
+                    7: O(port_id_wire),
                     8: O(neighbor["port_desc"]),
                     9: O(neighbor["sys_name"]),
                     10: O(neighbor["sys_descr"]),
-                    11: O(b"\x20"),
-                    12: O(b"\x20"),
+                    11: O(cap_sup),
+                    12: O(cap_en),
                 }))
             return rows
         self.table(LLDP + (1, 4, 1, 1), (4, 5, 6, 7, 8, 9, 10, 11, 12), lldp_rem_rows)
@@ -638,6 +677,90 @@ class Projection:
                 rows.append((index, {3: I(1), 4: I(0), 5: D((0, 0))}))
             return rows
         self.table(LLDP + (1, 4, 2, 1), (3, 4, 5), lldp_rem_man_addr)
+
+        # LLDP-EXT-DOT1-MIB (IEEE 802.1AB-2005, 1.0.8802.1.1.2.1.5.32962)
+        self.table(LLDP_DOT1 + (1, 1, 1, 1), (1,), lambda: [
+            ((p.bridge_port,), {1: I(1 if p.lldp_tx_tlvs.port_vlan else 2)})
+            for p in s.cfg.ports.values()
+        ])
+
+        def lldp_dot1_cfg_vlan_name():
+            rows = []
+            for p in s.cfg.ports.values():
+                val = I(1 if p.lldp_tx_tlvs.vlan_name else 2)
+                for vid in sorted(p.admitted):
+                    if vid in s.cfg.vlans and vid not in p.forbidden:
+                        rows.append(((p.bridge_port, vid), {1: val}))
+            return rows
+        self.table(LLDP_DOT1 + (1, 1, 2, 1), (1,), lldp_dot1_cfg_vlan_name)
+
+        self.table(LLDP_DOT1 + (1, 2, 1, 1), (1,), lambda: [
+            ((p.bridge_port,), {1: I(p.pvid)})
+            for p in s.cfg.ports.values()
+        ])
+
+        def lldp_dot1_loc_vlan_name():
+            rows = []
+            for p in s.cfg.ports.values():
+                for vid in sorted(p.admitted):
+                    vlan = s.cfg.vlans.get(vid)
+                    if vlan is not None and vid not in p.forbidden:
+                        rows.append(((p.bridge_port, vid), {2: O(vlan.name or f"VLAN{vid:04d}")}))
+            return rows
+        self.table(LLDP_DOT1 + (1, 2, 3, 1), (2,), lldp_dot1_loc_vlan_name)
+
+        def lldp_dot1_rem_port_vlan():
+            peers = getattr(s, "link_peers", None)
+            if not peers:
+                return []
+            rows = []
+            for pid, peer in peers.items():
+                neighbor = peer.get("lldp_neighbor")
+                port = s.cfg.ports.get(pid)
+                if neighbor is None or port is None or neighbor.get("port_vlan_id") is None:
+                    continue
+                rows.append(((0, port.bridge_port, neighbor["rem_index"]), {1: I(neighbor["port_vlan_id"])}))
+            return rows
+        self.table(LLDP_DOT1 + (1, 3, 1, 1), (1,), lldp_dot1_rem_port_vlan)
+
+        def lldp_dot1_rem_vlan_name():
+            peers = getattr(s, "link_peers", None)
+            if not peers:
+                return []
+            rows = []
+            for pid, peer in peers.items():
+                neighbor = peer.get("lldp_neighbor")
+                port = s.cfg.ports.get(pid)
+                if neighbor is None or port is None:
+                    continue
+                for entry in neighbor.get("vlan_names") or ():
+                    rows.append(((0, port.bridge_port, neighbor["rem_index"], entry["vid"]), {2: O(entry["name"])}))
+            return rows
+        self.table(LLDP_DOT1 + (1, 3, 3, 1), (2,), lldp_dot1_rem_vlan_name)
+
+        # LLDP-EXT-DOT3-MIB (IEEE 802.1AB-2005, 1.0.8802.1.1.2.1.5.4623)
+        self.table(LLDP_DOT3 + (1, 1, 1, 1), (1,), lambda: [
+            ((p.bridge_port,), {1: O(lldp_dot3_tlv_bits(p.lldp_tx_tlvs))})
+            for p in s.cfg.ports.values()
+        ])
+        self.table(LLDP_DOT3 + (1, 2, 4, 1), (1,), lambda: [
+            ((p.bridge_port,), {1: I(min(p.mtu + 18, 65535))})
+            for p in s.cfg.ports.values()
+        ])
+
+        def lldp_dot3_rem_max_frame():
+            peers = getattr(s, "link_peers", None)
+            if not peers:
+                return []
+            rows = []
+            for pid, peer in peers.items():
+                neighbor = peer.get("lldp_neighbor")
+                port = s.cfg.ports.get(pid)
+                if neighbor is None or port is None or neighbor.get("max_frame_size") is None:
+                    continue
+                rows.append(((0, port.bridge_port, neighbor["rem_index"]), {1: I(neighbor["max_frame_size"])}))
+            return rows
+        self.table(LLDP_DOT3 + (1, 3, 4, 1), (1,), lldp_dot3_rem_max_frame)
 
     def current(self, cutoff):
         if cutoff in self.filtered:

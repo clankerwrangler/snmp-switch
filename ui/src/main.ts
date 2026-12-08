@@ -7,6 +7,28 @@ import {
   type EndpointIconKind,
   type UiIconName,
 } from './icons';
+import {
+  DEFAULT_LLDP_TX_TLVS,
+  LLDP_PORT_ID_SUBTYPES,
+  LLDP_TLV_GROUPS,
+  LLDP_TLV_KEYS,
+  activeLldpTlvPreset,
+  applyLldpModeChange,
+  applyLldpTlvPreset,
+  applyManualLldpToggle,
+  bulkLldpSectionVisibility,
+  initialLldpDisclosureState,
+  normalizeLldpTxTlvs,
+  portIdSubtypeMeta,
+  portIdSubtypeShortLabel,
+  resolveAutoLldpPortId,
+  resolveLldpPortDesc,
+  resolveLldpPortId,
+  type LldpMode,
+  type LldpPortIdSubtype,
+  type LldpTlvPreset,
+  type LldpTxTlvs,
+} from './lldp';
 
 type PortAuthentication = {control:'force-authorized'|'auto'|'force-unauthorized';method:string;host_mode:string;fallback_no_supplicant:boolean;fallback_reject:boolean};
 type DecodedVsaSubAttr = {vendor_type:number;vendor_length:number;name:string;value:string|number;display_value:string;raw_hex:string;sensitive:boolean};
@@ -17,8 +39,8 @@ type AuthClient = {port_id:string;mac:string;status:string;reason?:string;method
 type Source = {id?:string;mac:string;tag:number|'untagged';initial_delay_ms:number;interval_ms:number;octets:number;ip_address?:string|null;target_ip?:string|null;supplicant?:any};
 type Endpoint = {id:string;name:string;active:boolean;sources:Source[];metadata:Record<string,string>};
 type PortLink = {link_id:string;peer_switch_id:string;peer_switch_name:string;peer_port_id:string;peer_port_name:string;speed_mbps:number;admin_up:boolean;stp_state:'forwarding'|'blocking'|'down';stp_blocked:boolean;lldp_neighbor:any|null};
-type Port = {authentication:PortAuthentication;id:string;name:string;alias:string;bridge_port:number;if_index:number;admin_up:boolean;mode:string;shared_partner:boolean;forced_down:boolean;speed:number;mtu:number;pvid:number;admitted:number[];untagged:number[];forbidden:number[];link_notifications:boolean;lldp_mode:'txAndRx'|'txOnly'|'rxOnly'|'disabled';carrier:boolean;operational_up:boolean;attachments:string[];link:PortLink|null;learned_count:number;counters:Record<string,number>};
-type LldpNeighbor = {local_port_id:string;local_port_name:string;local_bridge_port:number;peer_switch_id:string;peer_port_id:string;rem_index:number;chassis_mac:string;port_name:string;port_desc:string;sys_name:string;sys_descr:string;management_ip:string|null};
+type Port = {authentication:PortAuthentication;id:string;name:string;alias:string;bridge_port:number;if_index:number;admin_up:boolean;mode:string;shared_partner:boolean;forced_down:boolean;speed:number;mtu:number;pvid:number;admitted:number[];untagged:number[];forbidden:number[];link_notifications:boolean;lldp_mode:LldpMode;lldp_notification_enable?:boolean;lldp_port_id_subtype?:LldpPortIdSubtype;lldp_port_id_override?:string|null;lldp_port_desc_override?:string|null;lldp_tx_tlvs?:LldpTxTlvs;carrier:boolean;operational_up:boolean;attachments:string[];link:PortLink|null;learned_count:number;counters:Record<string,number>};
+type LldpNeighbor = {local_port_id:string;local_port_name:string;local_bridge_port:number;peer_switch_id:string;peer_port_id:string;rem_index:number;chassis_mac:string;port_id_subtype?:LldpPortIdSubtype;port_id_subtype_code?:number;port_id?:string;port_id_hex?:string;port_name:string;port_desc:string;sys_name:string;sys_descr:string;sys_cap_supported?:string[];sys_cap_enabled?:string[];management_ip:string|null;port_vlan_id?:number|null;vlan_names?:{vid:number;name:string}[];max_frame_size?:number|null};
 type L3Interface = {vid:number;ip_address:string;kind:'management'|'svi';label:string};
 type ArpEntry = {id:string|null;ip_address:string;mac:string;vid:number;port_id:string;port_name:string;bridge_port:number;if_index:number;entry_type:'static'|'dynamic';last_seen_ms:number|null;remaining_ms:number|null};
 type EndpointCommStatus = {state:'resolved'|'unresolved';target_ip:string;target_kind?:string;target_switch_id?:string;target_switch_name?:string;target_mac?:string;routed?:boolean;gateway_switch_id?:string;gateway_switch_name?:string;hops?:number;reason?:string;detail:string;last_attempt_ms?:number};
@@ -745,7 +767,7 @@ function portDetails(p:Port){
   const topoLink=p.link?topology.links.find(l=>l.id===p.link!.link_id):undefined;
   const linkWarnBadge=topoLink?.vlan_warning?`<span class="pill amber link-vlan-warn" data-tooltip="${esc(topoLink.vlan_warning.details.join(' '))}">${uiIcon('alert-triangle','ui-icon-xs')}${esc(topoLink.vlan_warning.summary)}</span>`:'';
   const linkSection=p.link
-    ? `<section class="port-attachments"><div class="subsection-head"><h3>Inter-switch link</h3><div class="actions">${iconBtn('pencil','edit-link','Edit link',{id:p.link.link_id,cls:'icon-btn-sm'})}${iconBtn('unplug','delete-link','Disconnect link',{id:p.link.link_id,cls:'icon-btn-sm icon-btn-danger'})}</div></div><div class="attached"><div class="ep-identity">${kindIcon('switch')}<div class="ep-identity-text"><b>${esc(p.link.peer_switch_name)} · ${esc(p.link.peer_port_name)}</b><small>${p.link.speed_mbps} Mbps · STP ${esc(p.link.stp_state)}${p.link.lldp_neighbor?` · LLDP ${esc(p.link.lldp_neighbor.sys_name)}`:''}</small></div></div><div>${pill(p.link.stp_state==='forwarding'?'Forwarding':p.link.stp_state==='blocking'?'STP blocked':'Down',p.link.stp_state==='forwarding'?'green':p.link.stp_state==='blocking'?'amber':'')}${linkWarnBadge}</div></div></section>`
+    ? `<section class="port-attachments"><div class="subsection-head"><h3>Inter-switch link</h3><div class="actions">${iconBtn('pencil','edit-link','Edit link',{id:p.link.link_id,cls:'icon-btn-sm'})}${iconBtn('unplug','delete-link','Disconnect link',{id:p.link.link_id,cls:'icon-btn-sm icon-btn-danger'})}</div></div><div class="attached"><div class="ep-identity">${kindIcon('switch')}<div class="ep-identity-text"><b>${esc(p.link.peer_switch_name)} · ${esc(p.link.peer_port_name)}</b><small>${p.link.speed_mbps} Mbps · STP ${esc(p.link.stp_state)}${p.link.lldp_neighbor?` · LLDP ${esc(p.link.lldp_neighbor.sys_name||p.link.lldp_neighbor.port_id||p.link.lldp_neighbor.chassis_mac)}`:''}</small></div></div><div>${pill(p.link.stp_state==='forwarding'?'Forwarding':p.link.stp_state==='blocking'?'STP blocked':'Down',p.link.stp_state==='forwarding'?'green':p.link.stp_state==='blocking'?'amber':'')}${linkWarnBadge}</div></div></section>`
     : `<section class="port-attachments"><div class="subsection-head"><h3>Attached endpoints <span class="count">${p.attachments.length}</span></h3><div class="actions">${iconBtn('plug-plus','attach-port','Attach endpoint',{id:p.id,cls:'icon-btn-sm'})}</div></div>${p.attachments.map(id=>{const ep=cur.endpoints[id];const certStatus=endpointCertStatus(ep);return `<div class="attached"><div class="ep-identity">${endpointIcon(ep)}<div class="ep-identity-text"><div class="ep-title-row"><b>${esc(ep.name)}</b>${certStatus.badge?` ${certStatus.badge}`:''}</div><small>${ep.sources.length} traffic source${ep.sources.length===1?'':'s'} · ${ep.active?'Traffic enabled':'Traffic disabled'}</small></div></div><div>${iconBtn('pencil','edit-endpoint','Edit',{id,cls:'icon-btn-sm',tooltip:'Edit endpoint'})}${iconBtn('unplug','detach',`Disconnect ${ep.name}`,{id,cls:'icon-btn-sm icon-btn-danger',tooltip:'Disconnect endpoint',disabled:disconnecting.has(id)})}</div></div>`;}).join('')||'<p class="muted">No endpoint attached.</p>'}</section>`;
   return `<section class="card port-detail" aria-label="Selected port details"><div class="card-head port-heading port-heading-stacked"><div class="eyebrow">PORT ${String(p.bridge_port).padStart(2,'0')}</div><div class="port-heading-top"><div class="port-title-row"><h2>${esc(p.name)}</h2>${headingPills}</div>${headingActions?`<div class="actions">${headingActions}</div>`:''}</div><div class="port-meta">ifIndex ${p.if_index} · ${formatSpeed(p.speed)} · ${esc(occupancySummary)} · ${p.learned_count} learned MAC address${p.learned_count===1?'':'es'}</div></div><div class="detail-body"><div class="port-properties"><section class="port-fact-group"><h3>Link</h3><dl>${fact('Admin / carrier',`${p.admin_up?'Enabled':'Disabled'} / ${p.carrier?'Present':'Absent'}`)}${fact('Mode',p.link?'Inter-switch link':p.mode)}${p.mode==='shared'&&!p.link?fact('Shared link partner',p.shared_partner?'Present':'Absent'):''}${fact('Forced link fault',p.forced_down?'Active':'Off')}${fact('LLDP',cur.switch.lldp_enabled?p.lldp_mode:'Off')}</dl></section><section class="port-fact-group"><h3>VLANs</h3><dl>${fact('PVID',p.pvid)}${fact('Allowed',p.admitted.join(', '))}${fact('Untagged',p.untagged.join(', ')||'—')}${fact('Forbidden',p.forbidden.join(', ')||'—')}</dl></section></div>${linkSection}<section class="port-authentication">${authenticationDetail(p)}</section></div></section>`;
 }
@@ -822,12 +844,21 @@ function topologyView(){
   }
   const neighbors=state?.lldp_neighbors??[];
   const activeName=state?.switch?.name??sws.find(sw=>sw.id===activeSwitch)?.name??'';
+  const renderNeighborRow=(n:LldpNeighbor)=>{
+    const extParts:string[]=[];
+    if(n.port_vlan_id!=null)extParts.push(`PVID ${n.port_vlan_id}`);
+    if(n.vlan_names&&n.vlan_names.length)extParts.push(`${n.vlan_names.length} VLAN${n.vlan_names.length===1?'':'s'}`);
+    if(n.max_frame_size!=null)extParts.push(`${n.max_frame_size} B max frame`);
+    const portLabel=n.port_id??n.port_name;
+    const subtypeNote=n.port_id_subtype&&n.port_id_subtype!=='interfaceName'?`<small>${esc(portIdSubtypeShortLabel(n.port_id_subtype))}</small>`:'';
+    return `<tr><td><b>${esc(n.local_port_name)}</b><small>bridgePort ${n.local_bridge_port}</small></td><td><b>${n.sys_name?esc(n.sys_name):'<span class="muted">—</span>'}</b>${n.sys_descr?`<small>${esc(n.sys_descr)}</small>`:''}</td><td>${esc(portLabel)}${subtypeNote}${n.port_desc?`<small>${esc(n.port_desc)}</small>`:''}${extParts.length?`<small>${esc(extParts.join(' · '))}</small>`:''}</td><td><code>${esc(n.chassis_mac)}</code></td><td><code>${esc(n.management_ip??'—')}</code></td></tr>`;
+  };
   return `${statsHtml}
   <div class="overview-columns">
   <section id="topology-map" class="card"><div class="card-head"><div><h2>Topology map</h2></div><div class="actions"><span class="legend"><i class="topo-fwd"></i> Forwarding <i class="topo-blk"></i> STP blocked <i class="topo-down"></i> Down</span></div></div>${topologyDiagram()}</section>
   <section id="topology-switches" class="card"><div class="card-head"><div><h2>Virtual switches <span class="count">${sws.length}</span></h2></div>${iconBtn('plus','new-switch','Add switch',{cls:'icon-btn-primary',tooltip:'Add virtual switch'})}</div><div class="table-wrap"><table><thead><tr><th>Switch</th><th>Base MAC</th><th>Management / SNMP</th><th>SNMP status</th><th>Ports</th><th>FDB / ARP</th><th></th></tr></thead><tbody>${sws.map(sw=>{const off=sw.powered_on===false;return `<tr><td><b>${esc(sw.name)}</b>${sw.id===activeSwitch?` ${pill('Active','green')}`:''}${off?` ${pill('Powered off','off')}`:''}${!off&&sw.is_stp_root&&links.length?` ${pill('STP root')}`:''}${sw.unsaved?` <span class="pill amber"><i class="unsaved-dot" aria-hidden="true"></i>Unsaved</span>`:''}<small><code>${esc(sw.id)}</code></small></td><td><code>${esc(sw.base_mac)}</code></td><td><code>${esc(sw.snmp.host)}:${fixedSnmp??sw.snmp.port}</code><small>Mgmt IP: ${esc(sw.effective_management_ip??'—')}</small></td><td>${off?pill('Powered off','off'):pill(sw.snmp_status.listener_ready?'Ready':sw.snmp_status.reason,sw.snmp_status.listener_ready?'green':'amber')}<small>${!off&&sw.snmp_status.engine_boots?`Boots ${sw.snmp_status.engine_boots}`:''}</small></td><td>${sw.ports_up}/${sw.port_count} up</td><td>${sw.fdb_count} MAC · ${sw.arp_count??0} ARP</td><td class="row-actions">${iconBtn('arrow-up-right','select-switch',sw.id===activeSwitch?'Overview':'Open',{id:sw.id,cls:'icon-btn-sm',tooltip:sw.id===activeSwitch?'Open switch overview':'Open switch'})}${off?iconBtn('power','power-on-switch',`Power on ${sw.name}`,{id:sw.id,cls:'icon-btn-sm is-on',tooltip:`Power on ${sw.name}`}):iconBtn('power','shutdown-switch',`Shut down ${sw.name}`,{id:sw.id,cls:'icon-btn-sm icon-btn-danger',tooltip:`Shut down ${sw.name}`})}${iconBtn('sliders','manage-switch','Manage',{id:sw.id,cls:'icon-btn-sm',tooltip:'Manage switch'})}</td></tr>`;}).join('')}</tbody></table></div></section>
   <section id="topology-links" class="card"><div class="card-head"><div><h2>Inter-switch links <span class="count">${links.length}</span></h2></div>${iconBtn('link-plus','new-link','Connect switches',{cls:'icon-btn-primary',tooltip:'Connect switches'})}</div>${links.length?`<div class="table-wrap"><table><thead><tr><th>Endpoint A</th><th>Endpoint B</th><th>Speed</th><th>State</th><th></th></tr></thead><tbody>${links.map(l=>`<tr><td><b>${esc(l.a_switch_name)}</b><small>${esc(l.a_port_name)}</small></td><td><b>${esc(l.b_switch_name)}</b><small>${esc(l.b_port_name)}</small></td><td>${l.speed_mbps} Mbps${l.label?`<small>${esc(l.label)}</small>`:''}</td><td>${pill(l.stp_state==='forwarding'?'Forwarding':l.stp_state==='blocking'?(l.auto_stp_blocked?'STP blocked (auto)':'STP blocked (manual)'):'Down',l.stp_state==='forwarding'?'green':l.stp_state==='blocking'?'amber':'')}${l.vlan_warning?`<span class="pill amber link-vlan-warn" data-tooltip="${esc(l.vlan_warning.details.join(' '))}">${uiIcon('alert-triangle','ui-icon-xs')}${esc(l.vlan_warning.summary)}</span>`:''}<small>${l.admin_up?'Link enabled':'Link admin down'}</small></td><td class="row-actions">${iconBtn('pencil','edit-link','Edit',{id:l.id,cls:'icon-btn-sm',tooltip:'Edit link'})}${iconBtn('unplug','delete-link','Disconnect',{id:l.id,cls:'icon-btn-sm icon-btn-danger',tooltip:'Disconnect link'})}</td></tr>`).join('')}</tbody></table></div>`:blank('No inter-switch links','Add a second switch, then connect two free ports.',sws.length>1?button(`${uiIcon('link-plus')} Connect switches`,'new-link','','primary btn-with-icon'):button(`${uiIcon('plus')} Add switch`,'new-switch','','primary btn-with-icon'))}</section>
-  <section id="topology-lldp" class="card"><div class="card-head"><div><h2>LLDP neighbors · ${esc(activeName)} <span class="count">${neighbors.length}</span></h2></div></div>${neighbors.length?`<div class="table-wrap"><table><thead><tr><th>Local port</th><th>Remote system</th><th>Remote port</th><th>Remote chassis MAC</th><th>Remote management IP</th></tr></thead><tbody>${neighbors.map(n=>`<tr><td><b>${esc(n.local_port_name)}</b><small>bridgePort ${n.local_bridge_port}</small></td><td><b>${esc(n.sys_name)}</b><small>${esc(n.sys_descr)}</small></td><td>${esc(n.port_name)}<small>${esc(n.port_desc)}</small></td><td><code>${esc(n.chassis_mac)}</code></td><td><code>${esc(n.management_ip??'—')}</code></td></tr>`).join('')}</tbody></table></div>`:'<div class="detail-body"><p class="muted">No active LLDP neighbors.</p></div>'}</section>
+  <section id="topology-lldp" class="card"><div class="card-head"><div><h2>LLDP neighbors · ${esc(activeName)} <span class="count">${neighbors.length}</span></h2></div></div>${neighbors.length?`<div class="table-wrap"><table><thead><tr><th>Local port</th><th>Remote system</th><th>Remote port</th><th>Remote chassis MAC</th><th>Remote management IP</th></tr></thead><tbody>${neighbors.map(renderNeighborRow).join('')}</tbody></table></div>`:'<div class="detail-body"><p class="muted">No active LLDP neighbors.</p></div>'}</section>
   </div>`;
 }
 function hasSensitiveRadiusAttr(attrs?:DecodedRadiusAttr[]):boolean{
@@ -945,7 +976,7 @@ const eventCategories=['System','Connectivity','Access','Switching','SNMP'];
 const historyView={category:'',subject:'',text:'',outcome:'',follow:true,ceiling:0,floor:0,page:0,group:true};
 const eventTime=(ms:number)=>`${duration(ms)}.${String(Math.floor(ms%1000)).padStart(3,'0')}`;
 function eventCategory(e:HistoryEvent){
-  if(e.kind==='snmp-set'||e.kind==='notification'||e.kind==='coldStart')return 'SNMP';
+  if(e.kind==='snmp-set'||e.kind==='notification'||e.kind==='coldStart'||e.kind==='lldpRemTablesChange')return 'SNMP';
   if(['attach','detach','linkUp','linkDown','lldp-neighbor-add','lldp-neighbor-remove'].includes(e.kind))return 'Connectivity';
   if(/^(authentication|pae)-/.test(e.kind)||['dynamic-coa','dynamic-disconnect','accounting','accounting-warning'].includes(e.kind))return 'Access';
   if(['mac-learn','mac-move','mac-age','fdb-clear','arp-learn','arp-age','arp-clear','arp-static-save','arp-static-delete','admission-rejected','learning-capacity','invalidated-work'].includes(e.kind))return 'Switching';
@@ -970,7 +1001,7 @@ const eventNames:Record<string,string>={
   'authentication-reauthenticate':'Reauthentication requested','authentication-restart':'Authentication restarted',
   'authentication-logoff':'Client logged off','pae-initialize':'Port authentication initialized','pae-reauthenticate':'Reauthentication requested',
   'dynamic-coa':'Authorization changed','accounting':'RADIUS accounting','accounting-warning':'Accounting warning',
-  'notification':'Trap delivery','coldStart':'coldStart notification','source-supplicant-save':'Supplicant profile saved',
+  'notification':'Trap delivery','coldStart':'coldStart notification','lldpRemTablesChange':'lldpRemTablesChange notification','source-supplicant-save':'Supplicant profile saved',
   'radius-material-csr':'Client CSR generated','radius-material-complete-csr':'Signed certificate imported',
   'radius-material-enroll-csr':'Certificate enrolled with CA','radius-material-check-enrollment':'Issued certificate fetched from CA',
   'ca-save':'Certificate authority saved','ca-delete':'Certificate authority deleted',
@@ -3308,17 +3339,56 @@ function addPort(){
   form('Add port',`${input('Name','name','','text','maxlength="255" placeholder="Auto (EthernetN)"')}<div class="form-grid">${speedPresetSelect(1000000000)}${input('Speed (bps)','speed',1000000000,'number','min="1" max="400000000000" required')}${input('MTU','mtu',1500,'number','min="64" max="9216" required')}</div>`,async (f,commit)=>{const d=data(f),result=await commit('/ports','POST',{...(d.name?{name:d.name}:{}),speed:Number(d.speed),mtu:Number(d.mtu)});if(result){selected=result.id;page='overview';}return 'Port added';},'Add port');
   wireSpeedPreset(dialog);
 }
+function renderLldpTlvCheckboxes(prefix:string,tlvs:LldpTxTlvs,heading='TLVs to transmit'):string{
+  return `<div class="lldp-tlv-block">
+    <div class="lldp-tlv-head">
+      <span>${esc(heading)}</span>
+      <span class="lldp-tlv-presets" role="group" aria-label="LLDP TLV presets">
+        <button type="button" class="mode-btn lldp-tlv-preset" data-lldp-prefix="${esc(prefix)}" data-lldp-preset="all">All</button>
+        <button type="button" class="mode-btn lldp-tlv-preset" data-lldp-prefix="${esc(prefix)}" data-lldp-preset="basic">Basic</button>
+        <button type="button" class="mode-btn lldp-tlv-preset" data-lldp-prefix="${esc(prefix)}" data-lldp-preset="none">None</button>
+      </span>
+    </div>
+    ${LLDP_TLV_GROUPS.map(g=>`<div class="lldp-tlv-group"><div class="lldp-tlv-group-label">${esc(g.label)}</div><div class="checks lldp-tlv-checks">${g.items.map(item=>check(item.label,`${prefix}${item.key}`,Boolean(tlvs[item.key]))).join('')}</div></div>`).join('')}
+  </div>`;
+}
+function wireLldpTlvPresets(root:ParentNode,prefix:string){
+  const boxes=()=>LLDP_TLV_KEYS.map(k=>[k,root.querySelector<HTMLInputElement>(`input[name="${prefix}${k}"]`)] as const);
+  const read=():LldpTxTlvs=>{
+    const out={...DEFAULT_LLDP_TX_TLVS};
+    for(const [k,el] of boxes())if(el)out[k]=el.checked;
+    return out;
+  };
+  const syncButtons=()=>{
+    const active=activeLldpTlvPreset(read());
+    root.querySelectorAll<HTMLButtonElement>(`button[data-lldp-prefix="${prefix}"][data-lldp-preset]`).forEach(btn=>{
+      btn.classList.toggle('active',btn.dataset.lldpPreset===active);
+    });
+  };
+  root.querySelectorAll<HTMLButtonElement>(`button[data-lldp-prefix="${prefix}"][data-lldp-preset]`).forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      const next=applyLldpTlvPreset(btn.dataset.lldpPreset as LldpTlvPreset);
+      for(const [k,el] of boxes())if(el)el.checked=next[k];
+      syncButtons();
+    });
+  });
+  for(const [,el] of boxes())el?.addEventListener('change',syncButtons);
+  syncButtons();
+}
 function editPort(id:string){
   const cur=state!;
   const p=cur.ports[id];let untaggedEdited=false;
   const allVlans=values(cur.vlans).sort((a,b)=>a.vid-b.vid);
   const parseVlans=(value:FormDataEntryValue)=>String(value).trim()?String(value).split(',').map(x=>Number(x.trim())):[];
   const safeVids=(value:string)=>value.trim()?value.split(',').map(x=>Number(x.trim())).filter(n=>Number.isInteger(n)&&n>=1&&n<=4094):[];
+  const initialTlvs=normalizeLldpTxTlvs(p.lldp_tx_tlvs);
+  const initialSubtype:LldpPortIdSubtype=p.lldp_port_id_subtype??'interfaceName';
+  const initialNotify=Boolean(p.lldp_notification_enable);
+  let lldpState=initialLldpDisclosureState(p.lldp_mode,Boolean(cur.switch.lldp_enabled));
   form(`Configure ${esc(p.name)}`,`
     <fieldset class="form-section"><legend>Identity &amp; Link</legend>
-      <div class="form-grid">${input('Name','name',p.name)}${input('Alias','alias',p.alias)}${speedPresetSelect(p.speed)}${input('Speed (bps)','speed',p.speed,'number','min="1"')}${input('MTU','mtu',p.mtu,'number','min="64" max="9216"')}${select('LLDP mode','lldp_mode',opt('txAndRx','TX and RX',p.lldp_mode==='txAndRx')+opt('txOnly','TX only',p.lldp_mode==='txOnly')+opt('rxOnly','RX only',p.lldp_mode==='rxOnly')+opt('disabled','Disabled',p.lldp_mode==='disabled'))}</div>
+      <div class="form-grid">${input('Name','name',p.name)}${input('Alias','alias',p.alias)}${speedPresetSelect(p.speed)}${input('Speed (bps)','speed',p.speed,'number','min="1"')}${input('MTU','mtu',p.mtu,'number','min="64" max="9216"')}</div>
       <div class="checks">${check('Enable port','admin_up',p.admin_up)}${check('Force link down','forced_down',p.forced_down)}${check('Send standard link notifications','link_notifications',p.link_notifications)}</div>
-      ${cur.switch.lldp_enabled?'':'<p class="hint">Switch-wide LLDP is disabled in Settings.</p>'}
     </fieldset>
     <fieldset class="form-section"><legend>VLAN membership</legend>
       <div class="vlan-mode-bar" role="group" aria-label="802.1Q VLAN mode"><button type="button" class="mode-btn" data-vlan-mode="access">Access port</button><button type="button" class="mode-btn" data-vlan-mode="trunk">Trunk port</button><button type="button" class="mode-btn" data-vlan-mode="custom">Custom 802.1Q</button></div>
@@ -3334,23 +3404,113 @@ function editPort(id:string){
         <div class="form-grid">${select('Method','auth_method',opt('dot1x','802.1X',p.authentication.method==='dot1x')+opt('mab','MAB',p.authentication.method==='mab')+opt('dot1x-mab','802.1X + MAB',p.authentication.method==='dot1x-mab'))}${select('Host mode','auth_host_mode',opt('single-host','Single-host',p.authentication.host_mode==='single-host')+opt('multi-auth','Multi-auth',p.authentication.host_mode==='multi-auth')+opt('multi-host','Multi-host',p.authentication.host_mode==='multi-host'))}</div>
         <div class="checks">${check('MAB fallback after no supplicant response','auth_no_supplicant',p.authentication.fallback_no_supplicant)}${check('MAB fallback after RADIUS Access-Reject','auth_reject',p.authentication.fallback_reject)}</div>
       </div>
-    </fieldset>`,async (f,commit)=>{
-    const d=data(f),payload:any={name:d.name,alias:d.alias,mode:d.mode,lldp_mode:d.lldp_mode,pvid:Number(d.pvid),admitted:parseVlans(d.admitted),forbidden:parseVlans(d.forbidden),speed:Number(d.speed),mtu:Number(d.mtu),admin_up:!!d.admin_up,forced_down:!!d.forced_down,shared_partner:!!d.shared_partner,link_notifications:!!d.link_notifications,authentication:{control:d.auth_control,method:d.auth_method,host_mode:d.auth_host_mode,fallback_no_supplicant:!!d.auth_no_supplicant,fallback_reject:!!d.auth_reject}};
+    </fieldset>
+    <details id="port-lldp-section" class="form-section form-section-collapsible" ${lldpState.open?'open':''}>
+      <summary>${uiIcon('chevron-right','disclosure-chevron')}<span>LLDP</span></summary>
+      <div class="form-section-body">
+        ${cur.switch.lldp_enabled?'':'<p class="hint lldp-disabled-hint">Switch-wide LLDP is disabled in Settings. Port LLDP settings are saved until re-enabled.</p>'}
+        <div class="form-grid">
+          ${select('Mode','lldp_mode',opt('txAndRx','TX and RX',p.lldp_mode==='txAndRx')+opt('txOnly','TX only',p.lldp_mode==='txOnly')+opt('rxOnly','RX only',p.lldp_mode==='rxOnly')+opt('disabled','Disabled',p.lldp_mode==='disabled'))}
+          <div id="port-lldp-notify-wrap" class="inline-check-slot">${check('Topology change notifications','lldp_notification_enable',initialNotify)}</div>
+        </div>
+        <div id="port-lldp-tx-details">
+          <div class="form-grid">
+            ${select('Port ID subtype','lldp_port_id_subtype',LLDP_PORT_ID_SUBTYPES.map(s=>opt(s.value,s.label,initialSubtype===s.value)).join(''))}
+            ${input('Port ID override','lldp_port_id_override',p.lldp_port_id_override??'','text','maxlength="255"')}
+          </div>
+          <div class="lldp-preview-row"><span>Advertised Port ID</span><code id="port-lldp-preview"></code></div>
+          ${input('Port description override','lldp_port_desc_override',p.lldp_port_desc_override??'','text','maxlength="255"')}
+          ${renderLldpTlvCheckboxes('lldp_tlv_',initialTlvs)}
+        </div>
+      </div>
+    </details>`,async (f,commit)=>{
+    const d=data(f);
+    const lldp_tx_tlvs:Record<string,boolean>={};
+    for(const k of LLDP_TLV_KEYS)lldp_tx_tlvs[k]=Boolean(d[`lldp_tlv_${k}`]);
+    const payload:any={
+      name:d.name,
+      alias:d.alias,
+      mode:d.mode,
+      lldp_mode:d.lldp_mode,
+      lldp_notification_enable:!!d.lldp_notification_enable,
+      lldp_port_id_subtype:d.lldp_port_id_subtype,
+      lldp_port_id_override:String(d.lldp_port_id_override??'').trim()||null,
+      lldp_port_desc_override:String(d.lldp_port_desc_override??'').trim()||null,
+      lldp_tx_tlvs,
+      pvid:Number(d.pvid),
+      admitted:parseVlans(d.admitted),
+      forbidden:parseVlans(d.forbidden),
+      speed:Number(d.speed),
+      mtu:Number(d.mtu),
+      admin_up:!!d.admin_up,
+      forced_down:!!d.forced_down,
+      shared_partner:!!d.shared_partner,
+      link_notifications:!!d.link_notifications,
+      authentication:{control:d.auth_control,method:d.auth_method,host_mode:d.auth_host_mode,fallback_no_supplicant:!!d.auth_no_supplicant,fallback_reject:!!d.auth_reject},
+    };
     if(untaggedEdited)payload.untagged=parseVlans(d.untagged);
     await commit(`/ports/${id}`,'PATCH',payload);
   },'Apply',cur.configuration_revision,dismissForm,{label:'Delete port',onClick:()=>openDeletePort(id)});
   wireSpeedPreset(dialog);
+  wireLldpTlvPresets(dialog,'lldp_tlv_');
   const pvid=dialog.querySelector<HTMLSelectElement>('[name=pvid]')!,admitted=dialog.querySelector<HTMLInputElement>('[name=admitted]')!,untagged=dialog.querySelector<HTMLInputElement>('[name=untagged]')!,forbidden=dialog.querySelector<HTMLInputElement>('[name=forbidden]')!;
   const matrix=dialog.querySelector<HTMLDivElement>('#vlan-matrix')!;
+  const nameInp=dialog.querySelector<HTMLInputElement>('[name=name]')!,aliasInp=dialog.querySelector<HTMLInputElement>('[name=alias]')!;
   const modeSel=dialog.querySelector<HTMLSelectElement>('[name=mode]')!,sharedWrap=dialog.querySelector<HTMLElement>('#port-shared-wrap')!;
   const authControl=dialog.querySelector<HTMLSelectElement>('[name=auth_control]')!,authDetails=dialog.querySelector<HTMLElement>('#port-auth-details')!;
+  const lldpSection=dialog.querySelector<HTMLDetailsElement>('#port-lldp-section')!;
+  const lldpModeSel=dialog.querySelector<HTMLSelectElement>('[name=lldp_mode]')!;
+  const lldpNotifyWrap=dialog.querySelector<HTMLElement>('#port-lldp-notify-wrap')!;
+  const lldpTxDetails=dialog.querySelector<HTMLElement>('#port-lldp-tx-details')!;
+  const lldpSubtypeSel=dialog.querySelector<HTMLSelectElement>('[name=lldp_port_id_subtype]')!;
+  const lldpOverrideInp=dialog.querySelector<HTMLInputElement>('[name=lldp_port_id_override]')!;
+  const lldpDescOverrideInp=dialog.querySelector<HTMLInputElement>('[name=lldp_port_desc_override]')!;
+  const lldpPreviewEl=dialog.querySelector<HTMLElement>('#port-lldp-preview')!;
+  const applyLldpDom=()=>{
+    lldpSection.open=lldpState.open;
+    lldpTxDetails.hidden=!lldpState.showTx;
+    lldpNotifyWrap.hidden=!lldpState.showNotify;
+  };
+  const syncLldpPreview=()=>{
+    const subtype=lldpSubtypeSel.value as LldpPortIdSubtype;
+    const baseParams={
+      subtype,
+      portName:nameInp.value,
+      portAlias:aliasInp.value,
+      bridgePort:p.bridge_port,
+      ifIndex:p.if_index,
+      switchName:cur.switch.name,
+      baseMac:cur.switch.base_mac,
+      managementIp:cur.switch.management_ip,
+      snmpHost:cur.snmp.host,
+      vlans:allVlans,
+    };
+    const autoId=resolveAutoLldpPortId(baseParams);
+    lldpOverrideInp.placeholder=`Auto (${autoId})`;
+    lldpOverrideInp.title=portIdSubtypeMeta(subtype).hint;
+    lldpPreviewEl.textContent=resolveLldpPortId({...baseParams,override:lldpOverrideInp.value});
+    const autoDesc=resolveLldpPortDesc({portAlias:aliasInp.value,portName:nameInp.value});
+    lldpDescOverrideInp.placeholder=`Auto (${autoDesc})`;
+  };
   const syncVisibility=()=>{
     sharedWrap.hidden=modeSel.value!=='shared';
     authDetails.hidden=authControl.value==='force-authorized';
   };
+  lldpSection.addEventListener('toggle',()=>{
+    lldpState=applyManualLldpToggle(lldpState,lldpSection.open);
+  });
+  lldpModeSel.addEventListener('change',()=>{
+    lldpState=applyLldpModeChange(lldpState,lldpModeSel.value as LldpMode);
+    applyLldpDom();
+  });
+  for(const el of [lldpSubtypeSel,lldpOverrideInp,nameInp,aliasInp]){
+    el.addEventListener(el.tagName==='SELECT'?'change':'input',syncLldpPreview);
+  }
   modeSel.addEventListener('change',syncVisibility);
   authControl.addEventListener('change',syncVisibility);
   syncVisibility();
+  applyLldpDom();
+  syncLldpPreview();
   const renderMatrix=()=>{
     const curPvid=Number(pvid.value),adm=new Set(safeVids(admitted.value)),unt=new Set(safeVids(untagged.value)),forb=new Set(safeVids(forbidden.value));
     const allVids=allVlans.map(v=>v.vid);
@@ -3424,20 +3584,49 @@ function bulkConfigurePorts(){
       ${select('Admin state','bulk_admin',opt('','Leave unchanged',true)+opt('up','Admin up')+opt('down','Admin down'))}
       ${select('Forced link fault','bulk_fault',opt('','Leave unchanged',true)+opt('off','Clear link fault')+opt('on','Force link down'))}
       ${select('Link speed','bulk_speed',opt('','Leave unchanged',true)+SPEED_PRESETS.map(([v,lbl])=>opt(String(v),lbl)).join(''))}
-      ${select('LLDP mode','bulk_lldp',opt('','Leave unchanged',true)+opt('txAndRx','TX and RX')+opt('txOnly','TX only')+opt('rxOnly','RX only')+opt('disabled','Disabled'))}
     </div>
     <fieldset class="form-section"><legend>VLAN assignment</legend>
       ${select('Preset','bulk_vlan_mode',opt('','Leave unchanged',true)+opt('access','Access port')+opt('trunk','Trunk port'))}
       <div id="bulk-vlan-access" class="form-grid" hidden>${select('Access VLAN','bulk_access_vid',allVlans.map(v=>opt(v.vid,`${v.vid} · ${v.name}`,v.vid===1)).join(''))}</div>
       <div id="bulk-vlan-trunk" class="form-grid" hidden>${select('Native PVID','bulk_trunk_pvid',allVlans.map(v=>opt(v.vid,`${v.vid} · ${v.name}`,v.vid===1)).join(''))}${input('Allowed','bulk_trunk_admitted',allVlans.map(v=>v.vid).join(', '),'text','placeholder="e.g. 1, 100"')}</div>
-    </fieldset>`,async (f,commit)=>{
+    </fieldset>
+    <details id="bulk-lldp-section" class="form-section form-section-collapsible">
+      <summary>${uiIcon('chevron-right','disclosure-chevron')}<span>LLDP</span></summary>
+      <div class="form-section-body">
+        <div class="form-grid">
+          ${select('Mode','bulk_lldp',opt('','Leave unchanged',true)+opt('txAndRx','TX and RX')+opt('txOnly','TX only')+opt('rxOnly','RX only')+opt('disabled','Disabled'))}
+          <div id="bulk-lldp-notify-wrap">${select('Notifications','bulk_lldp_notify',opt('','Leave unchanged',true)+opt('on','Enabled')+opt('off','Disabled'))}</div>
+        </div>
+        <div id="bulk-lldp-tx-details">
+          <div class="form-grid">
+            ${select('Port ID subtype','bulk_lldp_subtype',opt('','Leave unchanged',true)+LLDP_PORT_ID_SUBTYPES.map(s=>opt(s.value,s.label)).join(''))}
+            ${select('TLVs to transmit','bulk_lldp_tlv_mode',opt('','Leave unchanged',true)+opt('replace','Replace selected TLVs…'))}
+          </div>
+          <div id="bulk-lldp-tlv-picker" hidden>${renderLldpTlvCheckboxes('bulk_lldp_tlv_',DEFAULT_LLDP_TX_TLVS,'Selected TLVs')}</div>
+        </div>
+      </div>
+    </details>`,async (f,commit)=>{
     const d=data(f),body:any={port_ids:ids};
     if(d.bulk_admin==='up')body.admin_up=true;
     else if(d.bulk_admin==='down')body.admin_up=false;
     if(d.bulk_fault==='on')body.forced_down=true;
     else if(d.bulk_fault==='off')body.forced_down=false;
     if(d.bulk_speed)body.speed=Number(d.bulk_speed);
-    if(d.bulk_lldp)body.lldp_mode=d.bulk_lldp;
+    const bulkMode=(d.bulk_lldp as LldpMode|'');
+    const bulkVis=bulkLldpSectionVisibility(bulkMode);
+    if(bulkMode)body.lldp_mode=bulkMode;
+    if(bulkVis.showNotify){
+      if(d.bulk_lldp_notify==='on')body.lldp_notification_enable=true;
+      else if(d.bulk_lldp_notify==='off')body.lldp_notification_enable=false;
+    }
+    if(bulkVis.showTx){
+      if(d.bulk_lldp_subtype)body.lldp_port_id_subtype=d.bulk_lldp_subtype;
+      if(d.bulk_lldp_tlv_mode==='replace'){
+        const tlvs:Record<string,boolean>={};
+        for(const k of LLDP_TLV_KEYS)tlvs[k]=Boolean(d[`bulk_lldp_tlv_${k}`]);
+        body.lldp_tx_tlvs=tlvs;
+      }
+    }
     if(d.bulk_vlan_mode==='access'){
       const vid=Number(d.bulk_access_vid);
       body.pvid=vid;body.admitted=[vid];body.untagged=[vid];body.forbidden=[];
@@ -3452,9 +3641,27 @@ function bulkConfigurePorts(){
     selectedPorts.clear();
     return `Updated ${ids.length} port${ids.length===1?'':'s'}`;
   },'Apply to selected ports');
+  wireLldpTlvPresets(dialog,'bulk_lldp_tlv_');
   const vmode=dialog.querySelector<HTMLSelectElement>('[name=bulk_vlan_mode]')!,acc=dialog.querySelector<HTMLElement>('#bulk-vlan-access')!,trk=dialog.querySelector<HTMLElement>('#bulk-vlan-trunk')!;
   const syncV=()=>{acc.hidden=vmode.value!=='access';trk.hidden=vmode.value!=='trunk';};
   vmode.addEventListener('change',syncV);syncV();
+  const bulkLldpSection=dialog.querySelector<HTMLDetailsElement>('#bulk-lldp-section')!;
+  const bulkLldpSel=dialog.querySelector<HTMLSelectElement>('[name=bulk_lldp]')!;
+  const bulkLldpNotify=dialog.querySelector<HTMLElement>('#bulk-lldp-notify-wrap')!;
+  const bulkLldpTx=dialog.querySelector<HTMLElement>('#bulk-lldp-tx-details')!;
+  const bulkLldpTlvMode=dialog.querySelector<HTMLSelectElement>('[name=bulk_lldp_tlv_mode]')!;
+  const bulkLldpTlvPicker=dialog.querySelector<HTMLElement>('#bulk-lldp-tlv-picker')!;
+  const syncBulkLldp=(fromModeChange=false)=>{
+    const m=bulkLldpSel.value as LldpMode|'';
+    const vis=bulkLldpSectionVisibility(m);
+    if(fromModeChange&&(m==='txAndRx'||m==='txOnly'))bulkLldpSection.open=true;
+    bulkLldpTx.hidden=!vis.showTx;
+    bulkLldpNotify.hidden=!vis.showNotify;
+    bulkLldpTlvPicker.hidden=bulkLldpTlvMode.value!=='replace';
+  };
+  bulkLldpSel.addEventListener('change',()=>syncBulkLldp(true));
+  bulkLldpTlvMode.addEventListener('change',()=>syncBulkLldp(false));
+  syncBulkLldp(false);
 }
 function occupiedLabIps(extra:Iterable<string>=[]):Set<string>{
   const used=new Set<string>(extra);
@@ -4023,8 +4230,8 @@ function editGroup(id?:string){
 function editTarget(id?:string){
   const cur=state!;
   const t=id?cur.targets[id]:undefined,initial=t?cur.credentials[t.credential_id]:undefined;
-  form(t?'Edit trap destination':'Add trap destination',`<div class="form-grid">${input('Destination IP address','address',t?.address??'127.0.0.1','text','required')}${input('UDP port','port',t?.port??162,'number','min="1" max="65535"')}${select('SNMP version','version',opt('2c','v2c',initial?.version!=='3')+opt('3','v3',initial?.version==='3'))}${select('Credential','credential_mode',opt('existing','Select existing')+opt('new','Create new'))}</div><div id="target-credential"></div>${input('Local source IP','source_address',t?.source_address??'','text','placeholder="Auto"')}<div class="checks">${check('Destination enabled','enabled',t?.enabled??true)}${['coldStart','linkUp','linkDown'].map(kind=>check(kind,kind,t?.types.includes(kind)??true)).join('')}</div>`,async (f,commit)=>{
-    const d=data(f);const payload:any={address:d.address,port:Number(d.port),source_address:d.source_address||null,enabled:!!d.enabled,types:['coldStart','linkUp','linkDown'].filter(k=>d[k])};
+  form(t?'Edit trap destination':'Add trap destination',`<div class="form-grid">${input('Destination IP address','address',t?.address??'127.0.0.1','text','required')}${input('UDP port','port',t?.port??162,'number','min="1" max="65535"')}${select('SNMP version','version',opt('2c','v2c',initial?.version!=='3')+opt('3','v3',initial?.version==='3'))}${select('Credential','credential_mode',opt('existing','Select existing')+opt('new','Create new'))}</div><div id="target-credential"></div>${input('Local source IP','source_address',t?.source_address??'','text','placeholder="Auto"')}<div class="checks">${check('Destination enabled','enabled',t?.enabled??true)}${['coldStart','linkUp','linkDown'].map(kind=>check(kind,kind,t?.types.includes(kind)??true)).join('')}${check('lldpRemTablesChange','lldpRemTablesChange',t?.types.includes('lldpRemTablesChange')??false)}</div>`,async (f,commit)=>{
+    const d=data(f);const payload:any={address:d.address,port:Number(d.port),source_address:d.source_address||null,enabled:!!d.enabled,types:['coldStart','linkUp','linkDown','lldpRemTablesChange'].filter(k=>d[k])};
     if(d.credential_mode==='new')payload.new_credential=credentialData(d);else payload.credential_id=d.credential_id;
     await commit(id?`/notifications/targets/${id}`:'/notifications/targets',id?'PUT':'POST',payload);
   },'Apply',cur.configuration_revision,dismissForm,id?{label:'Delete',onClick:()=>openDeleteRecord('delete-target',id)}:undefined);

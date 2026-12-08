@@ -1354,7 +1354,15 @@ class Engine:
         if action == "port-edit":
             pid, patch = d["id"], d["patch"]
             p = get(cfg.ports, pid)
-            require(not set(patch) - {"name", "alias", "admin_up", "mode", "shared_partner", "forced_down", "speed", "mtu", "pvid", "admitted", "untagged", "forbidden", "link_notifications", "lldp_mode", "authentication"}, "Unsupported port field", 422)
+            lldp_fields = {
+                "lldp_mode", "lldp_notification_enable", "lldp_port_id_subtype",
+                "lldp_port_id_override", "lldp_port_desc_override", "lldp_tx_tlvs",
+            }
+            require(not set(patch) - ({"name", "alias", "admin_up", "mode", "shared_partner", "forced_down", "speed", "mtu", "pvid", "admitted", "untagged", "forbidden", "link_notifications", "authentication"} | lldp_fields), "Unsupported port field", 422)
+            if isinstance(patch.get("lldp_tx_tlvs"), dict):
+                if any(v is None for v in patch["lldp_tx_tlvs"].values()):
+                    configuration_error("LLDP TLV transmit flags must be boolean values")
+                patch = {**patch, "lldp_tx_tlvs": {**p.lldp_tx_tlvs.model_dump(), **patch["lldp_tx_tlvs"]}}
             if patch.get("mode") == "shared" and p.mode != "shared":
                 patch = {**patch, "shared_partner": True}
             if patch.get("mode") == "direct":
@@ -1365,12 +1373,13 @@ class Engine:
             if {"pvid", "admitted", "untagged", "forbidden"} & patch.keys():
                 cfg.check_port(pid, cfg.ports[pid])
             changed = {name for name in patch if getattr(cfg.ports[pid], name) != getattr(p, name)}
-            if changed - {"name", "alias", "link_notifications", "lldp_mode"}:
+            if changed - ({"name", "alias", "link_notifications"} | lldp_fields):
                 ps.add(pid)
         elif action == "port-bulk-edit":
             port_ids, base_patch = d["port_ids"], d["patch"]
             require(bool(port_ids), "Select at least one port", 422)
-            allowed = {"admin_up", "mode", "shared_partner", "forced_down", "speed", "mtu", "pvid", "admitted", "untagged", "forbidden", "link_notifications", "lldp_mode", "authentication"}
+            bulk_lldp_fields = {"lldp_mode", "lldp_notification_enable", "lldp_port_id_subtype", "lldp_tx_tlvs"}
+            allowed = {"admin_up", "mode", "shared_partner", "forced_down", "speed", "mtu", "pvid", "admitted", "untagged", "forbidden", "link_notifications", "authentication"} | bulk_lldp_fields
             require(not set(base_patch) - allowed, "Unsupported bulk port field", 422)
             require(bool(base_patch), "Choose at least one setting to update", 422)
             seen = []
@@ -1380,6 +1389,10 @@ class Engine:
             for pid in seen:
                 p = get(cfg.ports, pid)
                 patch = dict(base_patch)
+                if isinstance(patch.get("lldp_tx_tlvs"), dict):
+                    if any(v is None for v in patch["lldp_tx_tlvs"].values()):
+                        configuration_error("LLDP TLV transmit flags must be boolean values")
+                    patch["lldp_tx_tlvs"] = {**p.lldp_tx_tlvs.model_dump(), **patch["lldp_tx_tlvs"]}
                 if patch.get("mode") == "shared" and p.mode != "shared":
                     patch["shared_partner"] = True
                 if patch.get("mode") == "direct":
@@ -1390,7 +1403,7 @@ class Engine:
                 if {"pvid", "admitted", "untagged", "forbidden"} & patch.keys():
                     cfg.check_port(pid, cfg.ports[pid])
                 changed = {name for name in patch if getattr(cfg.ports[pid], name) != getattr(p, name)}
-                if changed - {"link_notifications", "lldp_mode"}:
+                if changed - ({"link_notifications"} | bulk_lldp_fields):
                     ps.add(pid)
             return {"updated": len(seen), "port_ids": seen}
         elif action == "vlan-create":
@@ -1697,6 +1710,30 @@ class Engine:
             old_peers = s.link_peers
             boot_sync = bool(d.get("boot"))
             raw_peers = d.get("link_peers", {})
+            def _notify_lldp_change(port_id: str) -> None:
+                port_obj = cfg.ports.get(port_id)
+                if boot_sync or port_obj is None or not port_obj.lldp_notification_enable:
+                    return
+                s.notify(
+                    "lldpRemTablesChange",
+                    enabled=True,
+                    port_id=port_id,
+                    inserts=s.lldp_stats["inserts"] % 2**32,
+                    deletes=s.lldp_stats["deletes"] % 2**32,
+                    drops=s.lldp_stats["drops"] % 2**32,
+                    ageouts=s.lldp_stats["ageouts"] % 2**32,
+                )
+
+            def _same_msap(a: dict, b: dict) -> bool:
+                if a["chassis_mac"] != b["chassis_mac"]:
+                    return False
+                if "port_id_hex" in a and "port_id_hex" in b:
+                    return (
+                        a.get("port_id_subtype_code", 5) == b.get("port_id_subtype_code", 5)
+                        and a["port_id_hex"] == b["port_id_hex"]
+                    )
+                return a["port_name"] == b["port_name"]
+
             for pid, peer in raw_peers.items():
                 if pid not in cfg.ports:
                     continue
@@ -1711,14 +1748,15 @@ class Engine:
                     s.lldp_stats["last_change"] = 0 if boot_sync else s.uptime()
                     if not boot_sync:
                         s.event("lldp-neighbor-add", port_id=pid, remote_sys_name=new_nb["sys_name"], remote_port=new_nb["port_name"])
+                        _notify_lldp_change(pid)
                 elif old_nb is not None and new_nb is None:
                     s.lldp_stats["deletes"] += 1
                     s.lldp_stats["last_change"] = s.uptime()
                     if not boot_sync:
                         s.event("lldp-neighbor-remove", port_id=pid, remote_sys_name=old_nb["sys_name"], remote_port=old_nb["port_name"])
+                        _notify_lldp_change(pid)
                 elif old_nb is not None and new_nb is not None:
-                    same_id = (old_nb["chassis_mac"] == new_nb["chassis_mac"] and old_nb["port_name"] == new_nb["port_name"])
-                    if same_id:
+                    if _same_msap(old_nb, new_nb):
                         new_nb["rem_index"] = old_nb["rem_index"]
                         if new_nb != old_nb:
                             s.lldp_stats["last_change"] = s.uptime()
@@ -1732,6 +1770,7 @@ class Engine:
                         if not boot_sync:
                             s.event("lldp-neighbor-remove", port_id=pid, remote_sys_name=old_nb["sys_name"], remote_port=old_nb["port_name"])
                             s.event("lldp-neighbor-add", port_id=pid, remote_sys_name=new_nb["sys_name"], remote_port=new_nb["port_name"])
+                            _notify_lldp_change(pid)
                 new_peers[pid] = peer_copy
             for pid, old_peer in old_peers.items():
                 if pid not in new_peers and old_peer.get("lldp_neighbor") is not None:
@@ -1740,6 +1779,7 @@ class Engine:
                     s.lldp_stats["last_change"] = s.uptime()
                     if not boot_sync and pid in cfg.ports:
                         s.event("lldp-neighbor-remove", port_id=pid, remote_sys_name=old_nb["sys_name"], remote_port=old_nb["port_name"])
+                        _notify_lldp_change(pid)
             s.link_peers = new_peers
             if "stp" in d and d["stp"] is not None:
                 prev_stp = s.stp_state

@@ -41,6 +41,8 @@ from .models import (
     initial_configuration,
     port_mac,
     random_switch_base_mac,
+    resolve_lldp_port_desc,
+    resolve_lldp_port_id,
     switch_l3_interfaces,
     uid,
 )
@@ -822,13 +824,33 @@ class Topology:
                 )
                 neighbor = None
                 if lldp_rx:
+                    subtype_code, port_id_bytes, port_id_display = resolve_lldp_port_id(peer_cfg, peer_port)
+                    tlvs = peer_port.lldp_tx_tlvs
+                    vlan_names = (
+                        [
+                            {"vid": vid, "name": peer_cfg.vlans[vid].name or f"VLAN{vid:04d}"}
+                            for vid in sorted(peer_port.admitted)
+                            if vid in peer_cfg.vlans and vid not in peer_port.forbidden
+                        ]
+                        if tlvs.vlan_name
+                        else []
+                    )
                     neighbor = {
                         "chassis_mac": peer_cfg.switch.base_mac,
-                        "port_name": peer_port.name,
-                        "port_desc": peer_port.alias or peer_port.name,
-                        "sys_name": peer_cfg.switch.name,
-                        "sys_descr": peer_cfg.switch.identity.sys_descr,
-                        "management_ip": effective_management_ip(peer_cfg),
+                        "port_id_subtype": peer_port.lldp_port_id_subtype,
+                        "port_id_subtype_code": subtype_code,
+                        "port_id": port_id_display,
+                        "port_id_hex": port_id_bytes.hex(),
+                        "port_name": port_id_display,
+                        "port_desc": resolve_lldp_port_desc(peer_port) if tlvs.port_desc else "",
+                        "sys_name": peer_cfg.switch.name if tlvs.sys_name else "",
+                        "sys_descr": peer_cfg.switch.identity.sys_descr if tlvs.sys_desc else "",
+                        "sys_cap_supported": ["bridge"] if tlvs.sys_cap else [],
+                        "sys_cap_enabled": ["bridge"] if tlvs.sys_cap else [],
+                        "management_ip": effective_management_ip(peer_cfg) if tlvs.mgmt_addr else None,
+                        "port_vlan_id": peer_port.pvid if tlvs.port_vlan else None,
+                        "vlan_names": vlan_names,
+                        "max_frame_size": min(peer_port.mtu + 18, 65535) if tlvs.max_frame_size else None,
                     }
                 peer_entry = {
                     "link_id": lid,

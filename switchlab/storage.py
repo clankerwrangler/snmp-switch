@@ -67,7 +67,24 @@ def _complete_shape(value, normalized):
 _ADDITIVE_LAB_SWITCH_FIELDS = {"powered_on": True}
 _ADDITIVE_LAB_RADIUS_FIELDS = {"certificate_authorities": {}}
 _ADDITIVE_SWITCH_FIELDS = {"management_ip": None, "lldp_enabled": True, "arp_aging_seconds": 300}
-_ADDITIVE_PORT_FIELDS = {"lldp_mode": "txAndRx"}
+_ADDITIVE_PORT_LLDP_TLVS = {
+    "port_desc": True,
+    "sys_name": True,
+    "sys_desc": True,
+    "sys_cap": True,
+    "mgmt_addr": True,
+    "port_vlan": False,
+    "vlan_name": False,
+    "max_frame_size": False,
+}
+_ADDITIVE_PORT_FIELDS = {
+    "lldp_mode": "txAndRx",
+    "lldp_notification_enable": False,
+    "lldp_port_id_subtype": "interfaceName",
+    "lldp_port_id_override": None,
+    "lldp_port_desc_override": None,
+    "lldp_tx_tlvs": _ADDITIVE_PORT_LLDP_TLVS,
+}
 _ADDITIVE_RADIUS_FIELDS = {"accept_non_rfc_attributes": True}
 _ADDITIVE_STARTUP_FIELDS = {"static_arp": {}}
 
@@ -98,7 +115,7 @@ def compose_configuration(lab, startup, *, legacy=False):
     for pid, policy in startup_norm["ports"].items():
         if not isinstance(policy, dict):
             raise ValueError("Invalid stored configuration fragment")
-        normalized_policy = {**_ADDITIVE_PORT_FIELDS, **policy}
+        normalized_policy = {**copy.deepcopy(_ADDITIVE_PORT_FIELDS), **policy}
         _shape(normalized_policy, set(Port.model_fields) - set(LAB_PORT_FIELDS))
         startup_ports[pid] = normalized_policy
     logical = reconciled_startup({**startup_norm, "switch": startup_switch, "radius": startup_radius, "ports": startup_ports}, lab["ports"])

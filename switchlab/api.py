@@ -41,7 +41,7 @@ from .certsrv import (
     test_connection as certsrv_test_connection,
 )
 from .csr import generate_csr, private_key_spki, validate_csr_parameters
-from .models import CertificateAuthority, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Link, Port, Record, SnmpSettings, Source, StaticArpEntry, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip
+from .models import CertificateAuthority, Credential, CredentialAuth, AccessGroup, PollingAccess, WritingAccess, Endpoint, Link, LldpTxTlvs, Port, Record, SnmpSettings, Source, StaticArpEntry, Switch, Target, View, RadiusSettings, RadiusServer, RadiusMaterial, SupplicantProfile, SupplicantTemplate, AccountingSettings, DynamicSettings, DynamicSender, effective_management_ip, resolve_lldp_port_desc, resolve_lldp_port_id
 from .common import fixed_port, require
 from .storage import Store, StorageFault, RollbackFailed, CommitUncertain
 from .management import Management, RoutePermissions, ROLE_PERMISSIONS, ACTION_PERMISSIONS, PUBLIC_ROUTES, ViewerConflict, SessionCapacity
@@ -131,14 +131,29 @@ def patch_model(name, model, fields):
     return create_model(name, __base__=Revision, **{k: (model.model_fields[k].annotation | None, None) for k in fields})
 
 
+LldpTxTlvsPatch = create_model(
+    "LldpTxTlvsPatch",
+    __base__=Record,
+    **{k: (bool | None, None) for k in LldpTxTlvs.model_fields},
+)
 PortCreate = patch_model("PortCreate", Port, ["name", "speed", "mtu"])
-PortPatch = patch_model("PortPatch", Port, [k for k in Port.model_fields if k not in ("id", "bridge_port", "if_index")])
-_BULK_PORT_FIELDS = [k for k in Port.model_fields if k not in ("id", "name", "alias", "bridge_port", "if_index")]
+_PORT_PATCH_FIELDS = [k for k in Port.model_fields if k not in ("id", "bridge_port", "if_index", "lldp_tx_tlvs")]
+PortPatch = create_model(
+    "PortPatch",
+    __base__=Revision,
+    **{k: (Port.model_fields[k].annotation | None, None) for k in _PORT_PATCH_FIELDS},
+    lldp_tx_tlvs=(LldpTxTlvsPatch | None, None),
+)
+_BULK_PORT_FIELDS = [
+    k for k in Port.model_fields
+    if k not in ("id", "name", "alias", "bridge_port", "if_index", "lldp_port_id_override", "lldp_port_desc_override", "lldp_tx_tlvs")
+]
 PortBulkPatch = create_model(
     "PortBulkPatch",
     __base__=Revision,
     port_ids=(list[str], Field(min_length=1, max_length=512)),
     **{k: (Port.model_fields[k].annotation | None, None) for k in _BULK_PORT_FIELDS},
+    lldp_tx_tlvs=(LldpTxTlvsPatch | None, None),
 )
 EndpointPatch = patch_model("EndpointPatch", Endpoint, ["name", "metadata", "active", "sources"])
 SwitchPatch = patch_model("SwitchPatch", Switch, [k for k in Switch.model_fields if k not in ("id", "port_count", "next_bridge_port", "next_if_index", "powered_on")])
@@ -1402,6 +1417,22 @@ def create_app(store=None, configuration=None):
         eng = app.state.topology.get_engine(id)
         s = eng.state
         cfg = s.cfg
+        local_ports = []
+        for p in sorted(cfg.ports.values(), key=lambda item: item.bridge_port):
+            subtype_code, port_id_bytes, port_id_display = resolve_lldp_port_id(cfg, p)
+            local_ports.append({
+                "port_id": p.id,
+                "bridge_port": p.bridge_port,
+                "name": p.name,
+                "lldp_mode": p.lldp_mode,
+                "notification_enable": p.lldp_notification_enable,
+                "port_id_subtype": p.lldp_port_id_subtype,
+                "port_id_subtype_code": subtype_code,
+                "advertised_port_id": port_id_display,
+                "advertised_port_id_hex": port_id_bytes.hex(),
+                "advertised_port_desc": resolve_lldp_port_desc(p),
+                "tx_tlvs": p.lldp_tx_tlvs.model_dump(mode="json"),
+            })
         return {
             "switch_id": id,
             "lldp_enabled": cfg.switch.lldp_enabled,
@@ -1410,6 +1441,7 @@ def create_app(store=None, configuration=None):
                 "sys_name": cfg.switch.name,
                 "sys_descr": cfg.switch.identity.sys_descr,
                 "management_ip": effective_management_ip(cfg),
+                "ports": local_ports,
             },
             "stats": s.lldp_stats.copy(),
             "neighbors": eng.lldp_snapshot(),

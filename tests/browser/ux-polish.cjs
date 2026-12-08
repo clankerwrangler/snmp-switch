@@ -257,6 +257,36 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   await dialog.locator('[data-vlan-mode=trunk]').click();
   await dialog.locator('input[name=_matrix_pvid][value="100"]').check();
   await dialog.locator('button[data-vid="200"][data-vlan-state="forbidden"]').click();
+  // LLDP section sits at the bottom, has a clean quiet header, expands when TX is active,
+  // collapses TX controls on rxOnly/disabled while keeping saved choices intact, and respects manual toggle.
+  const lldpSection = dialog.locator('#port-lldp-section');
+  assert.equal((await lldpSection.locator('> summary').textContent()).trim(), 'LLDP');
+  assert.equal(await dialog.evaluate(d => d.querySelectorAll('.form-section').item(d.querySelectorAll('.form-section').length - 1)?.id), 'port-lldp-section');
+  assert.equal(await lldpSection.evaluate(el => el.open), true);
+  assert.equal(await dialog.locator('#port-lldp-tx-details').isVisible(), true);
+  await dialog.locator('input[name=lldp_tlv_port_vlan]').check();
+  await dialog.locator('select[name=lldp_port_id_subtype]').selectOption('macAddress');
+  assert.match(await dialog.locator('#port-lldp-preview').textContent(), /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/);
+  await dialog.locator('select[name=lldp_mode]').selectOption('rxOnly');
+  assert.equal(await lldpSection.evaluate(el => el.open), true);
+  assert.equal(await dialog.locator('#port-lldp-tx-details').isVisible(), false);
+  assert.equal(await dialog.locator('#port-lldp-notify-wrap').isVisible(), true);
+  await dialog.locator('select[name=lldp_mode]').selectOption('disabled');
+  assert.equal(await dialog.locator('#port-lldp-tx-details').isVisible(), false);
+  assert.equal(await dialog.locator('#port-lldp-notify-wrap').isVisible(), false);
+  await dialog.locator('select[name=lldp_mode]').selectOption('txAndRx');
+  assert.equal(await dialog.locator('#port-lldp-tx-details').isVisible(), true);
+  assert.equal(await dialog.locator('input[name=lldp_tlv_port_vlan]').isChecked(), true);
+  assert.equal(await dialog.locator('select[name=lldp_port_id_subtype]').inputValue(), 'macAddress');
+  // Manual collapse is preserved across unrelated field edits.
+  await lldpSection.locator('> summary').click();
+  assert.equal(await lldpSection.evaluate(el => el.open), false);
+  await dialog.locator('select[name=mode]').selectOption('shared');
+  await dialog.locator('select[name=mode]').selectOption('direct');
+  assert.equal(await lldpSection.evaluate(el => el.open), false);
+  await lldpSection.locator('> summary').click();
+  await dialog.locator('select[name=lldp_port_id_subtype]').selectOption('interfaceName');
+  await dialog.locator('input[name=lldp_tlv_port_vlan]').uncheck();
   await screenshot('ux-port-config-desktop.png', false);
   await dialog.getByRole('button', {name: 'Apply', exact: true}).click();
   await dialog.waitFor({state: 'hidden'});
@@ -300,6 +330,10 @@ module.exports = async function uxPolishChecks({page, screenshot}) {
   }
   await page.locator('.multi-port-detail').getByRole('button', {name: 'Bulk configure 2 ports', exact: true}).click();
   await dialog.locator('select[name=bulk_speed]').selectOption('2500000000');
+  const bulkLldp = dialog.locator('#bulk-lldp-section');
+  assert.equal((await bulkLldp.locator('> summary').textContent()).trim(), 'LLDP');
+  assert.equal(await bulkLldp.evaluate(el => el.open), false);
+  await bulkLldp.locator('> summary').click();
   await dialog.locator('select[name=bulk_lldp]').selectOption('txOnly');
   await dialog.locator('select[name=bulk_vlan_mode]').selectOption('access');
   await dialog.locator('select[name=bulk_access_vid]').selectOption('100');

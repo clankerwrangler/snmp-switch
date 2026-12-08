@@ -592,7 +592,7 @@ class SnmpAdapter:
             self._close_senders()
             for k, c in self.configured.items():
                 config.delete_vacm_user(self.snmp, 2 if c["version"] == "2c" else 3,
-                    wire_name(k) if c["version"] == "2c" else c["username"], c["security_level"], notifySubTree=(1,3,6))
+                    wire_name(k) if c["version"] == "2c" else c["username"], c["security_level"], notifySubTree=(1,))
                 if c["version"] == "2c":
                     config.delete_v1_system(self.snmp, wire_name(k))
                 else:
@@ -607,7 +607,7 @@ class SnmpAdapter:
                         privProtocol=PRIV_PROTOCOLS[c["priv_protocol"]] if c["security_level"] == "authPriv" else config.USM_PRIV_NONE,
                         privKey=c["priv_key"] if c["security_level"] == "authPriv" else None)
                 config.add_vacm_user(self.snmp, 2 if c["version"] == "2c" else 3,
-                        wire_name(k) if c["version"] == "2c" else c["username"], c["security_level"], notifySubTree=(1,3,6))
+                        wire_name(k) if c["version"] == "2c" else c["username"], c["security_level"], notifySubTree=(1,))
             self.configured = current
         binding = (s.cfg.snmp.host, listen_port("snmp", s.cfg.snmp.port))
         policies = [incoming_policy(s.cfg, c) for c in s.cfg.credentials.values() if c.enabled]
@@ -869,12 +869,22 @@ class SnmpAdapter:
             e, tid = item["event"], item["target_id"]
             status = "locally-failed"
             if tid in self.send_transports:
-                fields = [(oid("1.3.6.1.2.1.1.3.0"), a.TimeTicks(e["uptime"])),
-                          (oid("1.3.6.1.6.3.1.1.4.1.0"), a.ObjectIdentifier("1.3.6.1.6.3.1.1.5."+str({"coldStart":1,"linkDown":3,"linkUp":4}[e["kind"]])))]
-                if e["kind"] != "coldStart":
-                    fields.extend([(oid("1.3.6.1.2.1.2.2.1.1")+(e["if_index"],), a.Integer32(e["if_index"])),
-                        (oid("1.3.6.1.2.1.2.2.1.7")+(e["if_index"],), a.Integer32(e["admin"])),
-                        (oid("1.3.6.1.2.1.2.2.1.8")+(e["if_index"],), a.Integer32(e["before"] if e["kind"] == "linkDown" else e["after"]))])
+                if e["kind"] == "lldpRemTablesChange":
+                    fields = [
+                        (oid("1.3.6.1.2.1.1.3.0"), a.TimeTicks(e["uptime"])),
+                        (oid("1.3.6.1.6.3.1.1.4.1.0"), a.ObjectIdentifier("1.0.8802.1.1.2.0.0.1")),
+                        (oid("1.0.8802.1.1.2.1.2.2.0"), a.Gauge32(e["inserts"] % 2**32)),
+                        (oid("1.0.8802.1.1.2.1.2.3.0"), a.Gauge32(e["deletes"] % 2**32)),
+                        (oid("1.0.8802.1.1.2.1.2.4.0"), a.Gauge32(e["drops"] % 2**32)),
+                        (oid("1.0.8802.1.1.2.1.2.5.0"), a.Gauge32(e["ageouts"] % 2**32)),
+                    ]
+                else:
+                    fields = [(oid("1.3.6.1.2.1.1.3.0"), a.TimeTicks(e["uptime"])),
+                              (oid("1.3.6.1.6.3.1.1.4.1.0"), a.ObjectIdentifier("1.3.6.1.6.3.1.1.5."+str({"coldStart":1,"linkDown":3,"linkUp":4}[e["kind"]])))]
+                    if e["kind"] != "coldStart":
+                        fields.extend([(oid("1.3.6.1.2.1.2.2.1.1")+(e["if_index"],), a.Integer32(e["if_index"])),
+                            (oid("1.3.6.1.2.1.2.2.1.7")+(e["if_index"],), a.Integer32(e["admin"])),
+                            (oid("1.3.6.1.2.1.2.2.1.8")+(e["if_index"],), a.Integer32(e["before"] if e["kind"] == "linkDown" else e["after"]))])
                 try:
                     # Synchronous send into an already-bound UDP transport while io_lock
                     # is held. Clearing identity must acquire this same lock.

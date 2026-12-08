@@ -102,6 +102,76 @@ class Identity(Record):
 
 
 LldpMode = Literal["txAndRx", "txOnly", "rxOnly", "disabled"]
+LldpPortIdSubtype = Literal[
+    "interfaceAlias",
+    "portComponent",
+    "macAddress",
+    "networkAddress",
+    "interfaceName",
+    "agentCircuitId",
+    "local",
+]
+LLDP_PORT_ID_SUBTYPE_CODES: dict[str, int] = {
+    "interfaceAlias": 1,
+    "portComponent": 2,
+    "macAddress": 3,
+    "networkAddress": 4,
+    "interfaceName": 5,
+    "agentCircuitId": 6,
+    "local": 7,
+}
+
+
+class LldpTxTlvs(Record):
+    port_desc: bool = True
+    sys_name: bool = True
+    sys_desc: bool = True
+    sys_cap: bool = True
+    mgmt_addr: bool = True
+    port_vlan: bool = False
+    vlan_name: bool = False
+    max_frame_size: bool = False
+
+
+def _clean_lldp_text(value: str | None, *, label: str, max_octets: int = 255) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{label} cannot contain control characters")
+    if len(cleaned.encode("utf-8")) > max_octets:
+        raise ValueError(f"{label} exceeds its {max_octets}-octet wire limit")
+    return cleaned
+
+
+def _truncate_utf8(value: str, max_octets: int = 255) -> str:
+    raw = value.encode("utf-8")
+    if len(raw) <= max_octets:
+        return value
+    return raw[:max_octets].decode("utf-8", errors="ignore")
+
+
+def validate_lldp_port_id_override(subtype: LldpPortIdSubtype, value: str | None) -> str | None:
+    cleaned = _clean_lldp_text(value, label="LLDP Port ID override", max_octets=255)
+    if cleaned is None:
+        return None
+    if subtype == "macAddress":
+        return mac(cleaned)
+    if subtype == "networkAddress":
+        try:
+            addr = ipaddress.ip_address(cleaned)
+        except ValueError:
+            raise ValueError("LLDP Port ID override must be a valid IPv4 or IPv6 address for networkAddress") from None
+        if getattr(addr, "scope_id", None):
+            raise ValueError("LLDP Port ID override cannot include an IPv6 zone identifier")
+        if addr.is_unspecified or addr.is_multicast or str(addr) == "255.255.255.255":
+            raise ValueError("LLDP Port ID override must be a specific unicast IP address")
+        return str(addr)
+    return cleaned
 
 
 def valid_ipv4_host(value: str | None, *, label: str = "IPv4 address", required: bool = False) -> str | None:
@@ -634,7 +704,24 @@ class Port(Record):
     forbidden: list[int] = Field(default_factory=list, max_length=4094)
     link_notifications: bool = True
     lldp_mode: LldpMode = "txAndRx"
+    lldp_notification_enable: bool = False
+    lldp_port_id_subtype: LldpPortIdSubtype = "interfaceName"
+    lldp_port_id_override: str | None = None
+    lldp_port_desc_override: str | None = None
+    lldp_tx_tlvs: LldpTxTlvs = Field(default_factory=LldpTxTlvs)
     authentication: PortAuthentication = Field(default_factory=PortAuthentication)
+
+    @field_validator("lldp_port_desc_override")
+    @classmethod
+    def valid_lldp_port_desc_override(cls, value):
+        return _clean_lldp_text(value, label="LLDP port description override", max_octets=255)
+
+    @model_validator(mode="after")
+    def valid_lldp_port_id(self):
+        self.lldp_port_id_override = validate_lldp_port_id_override(
+            self.lldp_port_id_subtype, self.lldp_port_id_override
+        )
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -846,7 +933,7 @@ class Target(Record):
     port: int = Field(default=162, ge=1, le=65535)
     credential_id: str
     enabled: bool = True
-    types: list[Literal["linkUp", "linkDown", "coldStart"]] = Field(default_factory=lambda: ["linkUp", "linkDown", "coldStart"])
+    types: list[Literal["linkUp", "linkDown", "coldStart", "lldpRemTablesChange"]] = Field(default_factory=lambda: ["linkUp", "linkDown", "coldStart"])
     source_address: str | None = None
 
     @field_validator("address", "source_address")
@@ -1292,6 +1379,76 @@ def effective_management_ip(cfg: Configuration) -> str | None:
     if isinstance(addr, ipaddress.IPv4Address) and not addr.is_unspecified:
         return str(addr)
     return None
+
+
+def _auto_lldp_network_address(cfg: Configuration) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    mgmt_ip = effective_management_ip(cfg)
+    if mgmt_ip:
+        return ipaddress.IPv4Address(mgmt_ip)
+    try:
+        addr = ipaddress.ip_address(cfg.snmp.host)
+        if not addr.is_unspecified and not getattr(addr, "scope_id", None):
+            return addr
+    except ValueError:
+        pass
+    for vid in sorted(cfg.vlans):
+        svi = cfg.vlans[vid].svi_ip
+        if svi:
+            return ipaddress.IPv4Address(svi)
+    return ipaddress.IPv4Address("0.0.0.0")
+
+
+def resolve_lldp_port_id(cfg: Configuration, port: Port) -> tuple[int, bytes, str]:
+    """Return (subtype_code, wire_octets, display_text) for LLDP Port ID TLV."""
+    subtype = port.lldp_port_id_subtype
+    code = LLDP_PORT_ID_SUBTYPE_CODES[subtype]
+    override = port.lldp_port_id_override
+    if subtype == "macAddress":
+        text = override if override is not None else port_mac(cfg.switch.base_mac, port.bridge_port)
+        return code, bytes.fromhex(text.replace(":", "")), text
+    if subtype == "networkAddress":
+        addr = ipaddress.ip_address(override) if override is not None else _auto_lldp_network_address(cfg)
+        family = b"\x01" if addr.version == 4 else b"\x02"
+        return code, family + addr.packed, str(addr)
+    if override is not None:
+        return code, override.encode("utf-8"), override
+    if subtype == "interfaceAlias":
+        text = port.alias.strip() or port.name
+    elif subtype == "portComponent":
+        text = f"port-{port.bridge_port}"
+    elif subtype == "agentCircuitId":
+        text = _truncate_utf8(f"{cfg.switch.name}:{port.name}", 255)
+    elif subtype == "local":
+        text = str(port.if_index)
+    else:
+        text = port.name
+    return code, text.encode("utf-8"), text
+
+
+def resolve_lldp_port_desc(port: Port) -> str:
+    """Return the local/advertised IEEE 802.1AB Port Description string."""
+    if port.lldp_port_desc_override is not None:
+        return port.lldp_port_desc_override
+    return port.alias or port.name
+
+
+def lldp_basic_tlv_bits(tlvs: LldpTxTlvs) -> bytes:
+    """Encode lldpPortConfigTLVsTxEnable (BITS: portDesc(0), sysName(1), sysDesc(2), sysCap(3))."""
+    mask = 0
+    if tlvs.port_desc:
+        mask |= 0x80
+    if tlvs.sys_name:
+        mask |= 0x40
+    if tlvs.sys_desc:
+        mask |= 0x20
+    if tlvs.sys_cap:
+        mask |= 0x10
+    return bytes([mask])
+
+
+def lldp_dot3_tlv_bits(tlvs: LldpTxTlvs) -> bytes:
+    """Encode lldpXdot3PortConfigTLVsTxEnable (BITS: maxFrameSize(3) = 0x10)."""
+    return b"\x10" if tlvs.max_frame_size else b"\x00"
 
 
 def switch_l3_interfaces(cfg: Configuration) -> list[dict]:
