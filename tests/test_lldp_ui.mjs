@@ -2,72 +2,33 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_LLDP_TX_TLVS,
+  LLDP_PORT_ID_SUBTYPES,
   activeLldpTlvPreset,
-  applyLldpModeChange,
   applyLldpTlvPreset,
-  applyManualLldpToggle,
   bulkLldpSectionVisibility,
   derivePortMac,
-  initialLldpDisclosureState,
+  lldpSectionVisibility,
+  portIdSubtypeMeta,
   resolveLldpPortDesc,
   resolveLldpPortId,
-  shouldInitiallyExpandLldp,
 } from '../ui/src/lldp.ts';
 
-test('intelligent initial LLDP collapse follows TX activity and global enable', () => {
-  assert.equal(shouldInitiallyExpandLldp('txAndRx', true), true);
-  assert.equal(shouldInitiallyExpandLldp('txOnly', true), true);
-  assert.equal(shouldInitiallyExpandLldp('rxOnly', true), false);
-  assert.equal(shouldInitiallyExpandLldp('disabled', true), false);
-
-  // Global switch LLDP off starts collapsed regardless of per-port mode.
-  for (const mode of ['txAndRx', 'txOnly', 'rxOnly', 'disabled']) {
-    assert.equal(shouldInitiallyExpandLldp(mode, false), false);
-  }
-
-  // Opening a txAndRx port while global LLDP is off stays collapsed, yet exposes TX controls if expanded manually.
-  assert.deepEqual(initialLldpDisclosureState('txAndRx', false), {
-    open: false,
-    showTx: true,
-    showNotify: true,
-  });
-  assert.deepEqual(initialLldpDisclosureState('rxOnly', true), {
-    open: false,
-    showTx: false,
-    showNotify: true,
-  });
-  assert.deepEqual(initialLldpDisclosureState('disabled', true), {
-    open: false,
-    showTx: false,
-    showNotify: false,
-  });
+test('LLDP Port ID subtypes are sorted strictly by IEEE 802.1AB numeric code (1..7)', () => {
+  assert.deepEqual(
+    LLDP_PORT_ID_SUBTYPES.map((item) => item.code),
+    [1, 2, 3, 4, 5, 6, 7],
+  );
+  assert.equal(portIdSubtypeMeta('unknown').value, 'interfaceName');
 });
 
-test('mode changes keep disclosure ergonomic and respect manual toggles', () => {
-  // User starts on txAndRx (open), switches to rxOnly: TX fields hide, Notifications stays visible,
-  // outer <details> stays open so the Mode dropdown does not vanish mid-interaction.
-  let state = initialLldpDisclosureState('txAndRx', true);
-  assert.deepEqual(state, { open: true, showTx: true, showNotify: true });
+test('LLDP visibility collapses strictly by selected mode (matching Port access control)', () => {
+  assert.deepEqual(lldpSectionVisibility('txAndRx'), { showTx: true, showNotify: true });
+  assert.deepEqual(lldpSectionVisibility('txOnly'), { showTx: true, showNotify: true });
+  assert.deepEqual(lldpSectionVisibility('rxOnly'), { showTx: false, showNotify: true });
+  assert.deepEqual(lldpSectionVisibility('disabled'), { showTx: false, showNotify: false });
 
-  state = applyLldpModeChange(state, 'rxOnly');
-  assert.deepEqual(state, { open: true, showTx: false, showNotify: true });
-
-  // Switching to disabled also hides Notifications while keeping Mode visible.
-  state = applyLldpModeChange(state, 'disabled');
-  assert.deepEqual(state, { open: true, showTx: false, showNotify: false });
-
-  // User manually collapses section, then mode changes back to txOnly -> auto-expands with TX controls.
-  state = applyManualLldpToggle(state, false);
-  assert.equal(state.open, false);
-  state = applyLldpModeChange(state, 'txOnly');
-  assert.deepEqual(state, { open: true, showTx: true, showNotify: true });
-
-  // Manual collapse on an active TX port is preserved across unrelated edits (only manual toggle mutates open).
-  state = applyManualLldpToggle(state, false);
-  assert.deepEqual(state, { open: false, showTx: true, showNotify: true });
-
-  // Bulk edit visibility hides TX on rxOnly/disabled, keeps TX available on Leave unchanged / txAndRx / txOnly.
-  assert.deepEqual(bulkLldpSectionVisibility(''), { showTx: true, showNotify: true });
+  // Bulk configure stays collapsed on Leave unchanged / Disabled, expands by chosen mode.
+  assert.deepEqual(bulkLldpSectionVisibility(''), { showTx: false, showNotify: false });
   assert.deepEqual(bulkLldpSectionVisibility('txAndRx'), { showTx: true, showNotify: true });
   assert.deepEqual(bulkLldpSectionVisibility('txOnly'), { showTx: true, showNotify: true });
   assert.deepEqual(bulkLldpSectionVisibility('rxOnly'), { showTx: false, showNotify: true });

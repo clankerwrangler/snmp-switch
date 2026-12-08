@@ -41,11 +41,11 @@ export const LLDP_PORT_ID_SUBTYPES: ReadonlyArray<{
   shortLabel: string;
   hint: string;
 }> = [
-  { value: 'interfaceName', code: 5, label: 'Interface name (5)', shortLabel: 'ifName', hint: 'Optional 1–255 octet UTF-8 name' },
   { value: 'interfaceAlias', code: 1, label: 'Interface alias (1)', shortLabel: 'ifAlias', hint: 'Optional 1–255 octet UTF-8 alias' },
+  { value: 'portComponent', code: 2, label: 'Port component (2)', shortLabel: 'Component', hint: 'Optional 1–255 octet component label' },
   { value: 'macAddress', code: 3, label: 'MAC address (3)', shortLabel: 'MAC', hint: 'Optional unicast 6-octet MAC (e.g. 02:aa:bb:cc:dd:ee)' },
   { value: 'networkAddress', code: 4, label: 'Network address (4)', shortLabel: 'Net addr', hint: 'Optional unicast IPv4 or IPv6 address' },
-  { value: 'portComponent', code: 2, label: 'Port component (2)', shortLabel: 'Component', hint: 'Optional 1–255 octet component label' },
+  { value: 'interfaceName', code: 5, label: 'Interface name (5)', shortLabel: 'ifName', hint: 'Optional 1–255 octet UTF-8 name' },
   { value: 'agentCircuitId', code: 6, label: 'Agent circuit ID (6)', shortLabel: 'Circuit ID', hint: 'Optional 1–255 octet circuit identifier' },
   { value: 'local', code: 7, label: 'Local (7)', shortLabel: 'Local', hint: 'Optional 1–255 octet local identifier' },
 ];
@@ -89,10 +89,6 @@ export function isLldpTxMode(mode: string): boolean {
   return mode === 'txAndRx' || mode === 'txOnly';
 }
 
-export function shouldInitiallyExpandLldp(mode: LldpMode, switchLldpEnabled: boolean): boolean {
-  return switchLldpEnabled && isLldpTxMode(mode);
-}
-
 export function lldpSectionVisibility(mode: LldpMode): { showTx: boolean; showNotify: boolean } {
   return {
     showTx: isLldpTxMode(mode),
@@ -102,40 +98,9 @@ export function lldpSectionVisibility(mode: LldpMode): { showTx: boolean; showNo
 
 export function bulkLldpSectionVisibility(mode: LldpMode | ''): { showTx: boolean; showNotify: boolean } {
   return {
-    showTx: mode === '' || isLldpTxMode(mode),
-    showNotify: mode !== 'disabled',
+    showTx: isLldpTxMode(mode),
+    showNotify: mode !== '' && mode !== 'disabled',
   };
-}
-
-export interface LldpDisclosureState {
-  open: boolean;
-  showTx: boolean;
-  showNotify: boolean;
-}
-
-export function initialLldpDisclosureState(mode: LldpMode, switchLldpEnabled: boolean): LldpDisclosureState {
-  return {
-    open: shouldInitiallyExpandLldp(mode, switchLldpEnabled),
-    ...lldpSectionVisibility(mode),
-  };
-}
-
-export function applyLldpModeChange(
-  current: LldpDisclosureState,
-  nextMode: LldpMode,
-): LldpDisclosureState {
-  const vis = lldpSectionVisibility(nextMode);
-  return {
-    open: vis.showTx ? true : current.open,
-    ...vis,
-  };
-}
-
-export function applyManualLldpToggle(
-  current: LldpDisclosureState,
-  open: boolean,
-): LldpDisclosureState {
-  return { ...current, open };
 }
 
 export function normalizeLldpTxTlvs(raw?: Partial<LldpTxTlvs> | null): LldpTxTlvs {
@@ -184,7 +149,7 @@ export function activeLldpTlvPreset(tlvs: LldpTxTlvs): LldpTlvPreset | 'custom' 
 }
 
 export function portIdSubtypeMeta(subtype: LldpPortIdSubtype) {
-  return LLDP_PORT_ID_SUBTYPES.find((item) => item.value === subtype) ?? LLDP_PORT_ID_SUBTYPES[0];
+  return LLDP_PORT_ID_SUBTYPES.find((item) => item.value === subtype) ?? LLDP_PORT_ID_SUBTYPES[4];
 }
 
 export function portIdSubtypeShortLabel(subtype?: string | null): string {

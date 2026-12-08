@@ -13,11 +13,9 @@ import {
   LLDP_TLV_GROUPS,
   LLDP_TLV_KEYS,
   activeLldpTlvPreset,
-  applyLldpModeChange,
   applyLldpTlvPreset,
-  applyManualLldpToggle,
   bulkLldpSectionVisibility,
-  initialLldpDisclosureState,
+  lldpSectionVisibility,
   normalizeLldpTxTlvs,
   portIdSubtypeMeta,
   portIdSubtypeShortLabel,
@@ -3384,7 +3382,6 @@ function editPort(id:string){
   const initialTlvs=normalizeLldpTxTlvs(p.lldp_tx_tlvs);
   const initialSubtype:LldpPortIdSubtype=p.lldp_port_id_subtype??'interfaceName';
   const initialNotify=Boolean(p.lldp_notification_enable);
-  let lldpState=initialLldpDisclosureState(p.lldp_mode,Boolean(cur.switch.lldp_enabled));
   form(`Configure ${esc(p.name)}`,`
     <fieldset class="form-section"><legend>Identity &amp; Link</legend>
       <div class="form-grid">${input('Name','name',p.name)}${input('Alias','alias',p.alias)}${speedPresetSelect(p.speed)}${input('Speed (bps)','speed',p.speed,'number','min="1"')}${input('MTU','mtu',p.mtu,'number','min="64" max="9216"')}</div>
@@ -3405,25 +3402,22 @@ function editPort(id:string){
         <div class="checks">${check('MAB fallback after no supplicant response','auth_no_supplicant',p.authentication.fallback_no_supplicant)}${check('MAB fallback after RADIUS Access-Reject','auth_reject',p.authentication.fallback_reject)}</div>
       </div>
     </fieldset>
-    <details id="port-lldp-section" class="form-section form-section-collapsible" ${lldpState.open?'open':''}>
-      <summary>${uiIcon('chevron-right','disclosure-chevron')}<span>LLDP</span></summary>
-      <div class="form-section-body">
-        ${cur.switch.lldp_enabled?'':'<p class="hint lldp-disabled-hint">Switch-wide LLDP is disabled in Settings. Port LLDP settings are saved until re-enabled.</p>'}
-        <div class="form-grid">
-          ${select('Mode','lldp_mode',opt('txAndRx','TX and RX',p.lldp_mode==='txAndRx')+opt('txOnly','TX only',p.lldp_mode==='txOnly')+opt('rxOnly','RX only',p.lldp_mode==='rxOnly')+opt('disabled','Disabled',p.lldp_mode==='disabled'))}
-          <div id="port-lldp-notify-wrap" class="inline-check-slot">${check('Topology change notifications','lldp_notification_enable',initialNotify)}</div>
-        </div>
-        <div id="port-lldp-tx-details">
-          <div class="form-grid">
-            ${select('Port ID subtype','lldp_port_id_subtype',LLDP_PORT_ID_SUBTYPES.map(s=>opt(s.value,s.label,initialSubtype===s.value)).join(''))}
-            ${input('Port ID override','lldp_port_id_override',p.lldp_port_id_override??'','text','maxlength="255"')}
-          </div>
-          <div class="lldp-preview-row"><span>Advertised Port ID</span><code id="port-lldp-preview"></code></div>
-          ${input('Port description override','lldp_port_desc_override',p.lldp_port_desc_override??'','text','maxlength="255"')}
-          ${renderLldpTlvCheckboxes('lldp_tlv_',initialTlvs)}
-        </div>
+    <fieldset id="port-lldp-section" class="form-section"><legend>LLDP</legend>
+      ${cur.switch.lldp_enabled?'':'<p class="hint lldp-disabled-hint">Switch-wide LLDP is disabled in Settings. Port LLDP settings are saved until re-enabled.</p>'}
+      <div class="form-grid">
+        ${select('Mode','lldp_mode',opt('txAndRx','TX and RX',p.lldp_mode==='txAndRx')+opt('txOnly','TX only',p.lldp_mode==='txOnly')+opt('rxOnly','RX only',p.lldp_mode==='rxOnly')+opt('disabled','Disabled',p.lldp_mode==='disabled'))}
+        <div id="port-lldp-notify-wrap" class="inline-check-slot">${check('Topology change notifications','lldp_notification_enable',initialNotify)}</div>
       </div>
-    </details>`,async (f,commit)=>{
+      <div id="port-lldp-tx-details">
+        <div class="form-grid">
+          ${select('Port ID subtype','lldp_port_id_subtype',LLDP_PORT_ID_SUBTYPES.map(s=>opt(s.value,s.label,initialSubtype===s.value)).join(''))}
+          ${input('Port ID override','lldp_port_id_override',p.lldp_port_id_override??'','text','maxlength="255"')}
+        </div>
+        <div class="lldp-preview-row"><span>Advertised Port ID</span><code id="port-lldp-preview"></code></div>
+        ${input('Port description override','lldp_port_desc_override',p.lldp_port_desc_override??'','text','maxlength="255"')}
+        ${renderLldpTlvCheckboxes('lldp_tlv_',initialTlvs)}
+      </div>
+    </fieldset>`,async (f,commit)=>{
     const d=data(f);
     const lldp_tx_tlvs:Record<string,boolean>={};
     for(const k of LLDP_TLV_KEYS)lldp_tx_tlvs[k]=Boolean(d[`lldp_tlv_${k}`]);
@@ -3458,7 +3452,6 @@ function editPort(id:string){
   const nameInp=dialog.querySelector<HTMLInputElement>('[name=name]')!,aliasInp=dialog.querySelector<HTMLInputElement>('[name=alias]')!;
   const modeSel=dialog.querySelector<HTMLSelectElement>('[name=mode]')!,sharedWrap=dialog.querySelector<HTMLElement>('#port-shared-wrap')!;
   const authControl=dialog.querySelector<HTMLSelectElement>('[name=auth_control]')!,authDetails=dialog.querySelector<HTMLElement>('#port-auth-details')!;
-  const lldpSection=dialog.querySelector<HTMLDetailsElement>('#port-lldp-section')!;
   const lldpModeSel=dialog.querySelector<HTMLSelectElement>('[name=lldp_mode]')!;
   const lldpNotifyWrap=dialog.querySelector<HTMLElement>('#port-lldp-notify-wrap')!;
   const lldpTxDetails=dialog.querySelector<HTMLElement>('#port-lldp-tx-details')!;
@@ -3466,11 +3459,6 @@ function editPort(id:string){
   const lldpOverrideInp=dialog.querySelector<HTMLInputElement>('[name=lldp_port_id_override]')!;
   const lldpDescOverrideInp=dialog.querySelector<HTMLInputElement>('[name=lldp_port_desc_override]')!;
   const lldpPreviewEl=dialog.querySelector<HTMLElement>('#port-lldp-preview')!;
-  const applyLldpDom=()=>{
-    lldpSection.open=lldpState.open;
-    lldpTxDetails.hidden=!lldpState.showTx;
-    lldpNotifyWrap.hidden=!lldpState.showNotify;
-  };
   const syncLldpPreview=()=>{
     const subtype=lldpSubtypeSel.value as LldpPortIdSubtype;
     const baseParams={
@@ -3495,21 +3483,17 @@ function editPort(id:string){
   const syncVisibility=()=>{
     sharedWrap.hidden=modeSel.value!=='shared';
     authDetails.hidden=authControl.value==='force-authorized';
+    const lldpVis=lldpSectionVisibility(lldpModeSel.value as LldpMode);
+    lldpTxDetails.hidden=!lldpVis.showTx;
+    lldpNotifyWrap.hidden=!lldpVis.showNotify;
   };
-  lldpSection.addEventListener('toggle',()=>{
-    lldpState=applyManualLldpToggle(lldpState,lldpSection.open);
-  });
-  lldpModeSel.addEventListener('change',()=>{
-    lldpState=applyLldpModeChange(lldpState,lldpModeSel.value as LldpMode);
-    applyLldpDom();
-  });
   for(const el of [lldpSubtypeSel,lldpOverrideInp,nameInp,aliasInp]){
     el.addEventListener(el.tagName==='SELECT'?'change':'input',syncLldpPreview);
   }
   modeSel.addEventListener('change',syncVisibility);
   authControl.addEventListener('change',syncVisibility);
+  lldpModeSel.addEventListener('change',syncVisibility);
   syncVisibility();
-  applyLldpDom();
   syncLldpPreview();
   const renderMatrix=()=>{
     const curPvid=Number(pvid.value),adm=new Set(safeVids(admitted.value)),unt=new Set(safeVids(untagged.value)),forb=new Set(safeVids(forbidden.value));
@@ -3590,22 +3574,19 @@ function bulkConfigurePorts(){
       <div id="bulk-vlan-access" class="form-grid" hidden>${select('Access VLAN','bulk_access_vid',allVlans.map(v=>opt(v.vid,`${v.vid} · ${v.name}`,v.vid===1)).join(''))}</div>
       <div id="bulk-vlan-trunk" class="form-grid" hidden>${select('Native PVID','bulk_trunk_pvid',allVlans.map(v=>opt(v.vid,`${v.vid} · ${v.name}`,v.vid===1)).join(''))}${input('Allowed','bulk_trunk_admitted',allVlans.map(v=>v.vid).join(', '),'text','placeholder="e.g. 1, 100"')}</div>
     </fieldset>
-    <details id="bulk-lldp-section" class="form-section form-section-collapsible">
-      <summary>${uiIcon('chevron-right','disclosure-chevron')}<span>LLDP</span></summary>
-      <div class="form-section-body">
-        <div class="form-grid">
-          ${select('Mode','bulk_lldp',opt('','Leave unchanged',true)+opt('txAndRx','TX and RX')+opt('txOnly','TX only')+opt('rxOnly','RX only')+opt('disabled','Disabled'))}
-          <div id="bulk-lldp-notify-wrap">${select('Notifications','bulk_lldp_notify',opt('','Leave unchanged',true)+opt('on','Enabled')+opt('off','Disabled'))}</div>
-        </div>
-        <div id="bulk-lldp-tx-details">
-          <div class="form-grid">
-            ${select('Port ID subtype','bulk_lldp_subtype',opt('','Leave unchanged',true)+LLDP_PORT_ID_SUBTYPES.map(s=>opt(s.value,s.label)).join(''))}
-            ${select('TLVs to transmit','bulk_lldp_tlv_mode',opt('','Leave unchanged',true)+opt('replace','Replace selected TLVs…'))}
-          </div>
-          <div id="bulk-lldp-tlv-picker" hidden>${renderLldpTlvCheckboxes('bulk_lldp_tlv_',DEFAULT_LLDP_TX_TLVS,'Selected TLVs')}</div>
-        </div>
+    <fieldset id="bulk-lldp-section" class="form-section"><legend>LLDP</legend>
+      <div class="form-grid">
+        ${select('Mode','bulk_lldp',opt('','Leave unchanged',true)+opt('txAndRx','TX and RX')+opt('txOnly','TX only')+opt('rxOnly','RX only')+opt('disabled','Disabled'))}
+        <div id="bulk-lldp-notify-wrap" hidden>${select('Notifications','bulk_lldp_notify',opt('','Leave unchanged',true)+opt('on','Enabled')+opt('off','Disabled'))}</div>
       </div>
-    </details>`,async (f,commit)=>{
+      <div id="bulk-lldp-tx-details" hidden>
+        <div class="form-grid">
+          ${select('Port ID subtype','bulk_lldp_subtype',opt('','Leave unchanged',true)+LLDP_PORT_ID_SUBTYPES.map(s=>opt(s.value,s.label)).join(''))}
+          ${select('TLVs to transmit','bulk_lldp_tlv_mode',opt('','Leave unchanged',true)+opt('replace','Replace selected TLVs…'))}
+        </div>
+        <div id="bulk-lldp-tlv-picker" hidden>${renderLldpTlvCheckboxes('bulk_lldp_tlv_',DEFAULT_LLDP_TX_TLVS,'Selected TLVs')}</div>
+      </div>
+    </fieldset>`,async (f,commit)=>{
     const d=data(f),body:any={port_ids:ids};
     if(d.bulk_admin==='up')body.admin_up=true;
     else if(d.bulk_admin==='down')body.admin_up=false;
@@ -3645,23 +3626,21 @@ function bulkConfigurePorts(){
   const vmode=dialog.querySelector<HTMLSelectElement>('[name=bulk_vlan_mode]')!,acc=dialog.querySelector<HTMLElement>('#bulk-vlan-access')!,trk=dialog.querySelector<HTMLElement>('#bulk-vlan-trunk')!;
   const syncV=()=>{acc.hidden=vmode.value!=='access';trk.hidden=vmode.value!=='trunk';};
   vmode.addEventListener('change',syncV);syncV();
-  const bulkLldpSection=dialog.querySelector<HTMLDetailsElement>('#bulk-lldp-section')!;
   const bulkLldpSel=dialog.querySelector<HTMLSelectElement>('[name=bulk_lldp]')!;
   const bulkLldpNotify=dialog.querySelector<HTMLElement>('#bulk-lldp-notify-wrap')!;
   const bulkLldpTx=dialog.querySelector<HTMLElement>('#bulk-lldp-tx-details')!;
   const bulkLldpTlvMode=dialog.querySelector<HTMLSelectElement>('[name=bulk_lldp_tlv_mode]')!;
   const bulkLldpTlvPicker=dialog.querySelector<HTMLElement>('#bulk-lldp-tlv-picker')!;
-  const syncBulkLldp=(fromModeChange=false)=>{
+  const syncBulkLldp=()=>{
     const m=bulkLldpSel.value as LldpMode|'';
     const vis=bulkLldpSectionVisibility(m);
-    if(fromModeChange&&(m==='txAndRx'||m==='txOnly'))bulkLldpSection.open=true;
     bulkLldpTx.hidden=!vis.showTx;
     bulkLldpNotify.hidden=!vis.showNotify;
-    bulkLldpTlvPicker.hidden=bulkLldpTlvMode.value!=='replace';
+    bulkLldpTlvPicker.hidden=!vis.showTx||bulkLldpTlvMode.value!=='replace';
   };
-  bulkLldpSel.addEventListener('change',()=>syncBulkLldp(true));
-  bulkLldpTlvMode.addEventListener('change',()=>syncBulkLldp(false));
-  syncBulkLldp(false);
+  bulkLldpSel.addEventListener('change',syncBulkLldp);
+  bulkLldpTlvMode.addEventListener('change',syncBulkLldp);
+  syncBulkLldp();
 }
 function occupiedLabIps(extra:Iterable<string>=[]):Set<string>{
   const used=new Set<string>(extra);
