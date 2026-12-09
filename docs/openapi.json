@@ -5595,6 +5595,28 @@
               }
             ],
             "title": "Port"
+          },
+          "require_event_timestamp": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Require Event Timestamp"
+          },
+          "require_message_authenticator": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Require Message Authenticator"
           }
         },
         "additionalProperties": false,
@@ -6095,6 +6117,101 @@
         "type": "object",
         "title": "LinkPatch"
       },
+      "LldpTxTlvsPatch": {
+        "properties": {
+          "port_desc": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Port Desc"
+          },
+          "sys_name": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sys Name"
+          },
+          "sys_desc": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sys Desc"
+          },
+          "sys_cap": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sys Cap"
+          },
+          "mgmt_addr": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mgmt Addr"
+          },
+          "port_vlan": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Port Vlan"
+          },
+          "vlan_name": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vlan Name"
+          },
+          "max_frame_size": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Frame Size"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "LldpTxTlvsPatch"
+      },
       "Login": {
         "properties": {
           "password": {
@@ -6387,10 +6504,51 @@
             ],
             "title": "Lldp Mode"
           },
+          "lldp_notification_enable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lldp Notification Enable"
+          },
+          "lldp_port_id_subtype": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "interfaceAlias",
+                  "portComponent",
+                  "macAddress",
+                  "networkAddress",
+                  "interfaceName",
+                  "agentCircuitId",
+                  "local"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lldp Port Id Subtype"
+          },
           "authentication": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/PortAuthentication"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lldp_tx_tlvs": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LldpTxTlvsPatch"
               },
               {
                 "type": "null"
@@ -6668,10 +6826,73 @@
             ],
             "title": "Lldp Mode"
           },
+          "lldp_notification_enable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lldp Notification Enable"
+          },
+          "lldp_port_id_subtype": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "interfaceAlias",
+                  "portComponent",
+                  "macAddress",
+                  "networkAddress",
+                  "interfaceName",
+                  "agentCircuitId",
+                  "local"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lldp Port Id Subtype"
+          },
+          "lldp_port_id_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lldp Port Id Override"
+          },
+          "lldp_port_desc_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lldp Port Desc Override"
+          },
           "authentication": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/PortAuthentication"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lldp_tx_tlvs": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LldpTxTlvsPatch"
               },
               {
                 "type": "null"
@@ -6720,6 +6941,18 @@
               }
             ],
             "title": "Ca Id"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
           },
           "password": {
             "anyOf": [
@@ -6828,8 +7061,8 @@
           "common_name": {
             "type": "string",
             "maxLength": 64,
-            "minLength": 1,
-            "title": "Common Name"
+            "title": "Common Name",
+            "default": ""
           },
           "key_type": {
             "type": "string",
@@ -6857,6 +7090,23 @@
               }
             ],
             "title": "Dns Names"
+          },
+          "uri_sans": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uri Sans"
           },
           "upn": {
             "anyOf": [
@@ -6918,6 +7168,18 @@
             ],
             "title": "Country"
           },
+          "subject_dn": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Dn"
+          },
           "endpoint_id": {
             "anyOf": [
               {
@@ -6934,8 +7196,7 @@
         "additionalProperties": false,
         "type": "object",
         "required": [
-          "label",
-          "common_name"
+          "label"
         ],
         "title": "RadiusMaterialCsrCreate"
       },
@@ -6974,8 +7235,8 @@
           "common_name": {
             "type": "string",
             "maxLength": 64,
-            "minLength": 1,
-            "title": "Common Name"
+            "title": "Common Name",
+            "default": ""
           },
           "key_type": {
             "type": "string",
@@ -7003,6 +7264,23 @@
               }
             ],
             "title": "Dns Names"
+          },
+          "uri_sans": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uri Sans"
           },
           "upn": {
             "anyOf": [
@@ -7064,6 +7342,18 @@
             ],
             "title": "Country"
           },
+          "subject_dn": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject Dn"
+          },
           "endpoint_id": {
             "anyOf": [
               {
@@ -7094,6 +7384,18 @@
             ],
             "title": "Template"
           },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
+          },
           "password": {
             "anyOf": [
               {
@@ -7105,13 +7407,17 @@
               }
             ],
             "title": "Password"
+          },
+          "auto_ad_subject_dn": {
+            "type": "boolean",
+            "title": "Auto Ad Subject Dn",
+            "default": true
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
           "label",
-          "common_name",
           "ca_id"
         ],
         "title": "RadiusMaterialEnrollCreate"
@@ -7159,6 +7465,18 @@
               }
             ],
             "title": "Template"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Username"
           },
           "password": {
             "anyOf": [
@@ -8241,7 +8559,9 @@
                 "type": "string",
                 "enum": [
                   "tls",
-                  "peap"
+                  "peap",
+                  "ttls",
+                  "teap"
                 ]
               },
               {
@@ -8315,6 +8635,82 @@
               }
             ],
             "title": "Server Name"
+          },
+          "inner_method": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "pap",
+                  "mschapv2",
+                  "eap-mschapv2",
+                  "tls"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inner Method"
+          },
+          "machine_method": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "tls",
+                  "mschapv2"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Machine Method"
+          },
+          "machine_identity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Machine Identity"
+          },
+          "machine_client_identity_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Machine Client Identity Id"
+          },
+          "machine_password": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Machine Password"
+          },
+          "teap_compat_freeradius": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Teap Compat Freeradius"
           }
         },
         "additionalProperties": false,
@@ -8327,7 +8723,9 @@
             "type": "string",
             "enum": [
               "tls",
-              "peap"
+              "peap",
+              "ttls",
+              "teap"
             ],
             "title": "Method"
           },
@@ -8381,6 +8779,72 @@
               }
             ],
             "title": "Server Name"
+          },
+          "inner_method": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "pap",
+                  "mschapv2",
+                  "eap-mschapv2",
+                  "tls"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inner Method"
+          },
+          "machine_method": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "tls",
+                  "mschapv2"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Machine Method"
+          },
+          "machine_identity": {
+            "type": "string",
+            "maxLength": 1024,
+            "title": "Machine Identity",
+            "default": ""
+          },
+          "machine_client_identity_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Machine Client Identity Id"
+          },
+          "machine_password": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Machine Password"
+          },
+          "teap_compat_freeradius": {
+            "type": "boolean",
+            "title": "Teap Compat Freeradius",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -8914,7 +9378,8 @@
               "enum": [
                 "linkUp",
                 "linkDown",
-                "coldStart"
+                "coldStart",
+                "lldpRemTablesChange"
               ]
             },
             "type": "array",

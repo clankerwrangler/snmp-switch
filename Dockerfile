@@ -36,6 +36,7 @@ ENV SWITCHLAB_SNMP_LISTEN_PORT= SWITCHLAB_COA_LISTEN_PORT=
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends snmp snmptrapd git && rm -rf /var/lib/apt/lists/*
 COPY tests ./tests
+COPY docs/openapi.json ./docs/openapi.json
 COPY specification ./specification
 COPY scripts/load_case.py ./scripts/
 COPY compose.yaml compose.host.yaml switchlab.sh switchlab.ps1 ./
