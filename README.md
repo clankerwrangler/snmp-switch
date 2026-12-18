@@ -8,6 +8,12 @@ An SNMP switch simulator with a web UI for single-switch and multi-switch topolo
   <img alt="Switch overview with eight ports and selected-port link, VLAN, and endpoint details" src="docs/screenshots/overview-dark.png">
 </picture>
 
+## Demo
+
+A 54-second walkthrough showing a three-switch topology, live RADIUS VLAN assignment, RFC 5176 CoA quarantine, per-switch SNMPv2c queries, and Windows AD CS client certificate enrollment ([MP4](docs/media/switchlab-showcase.mp4)).
+
+https://github.com/user-attachments/assets/f48523be-3643-4504-b9d8-067b8229ebb1
+
 ## Quick start
 
 **Requirements:** [Docker](https://docs.docker.com/get-docker/) (with Docker Compose) and [Git](https://git-scm.com/).
