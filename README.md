@@ -2,16 +2,6 @@
 
 An SNMP switch simulator with a web UI for single-switch and multi-switch topologies, VLANs, MAC learning, and RADIUS/802.1X port access (MAB, EAP-TLS, PEAP-MSCHAPv2, EAP-TTLS, and EAP-TEAP). It simulates switch management state without forwarding Ethernet frames.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/overview-light.png">
-  <img alt="Switch overview with eight ports and selected-port link, VLAN, and endpoint details" src="docs/screenshots/overview-dark.png">
-</picture>
-
-## Demo
-
-A 54-second walkthrough showing a three-switch topology, live RADIUS VLAN assignment, RFC 5176 CoA quarantine, per-switch SNMPv2c queries, and Windows AD CS client certificate enrollment ([MP4](docs/media/switchlab-showcase.mp4)).
-
 https://github.com/user-attachments/assets/f48523be-3643-4504-b9d8-067b8229ebb1
 
 ## Quick start
