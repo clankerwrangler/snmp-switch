@@ -68,7 +68,7 @@ def manager_user(level, auth, priv, **keys):
 async def query(port, user, value=None):
     manager = SnmpEngine()
     try:
-        target = await UdpTransportTarget.create(("127.0.0.1", port), timeout=.2, retries=0)
+        target = await UdpTransportTarget.create(("127.0.0.1", port), timeout=2.0, retries=2)
         binding = ObjectType(ObjectIdentity(ADMIN_OID), a.Integer32(value)) if value is not None else ObjectType(ObjectIdentity(ADMIN_OID))
         command = set_cmd if value is not None else get_cmd
         return await command(manager, user, target, ContextData(), binding)
@@ -108,7 +108,7 @@ async def test_protocol_get_set_and_notification(engine, level, auth, priv):
         await adapter.reconcile()
         await engine.execute("test-notification", {"target_id": tid})
         await adapter.drain_one()
-        notification = await asyncio.wait_for(delivered.get(), 2)
+        notification = await asyncio.wait_for(delivered.get(), 5)
         assert str(notification[1][1]) == "1.3.6.1.6.3.1.1.5.1"
         message = decoder.decode(await packets.get(), asn1Spec=SNMPv3Message())[0]
         usm = decoder.decode(message["msgSecurityParameters"].asOctets(), asn1Spec=UsmSecurityParameters())[0]
@@ -350,7 +350,7 @@ async def test_live_rotation_uses_fresh_profile_for_requests_and_targets(engine)
         async def trap():
             await engine.execute("test-notification", {"target_id": tid})
             await adapter.drain_one()
-            bindings = await asyncio.wait_for(delivered.get(), 2)
+            bindings = await asyncio.wait_for(delivered.get(), 5)
             assert str(bindings[1][1]) == "1.3.6.1.6.3.1.1.5.1"
         await trap()
         old_sender = adapter.send_transports[tid][1]

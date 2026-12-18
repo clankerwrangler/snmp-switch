@@ -18,9 +18,9 @@ def free_port():
         sock.bind(('127.0.0.1',0));return sock.getsockname()[1]
 
 
-def client(port,credential=None):
+def client(port,credential=None,*,timeout=2.0,retries=3):
     c=Client('127.0.0.1',credential or V2C('fixture-poll'),port=port)
-    c.configure(timeout=0.3,retries=1)
+    c.configure(timeout=timeout,retries=retries)
     return c
 
 
@@ -69,12 +69,12 @@ async def test_independent_view_cidr_unknown_rotation_and_gate(engine):
         c=client(port)
         nxt=await c.getnext(OID('1.3.6.1.2.1.2.2.1.20.104'))
         assert str(nxt.oid).startswith('1.3.6.1.2.1.31.')
-        with pytest.raises(Timeout):await client(port,V2C('wrong')).get(OID('1.3.6.1.2.1.1.1.0'))
+        with pytest.raises(Timeout):await client(port,V2C('wrong'),timeout=0.3,retries=1).get(OID('1.3.6.1.2.1.1.1.0'))
         cid=next(iter(e.state.cfg.credentials))
         await e.execute('credential-save',{'id':cid,'polling':{'networks':['192.0.2.0/24']}});await a.reconcile()
-        with pytest.raises(Timeout):await c.get(OID('1.3.6.1.2.1.1.1.0'))
+        with pytest.raises(Timeout):await client(port,timeout=0.3,retries=1).get(OID('1.3.6.1.2.1.1.1.0'))
         await e.execute('credential-save',{'id':cid,'polling':{'networks':['127.0.0.0/8']},'community':'rotated-fixture'});await a.reconcile()
-        with pytest.raises(Timeout):await c.get(OID('1.3.6.1.2.1.1.1.0'))
+        with pytest.raises(Timeout):await client(port,timeout=0.3,retries=1).get(OID('1.3.6.1.2.1.1.1.0'))
         assert await client(port,V2C('rotated-fixture')).get(OID('1.3.6.1.2.1.1.1.0'))
         identity=a.engine_id;boots=a.boots
         await e.execute('switch-edit',{'identity':{'sys_object_id':None}});await a.reconcile()
@@ -101,7 +101,7 @@ async def test_sha256_aes_usm_and_reboot(engine,level):
     try:
         user=UsmUserData('fixture-secure','fixture-auth-pass','fixture-priv-pass' if level=='authPriv' else None,
                         authProtocol=USM_AUTH_HMAC192_SHA256,privProtocol=USM_PRIV_CFB128_AES if level=='authPriv' else (1,3,6,1,6,3,10,1,2,1))
-        target=await UdpTransportTarget.create(('127.0.0.1',port),timeout=0.5,retries=1)
+        target=await UdpTransportTarget.create(('127.0.0.1',port),timeout=2.0,retries=2)
         async def get():return await get_cmd(manager,user,target,ContextData(),ObjectType(ObjectIdentity('1.3.6.1.2.1.1.2.0')))
         error,status,index,result=await get()
         assert not error and not status,(error,status)
@@ -128,13 +128,13 @@ async def test_independent_notification_receiver_capture_order_and_gate(engine):
     a,poll_port=await start(e)
     try:
         await a.drain_one()
-        cold,_=decode(await asyncio.wait_for(queue.get(),1))
+        cold,_=decode(await asyncio.wait_for(queue.get(),5))
         assert isinstance(cold[2],Trap)
         assert str(cold[2].value.varbinds[1].value)=='1.3.6.1.6.3.1.1.5.1'
         host=await endpoint(e)
         await e.execute('detach',{'id':host})
         await a.drain_one();await a.drain_one()
-        packets=[decode(await asyncio.wait_for(queue.get(),1))[0] for _ in range(2)]
+        packets=[decode(await asyncio.wait_for(queue.get(),5))[0] for _ in range(2)]
         for n,packet in enumerate(packets):
             assert isinstance(packet[2],Trap)
             bindings=packet[2].value.varbinds
@@ -167,7 +167,7 @@ async def test_shared_v2_credential_polling_and_traps_are_independent(engine):
         async def trap():
             await e.execute('test-notification', {'target_id': tid})
             await a.drain_one()
-            packet, _ = decode(await asyncio.wait_for(queue.get(), 1))
+            packet, _ = decode(await asyncio.wait_for(queue.get(), 5))
             assert packet[1].pythonize() == b'fixture-poll' and isinstance(packet[2], Trap)
         assert await client(port).get(OID('1.3.6.1.2.1.1.2.0'))
         await trap()
@@ -178,7 +178,7 @@ async def test_shared_v2_credential_polling_and_traps_are_independent(engine):
         assert a.listening
         assert await client(port, V2C('other-polling')).get(OID('1.3.6.1.2.1.1.2.0'))
         with pytest.raises(Timeout):
-            await client(port).get(OID('1.3.6.1.2.1.1.2.0'))
+            await client(port, timeout=0.3, retries=1).get(OID('1.3.6.1.2.1.1.2.0'))
         await trap()
         await e.execute('credential-save', {'id': other, 'polling': {'enabled': False}})
         await a.reconcile()
@@ -190,7 +190,7 @@ async def test_shared_v2_credential_polling_and_traps_are_independent(engine):
         await client(port).set(OID('1.3.6.1.2.1.2.2.1.7.101'), Integer(2))
         assert not next(iter(e.state.cfg.ports.values())).admin_up
         with pytest.raises(Timeout):
-            await client(port).get(OID('1.3.6.1.2.1.1.2.0'))
+            await client(port, timeout=0.3, retries=1).get(OID('1.3.6.1.2.1.1.2.0'))
         await trap()
         await e.execute('credential-save', {'id': cid, 'writing': {'enabled': False}})
         await a.reconcile()

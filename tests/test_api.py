@@ -1093,16 +1093,19 @@ def test_shutdown_cleanup_continues_after_a_failed_step(tmp_path, monkeypatch):
 
 
 def test_shutdown_cleanup_continues_after_the_background_loop_died(tmp_path, monkeypatch):
+    import threading
     import time as real_time
     from types import SimpleNamespace
     api_module, stores, closed = observed_shutdown(tmp_path, monkeypatch)
+    failed = threading.Event()
     def failing_clock():
+        failed.set()
         raise OSError('Synthetic clock failure')
     # The loop reads the clock before its own error handling, so it dies at once.
     monkeypatch.setattr(api_module, 'time', SimpleNamespace(monotonic=failing_clock, time=real_time.time))
     with pytest.raises(OSError, match='Synthetic clock failure'):
         with TestClient(api_module.create_app()):
-            real_time.sleep(0.2)
+            assert failed.wait(5)
     assert closed == ['dynamic', 'radius', 'management'] and stores[0].closed
 
 

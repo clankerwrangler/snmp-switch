@@ -581,7 +581,7 @@ class SnmpAdapter:
             return  # Keep existing read registrations/listener; no writes or sends.
         s = self.engine.state
         if not s.gate():
-            self._unbind()
+            await self._unbind_async()
             self._close_senders()
             return
         if self.snmp is None:
@@ -620,16 +620,22 @@ class SnmpAdapter:
             module = udp6 if ":" in binding[0] else udp
             domain = module.DOMAIN_NAME
             transport = _manage_transport(module.Udp6Transport() if module is udp6 else module.UdpTransport())
+            registered = False
             try:
+                self._ensure_dispatcher()
+                config.add_transport(self.snmp, domain, transport)
+                registered = True
                 transport.open_server_mode(binding)
                 # Pinned PySNMP transport exposes completion of its asyncio bind task.
                 await transport._lport
-                self._ensure_dispatcher()
-                config.add_transport(self.snmp, domain, transport)
                 self.listener, self.listener_domain = transport, domain
                 self.listening, self.binding = True, binding
-            except Exception:
+            except BaseException as exc:
+                if registered:
+                    config.delete_transport(self.snmp, domain)
                 transport.close_transport()
+                if not isinstance(exc, Exception):
+                    raise
                 self.error = "listener_bind_failed"
         targets = {k: t.model_dump() for k, t in s.cfg.targets.items() if t.enabled and s.cfg.credentials[t.credential_id].enabled}
         if targets != self.target_config:
@@ -641,6 +647,7 @@ class SnmpAdapter:
             module = udp6 if ":" in t["address"] else udp
             domain = module.DOMAIN_NAME + (100, index)
             transport = _manage_transport(module.Udp6Transport() if module is udp6 else module.UdpTransport())
+            registered = False
             try:
                 source_ip = t["source_address"]
                 if not source_ip:
@@ -652,17 +659,22 @@ class SnmpAdapter:
                             source_ip = str(host_addr)
                     except ValueError:
                         source_ip = None
-                transport.open_client_mode((source_ip or ("::" if module is udp6 else "0.0.0.0"), 0))
-                await transport._lport
                 self._ensure_dispatcher()
                 config.add_transport(self.snmp, domain, transport)
+                registered = True
+                transport.open_client_mode((source_ip or ("::" if module is udp6 else "0.0.0.0"), 0))
+                await transport._lport
                 config.add_target_parameters(self.snmp, wire_name(tid), wire_name(c.id) if c.version == "2c" else c.username,
                                              c.security_level, mpModel=1 if c.version == "2c" else 3)
                 config.add_target_address(self.snmp, wire_name(tid), domain, (t["address"], t["port"]), wire_name(tid), tagList=wire_name(tid))
                 config.add_notification_target(self.snmp, wire_name(tid), wire_name(tid), wire_name(tid), "trap")
                 self.send_transports[tid] = (domain, transport)
-            except Exception:
+            except BaseException as exc:
+                if registered:
+                    config.delete_transport(self.snmp, domain)
                 transport.close_transport()
+                if not isinstance(exc, Exception):
+                    raise
                 self.error = "notification_configuration_failed"
         self.target_config = targets
         if not self.cold_sent and (self.listening or self.send_transports):

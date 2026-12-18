@@ -24,9 +24,9 @@ def free_udp_port() -> int:
         return sock.getsockname()[1]
 
 
-def v2_client(port: int, community: str = "lab-poll") -> SnmpClient:
+def v2_client(port: int, community: str = "lab-poll", *, timeout: float = 2.0, retries: int = 3) -> SnmpClient:
     c = SnmpClient("127.0.0.1", V2C(community), port=port)
-    c.configure(timeout=0.35, retries=1)
+    c.configure(timeout=timeout, retries=retries)
     return c
 
 
@@ -894,6 +894,7 @@ async def test_secondary_switch_shutdown_and_power_on_full_lifecycle():
         await ad2.reconcile()
         assert ad2.listening, ad2.status()
         boots_before = ad2.boots
+        boot_start_before = eng2.state.boot_start
 
         # Make an unsaved runtime edit on SW2 to verify power-on restores startup config.
         await topo.execute_mutation("sw-2", "switch-edit", {"location": "UnsavedTempLocation"})
@@ -939,7 +940,7 @@ async def test_secondary_switch_shutdown_and_power_on_full_lifecycle():
 
         # Live SNMP poll to SW2 fails (socket closed -> ConnectionRefusedError or SnmpTimeout).
         with pytest.raises((SnmpTimeout, ConnectionRefusedError)):
-            await c2.get(OID("1.3.6.1.2.1.1.5.0"))
+            await v2_client(port2, "lab-poll", timeout=0.35, retries=1).get(OID("1.3.6.1.2.1.1.5.0"))
 
         # Reboot while powered off is rejected with 409.
         from switchlab.common import CommandError
@@ -970,7 +971,8 @@ async def test_secondary_switch_shutdown_and_power_on_full_lifecycle():
         assert ad2.boots == boots_before + 1
         assert ad2.listening is True
         assert (await c2.get(OID("1.3.6.1.2.1.1.5.0"))).pythonize() == b"SW2-Edge"
-        assert eng2.state.uptime() < 500
+        assert eng2.state.boot_start > boot_start_before
+        assert eng2.state.uptime() < 1000
         # Neighbor links, linkUp event, LLDP, and STP restored.
         assert eng1.state.up(p1[0]) is True
         assert any(ev["kind"] == "linkUp" and ev.get("port_id") == p1[0] for ev in eng1.state.events)

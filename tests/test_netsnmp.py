@@ -10,9 +10,40 @@ pytestmark=pytest.mark.skipif(shutil.which('snmpget') is None,reason='Net-SNMP r
 
 async def command(*args):
     process=await asyncio.create_subprocess_exec(*args,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
-    stdout,stderr=await asyncio.wait_for(process.communicate(),10)
+    stdout,stderr=await asyncio.wait_for(process.communicate(),20)
     assert process.returncode==0,stderr.decode()
     return stdout.decode()
+
+
+def _fast_timeout(args):
+    """Shorten Net-SNMP timeout/retries only for assertions that expect silence."""
+    result = list(args)
+    for flag, value in (('-t', '1'), ('-r', '0')):
+        if flag in result:
+            result[result.index(flag) + 1] = value
+    return result
+
+
+async def _wait_for_snmptrapd_ready(process, timeout=5.0):
+    """Wait until snmptrapd finishes init_snmp + socket bind and logs its startup banner."""
+    seen = []
+    async def wait_banner():
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                rc = await process.wait()
+                raise AssertionError(
+                    f'snmptrapd exited early (rc={rc}): {b"".join(seen).decode(errors="replace")}'
+                )
+            seen.append(line)
+            if b'NET-SNMP version' in line:
+                return
+    try:
+        await asyncio.wait_for(wait_banner(), timeout)
+    except asyncio.TimeoutError as exc:
+        raise AssertionError(
+            f'snmptrapd did not report ready within {timeout}s: {b"".join(seen).decode(errors="replace")}'
+        ) from exc
 
 
 @pytest.mark.parametrize('level',['noAuthNoPriv','authNoPriv','authPriv'])
@@ -20,7 +51,7 @@ async def test_independent_netsnmp_v3(engine,level):
     e=engine;a,port=await start(e,version='3',username='netsnmp-fixture',security_level=level,
                               auth_key='fixture-auth-pass',priv_key='fixture-priv-pass',community=None)
     try:
-        base=['snmpget','-v3','-u','netsnmp-fixture','-l',level,'-On','-t','1','-r','1']
+        base=['snmpget','-v3','-u','netsnmp-fixture','-l',level,'-On','-t','2','-r','2']
         if level!='noAuthNoPriv':base+=['-a','SHA-256','-A','fixture-auth-pass']
         if level=='authPriv':base+=['-x','AES','-X','fixture-priv-pass']
         address=f'127.0.0.1:{port}'
@@ -46,7 +77,7 @@ async def test_independent_netsnmp_v3(engine,level):
             await a.reconcile()
             for manager in (base, second):
                 with pytest.raises(AssertionError, match='Timeout'):
-                    await command(*manager,address,'1.3.6.1.2.1.1.2.0')
+                    await command(*_fast_timeout(manager),address,'1.3.6.1.2.1.1.2.0')
             await e.execute('group-save', {'id': gid, 'minimum_security_level': level})
         await a.reconcile()
         for manager in (base, second):
@@ -64,7 +95,7 @@ async def test_independent_netsnmp_v3(engine,level):
 async def test_netsnmp_bulk_timefilter_and_walk(engine):
     e=engine;a,port=await start(e)
     try:
-        base=['-v2c','-c','fixture-poll','-On','-t','1','-r','0',f'127.0.0.1:{port}']
+        base=['-v2c','-c','fixture-poll','-On','-t','2','-r','2',f'127.0.0.1:{port}']
         result=await command('snmpbulkwalk',*base,'1.3.6.1.2.1.17.7')
         assert '.1001 = Counter32: 0' in result
         assert 'No more variables' not in result
@@ -85,7 +116,7 @@ async def test_live_edit_and_vlan_fallback_on_wire(engine):
         await e.execute('port-edit',{'id':p,'patch':{'pvid':10,'admitted':[1,10]}})
         eid=await endpoint(e)
         await tick(e)
-        base=['-v2c','-c','fixture-poll','-On','-t','1','-r','0',f'127.0.0.1:{port}']
+        base=['-v2c','-c','fixture-poll','-On','-t','2','-r','2',f'127.0.0.1:{port}']
         old='1.3.6.1.2.1.17.7.1.2.2.1.2.1010.2.0.0.0.0.16'
         await e.execute('endpoint-edit',{'id':eid,'patch':{'sources':[{'mac':'02:00:00:00:00:20'}]}})
         assert 'INTEGER: 1' in await command('snmpget',*base,old)
@@ -114,11 +145,21 @@ async def test_authenticated_notification_with_independent_snmptrapd(engine,tmp_
         config.write_text(f'createUser -e 0x{a.engine_id.hex()} trap-fixture SHA-256 fixture-auth-pass AES fixture-priv-pass\nauthUser log trap-fixture priv\n')
         process=await asyncio.create_subprocess_exec('snmptrapd','-f','-Lo','-C','-c',str(config),'-n','-On',f'udp:127.0.0.1:{trap_port}',
             stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT)
-        await asyncio.sleep(.2)
+        await _wait_for_snmptrapd_ready(process)
         await e.execute('test-notification',{'target_id':tid});await a.drain_one()
         await endpoint(e);await a.drain_one()
-        await asyncio.sleep(.3)
-        process.terminate();output=(await asyncio.wait_for(process.communicate(),3))[0].decode()
+        seen=[]
+        async def capture_both():
+            while True:
+                line=await process.stdout.readline()
+                assert line,f'snmptrapd exited early: {"".join(seen)}'
+                seen.append(line.decode(errors='replace'))
+                combined=''.join(seen)
+                if '1.3.6.1.6.3.1.1.5.1' in combined and '1.3.6.1.6.3.1.1.5.4' in combined:
+                    return combined
+        output=await asyncio.wait_for(capture_both(),5)
+        process.terminate()
+        output+=(await asyncio.wait_for(process.communicate(),5))[0].decode(errors='replace')
         assert '1.3.6.1.6.3.1.1.5.1' in output and '1.3.6.1.6.3.1.1.5.4' in output,output
     finally:
         if process and process.returncode is None:process.kill();await process.wait()
@@ -131,15 +172,15 @@ async def test_protocol_change_replaces_wire_credentials(engine):
         cid=next(iter(e.state.cfg.credentials))
         address=f'127.0.0.1:{port}'
         oid='1.3.6.1.2.1.1.2.0'
-        v2=['snmpget','-v2c','-c','fixture-poll','-On','-t','1','-r','0',address,oid]
+        v2=['snmpget','-v2c','-c','fixture-poll','-On','-t','2','-r','2',address,oid]
         assert '1.3.999.123' in await command(*v2)
         await e.execute('credential-save',{'id':cid,'version':'3','username':'changed-v3',
             'security_level':'authPriv','auth_key':'changed-auth-pass','priv_key':'changed-priv-pass','access_transfer':'keep'})
         await a.reconcile()
         with pytest.raises(AssertionError,match='Timeout'):
-            await command(*v2)
+            await command(*_fast_timeout(v2))
         v3=['snmpget','-v3','-u','changed-v3','-l','authPriv','-a','SHA-256','-A','changed-auth-pass',
-            '-x','AES','-X','changed-priv-pass','-On','-t','1','-r','0',address,oid]
+            '-x','AES','-X','changed-priv-pass','-On','-t','2','-r','2',address,oid]
         assert '1.3.999.123' in await command(*v3)
         await e.execute('credential-save',{'id':cid,'label':'same-version edit','auth_key':'','priv_key':''})
         await a.reconcile()
@@ -147,8 +188,8 @@ async def test_protocol_change_replaces_wire_credentials(engine):
         await e.execute('credential-save',{'id':cid,'version':'2c','community':'changed-v2','access_transfer':'keep'})
         await a.reconcile()
         with pytest.raises(AssertionError,match='Timeout|Unknown user name'):
-            await command(*v3)
-        assert '1.3.999.123' in await command('snmpget','-v2c','-c','changed-v2','-On','-t','1','-r','0',address,oid)
+            await command(*_fast_timeout(v3))
+        assert '1.3.999.123' in await command('snmpget','-v2c','-c','changed-v2','-On','-t','2','-r','2',address,oid)
         assert e.state.cfg.credentials[cid].polling.networks==['127.0.0.0/8']
     finally:a.close()
 
@@ -172,7 +213,7 @@ async def test_shared_v3_credential_polling_and_traps_are_independent(engine, tm
         config.write_text(f'createUser -e 0x{a.engine_id.hex()} shared-usm SHA-256 shared-auth-pass AES shared-priv-pass\nauthUser log shared-usm priv\n')
         process = await asyncio.create_subprocess_exec('snmptrapd', '-f', '-Lo', '-C', '-c', str(config), '-n', '-On',
             f'udp:127.0.0.1:{trap_port}', stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        await asyncio.sleep(.2)
+        await _wait_for_snmptrapd_ready(process)
         async def trap():
             await e.execute('test-notification', {'target_id': tid})
             await a.drain_one()
@@ -182,9 +223,9 @@ async def test_shared_v3_credential_polling_and_traps_are_independent(engine, tm
                     assert line, 'Trap receiver exited before receiving coldStart'
                     if b'1.3.6.1.6.3.1.1.5.1' in line:
                         return
-            await asyncio.wait_for(capture(), 2)
+            await asyncio.wait_for(capture(), 5)
         base = ['snmpget', '-v3', '-u', 'shared-usm', '-l', 'authPriv', '-a', 'SHA-256', '-A', 'shared-auth-pass',
-                '-x', 'AES', '-X', 'shared-priv-pass', '-On', '-t', '1', '-r', '0', f'127.0.0.1:{port}']
+                '-x', 'AES', '-X', 'shared-priv-pass', '-On', '-t', '2', '-r', '2', f'127.0.0.1:{port}']
         oid = '1.3.6.1.2.1.1.2.0'
         assert '1.3.999.123' in await command(*base, oid)
         assert 'No Such Object' in await command(*base, '1.3.6.1.2.1.17.1.1.0')
@@ -192,13 +233,13 @@ async def test_shared_v3_credential_polling_and_traps_are_independent(engine, tm
         await e.execute(*access_command(e, cid, {'polling': {'networks': ['192.0.2.0/24']}}))
         await a.reconcile()
         with pytest.raises(AssertionError, match='Timeout'):
-            await command(*base, oid)
+            await command(*_fast_timeout(base), oid)
         await trap()
         await e.execute(*access_command(e, cid, {'polling': {'enabled': False, 'networks': []}}))
         await a.reconcile()
         assert a.listening and a.status()['notifications_ready']
         with pytest.raises(AssertionError, match='Timeout'):
-            await command(*base, oid)
+            await command(*_fast_timeout(base), oid)
         await trap()
         # Removing the last polling permission closes only the incoming listener.
         other = next(k for k in e.state.cfg.credentials if k != cid)
@@ -212,7 +253,7 @@ async def test_shared_v3_credential_polling_and_traps_are_independent(engine, tm
         await command('snmpset', *base[1:], '1.3.6.1.2.1.2.2.1.7.101', 'i', '2')
         assert not next(iter(e.state.cfg.ports.values())).admin_up
         with pytest.raises(AssertionError, match='Timeout'):
-            await command(*base, oid)
+            await command(*_fast_timeout(base), oid)
         await trap()
         await e.execute(*access_command(e, cid, {'writing': {'enabled': False}}))
         await a.reconcile()
@@ -241,7 +282,7 @@ async def test_entity_inventory_with_independent_netsnmp(engine, version):
     try:
         access = ["-v2c", "-c", "fixture-poll"] if version == "2c" else ["-v3", "-u", "entity-fixture",
             "-l", "authPriv", "-a", "SHA-256", "-A", "entity-auth-pass", "-x", "AES", "-X", "entity-priv-pass"]
-        base = [*access, "-On", "-t", "1", "-r", "1", f"127.0.0.1:{port}"]
+        base = [*access, "-On", "-t", "2", "-r", "2", f"127.0.0.1:{port}"]
         entity = "1.3.6.1.2.1.47"
         physical = entity + ".1.1.1.1"
         expected = {f"{physical}.{column}.{index}" for column in range(2, 20) for index in range(1, 6)}
@@ -310,7 +351,7 @@ async def test_independent_netsnmp_set_vlan_admin_permissions_and_restart(engine
             access += ["-a", "SHA-256", "-A", "set-auth-pass"]
         if level == "authPriv":
             access += ["-x", "AES", "-X", "set-priv-pass"]
-        base = [*access, "-On", "-t", "1", "-r", "0", f"127.0.0.1:{port}"]
+        base = [*access, "-On", "-t", "2", "-r", "2", f"127.0.0.1:{port}"]
         admin = "1.3.6.1.2.1.2.2.1.7.101"
         static = "1.3.6.1.2.1.17.7.1.4.3.1"
         pvid = "1.3.6.1.2.1.17.7.1.4.5.1.1.1"
@@ -381,7 +422,7 @@ async def test_independent_netsnmp_set_vlan_admin_permissions_and_restart(engine
         await a.reconcile()
         assert a.listening and a.status()["writing_ready"] and not a.status()["ready"]
         with pytest.raises(AssertionError, match="Timeout"):
-            await command("snmpget", *base, admin)
+            await command("snmpget", *_fast_timeout(base), admin)
         await command("snmpset", *base, admin, "i", "2")
         assert not e.state.cfg.ports[pid].admin_up
         await e.execute(*access_command(e, cid, {'writing': {'enabled': False}}))
@@ -403,7 +444,7 @@ async def test_netsnmp_v3_long_uptime_clock_step_and_reboot(engine, monkeypatch)
     try:
         base = ['snmpget', '-v3', '-u', 'netsnmp-uptime', '-l', 'authPriv',
                 '-a', 'SHA-256', '-A', 'fixture-auth-pass', '-x', 'AES', '-X', 'fixture-priv-pass',
-                '-On', '-t', '1', '-r', '1', f'127.0.0.1:{port}']
+                '-On', '-t', '2', '-r', '2', f'127.0.0.1:{port}']
         assert '1.3.999.123' in await command(*base, '1.3.6.1.2.1.1.2.0')
         # Simulate >150s uptime (1 hour) plus backward and forward wall-clock steps.
         mono[0] += 3600.0

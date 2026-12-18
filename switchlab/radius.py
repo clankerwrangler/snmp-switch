@@ -1598,7 +1598,13 @@ class DynamicListener(asyncio.DatagramProtocol):
     """UDP endpoint for one DynamicAuthorization owner and one binding."""
     def __init__(self, owner, binding):
         self.owner, self.binding, self.transport = owner, binding, None
-    def connection_made(self, transport):self.transport = transport
-    def connection_lost(self, exc):self.transport = None
+        self._closed = asyncio.Event()
+        self._closed.set()
+    def connection_made(self, transport):
+        self._closed.clear()
+        self.transport = transport
+    def connection_lost(self, exc):
+        self.transport = None
+        self._closed.set()
     def error_received(self, exc):self.owner.drop("transport-error")
     def datagram_received(self, data, address):self.owner.receive(self, data, address)

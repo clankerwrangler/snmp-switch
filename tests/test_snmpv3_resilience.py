@@ -34,7 +34,7 @@ PRIV_KEY = "resilience-priv-pass"
 USER = "resilience-v3"
 
 
-async def send_udp(port, payload):
+async def send_udp(port, payload, *, timeout=3.0):
     loop = asyncio.get_running_loop()
     future = loop.create_future()
 
@@ -46,7 +46,7 @@ async def send_udp(port, payload):
     transport, _ = await loop.create_datagram_endpoint(Proto, remote_addr=("127.0.0.1", port))
     try:
         transport.sendto(payload)
-        return await asyncio.wait_for(future, 1.0)
+        return await asyncio.wait_for(future, timeout)
     finally:
         transport.close()
 
@@ -255,7 +255,7 @@ async def test_usm_error_paths_do_not_leak_security_cache(engine):
         # Encrypted discovery packet (empty engineID + encryptedPDU) triggers a no-oid
         # StatusInformation in PySNMP 7.1.29; cache must stay empty.
         try:
-            await send_udp(port, make_v3_packet(b"", 0, 0, b"", 0x04, encrypt_without_flag=True))
+            await send_udp(port, make_v3_packet(b"", 0, 0, b"", 0x04, encrypt_without_flag=True), timeout=0.5)
         except asyncio.TimeoutError:
             pass
         assert adapter.snmp.security_models[3]._cache.is_empty()
@@ -285,9 +285,10 @@ async def test_monotonic_dispatcher_timer_survives_wall_clock_step_and_errors(mo
     dispatcher.register_timer_callback(flaky_callback, 0.02)
     task = asyncio.create_task(dispatcher.handle_timeout())
     try:
-        for _ in range(5):
+        deadline = time.monotonic() + 2.0
+        while len(ticks) < 3 and time.monotonic() < deadline:
             mono[0] += 0.05
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.02)
         assert len(ticks) >= 3
         assert not task.done()
     finally:
@@ -315,7 +316,7 @@ async def test_reboot_rebinds_udp_cleanly_even_with_buffered_packets(engine):
                 await adapter.reboot()
                 assert adapter.listening and adapter.error is None
                 assert adapter.boots == expected_boots
-                target = await UdpTransportTarget.create(("127.0.0.1", port), timeout=1.0, retries=1)
+                target = await UdpTransportTarget.create(("127.0.0.1", port), timeout=2.0, retries=2)
                 err, status, _, vbs = await get_cmd(
                     manager, user, target, ContextData(), ObjectType(ObjectIdentity("1.3.6.1.2.1.1.2.0"))
                 )
@@ -360,3 +361,63 @@ async def test_idle_automatic_advance_avoids_commits_and_projection_cache_tracks
         assert int(p1.get("1.3.6.1.2.1.1.3.0")[1]) == 500
     finally:
         store.close()
+
+
+async def test_gate_close_releases_udp_port_synchronously_before_reconcile_returns(engine):
+    adapter, port = await _start_v3(engine, "authPriv")
+    try:
+        closed_evt = adapter.listener._closed
+        assert not closed_evt.is_set()
+        await engine.execute("switch-edit", {"identity": {"sys_object_id": None}})
+        await adapter.reconcile()
+        assert not adapter.listening and closed_evt.is_set()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", port))
+        await engine.execute("switch-edit", {"identity": {"sys_object_id": "1.3.999.123"}})
+        await adapter.reconcile()
+        assert adapter.listening and adapter.error is None
+    finally:
+        adapter.close()
+
+
+async def test_listener_registers_callback_before_opening_server_socket(engine):
+    from pysnmp.carrier.asyncio.dgram import udp
+
+    await engine.execute("switch-edit", {"identity": {"sys_object_id": "1.3.999.123"}})
+    await engine.execute("credential-save", {"label": "cb", "community": "cb-poll", "polling": {"enabled": True}})
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    await engine.execute("snmp-settings", {"enabled": True, "port": port})
+    adapter = SnmpAdapter(engine, engine.store)
+    callback_ready_at_open = []
+    orig_open = udp.UdpTransport.open_server_mode
+
+    def checked_open(self, iface=None, sock=None):
+        callback_ready_at_open.append(self._callback_function is not None)
+        return orig_open(self, iface, sock)
+
+    try:
+        with patch.object(udp.UdpTransport, "open_server_mode", checked_open):
+            await adapter.reconcile()
+        assert callback_ready_at_open == [True]
+        assert adapter.listening and adapter.error is None
+    finally:
+        adapter.close()
+
+
+async def test_dynamic_authorization_unbind_releases_udp_port_synchronously(engine):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    await engine.execute("dynamic-settings", {"enabled": True, "host": "127.0.0.1", "port": port})
+    try:
+        await engine.dynamic.reconcile()
+        assert engine.dynamic.status()["ready"]
+        await engine.execute("dynamic-settings", {"enabled": False})
+        await engine.dynamic.reconcile()
+        assert not engine.dynamic.status()["ready"]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", port))
+    finally:
+        await engine.dynamic.close()

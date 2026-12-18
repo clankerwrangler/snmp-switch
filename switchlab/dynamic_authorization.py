@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -107,22 +108,40 @@ class DynamicAuthorization:
         return (not self._stopped() and protocol is self.protocol and
                 protocol.transport is not None and protocol.binding == self.binding())
 
+    async def _close_protocol_async(self):
+        protocol = self.protocol
+        self.protocol = None
+        if protocol is None:
+            return
+        transport = protocol.transport
+        closed = getattr(protocol, "_closed", None)
+        if transport is not None:
+            if hasattr(transport, "abort"):
+                transport.abort()
+            else:
+                transport.close()
+        if closed is not None and not closed.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(closed.wait(), 1.0)
+
     async def reconcile(self):
         from .radius import DynamicListener
         binding = self.binding()
         if self.protocol is not None and (self.protocol.binding != binding or self.closing or self.engine.closed):
-            if self.protocol.transport is not None:self.protocol.transport.close()
-            self.protocol = None
+            await self._close_protocol_async()
+            binding = self.binding()
         if not binding[0] or self._stopped():return
         if self.protocol is None:
             protocol = DynamicListener(self,binding)
             try:
                 transport,_ = await asyncio.get_running_loop().create_datagram_endpoint(lambda:protocol,local_addr=(binding[1],binding[2]))
             except OSError:
-                self.error = "bind-failed"
+                if self.protocol is None and not self._stopped():
+                    self.error = "bind-failed"
                 return
-            if binding != self.binding() or self.closing or self.engine.closed:
-                transport.close();return
+            if binding != self.binding() or self.closing or self.engine.closed or self.protocol is not None:
+                transport.abort()
+                return
             self.protocol = protocol;self.error = None
 
     async def close(self):
@@ -139,8 +158,7 @@ class DynamicAuthorization:
                 if retired:self._commit({"das_put":retired})
             retired_saved = True
         finally:
-            if self.protocol is not None and self.protocol.transport is not None:self.protocol.transport.close()
-            self.protocol = None
+            await self._close_protocol_async()
             pending = list(self.pending.items())
             for _,item in pending:
                 if not item["task"].cancelling():item["task"].cancel()

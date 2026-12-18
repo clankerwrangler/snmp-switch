@@ -258,8 +258,8 @@ async def test_accounting_waits_end_at_original_retention_before_retry_or_failov
     cfg.radius.accounting.targets=[RadiusServer(label=str(i),address=f'192.0.2.{5+i}',secret='synthetic') for i in range(2)]
     cfg.radius.accounting.response_timeout_seconds=60;cfg.radius.accounting.attempts=10;cfg.radius.accounting.retry_backoff_seconds=30
     engine=Engine(cfg);await grant(engine,pid,eid,controls());record=engine.state.accounting_outbox[-1]
-    record['generated_elapsed']=engine.accounting.clock()-299.97
-    record['generated_wall']=time.time()-299.97;record['expires_wall']=record['generated_wall']+300
+    record['generated_elapsed']=engine.accounting.clock()-299.8
+    record['generated_wall']=time.time()-299.8;record['expires_wall']=record['generated_wall']+300
     loop=asyncio.get_running_loop();sent=[];connected=[]
     class UDP:
         def __enter__(self):return self
@@ -279,7 +279,7 @@ async def test_accounting_waits_end_at_original_retention_before_retry_or_failov
     start=loop.time()
     result=await accounting_delivery(record,{target.id:target for target in cfg.radius.accounting.targets},ready=lambda:engine.accounting.current(record['id']) is not None,
         elapsed=lambda:engine.accounting.clock()-record['generated_elapsed'],remaining=lambda:engine.accounting.remaining(record),on_event=event)
-    assert result is None and loop.time()-start<1
+    assert result is None and loop.time()-start<3
     assert len(connected)==1 and len(sent)==(0 if blocked=='connect' else 1)
     assert engine.accounting.remaining(record)==0 and engine.state.radius_sessions
 

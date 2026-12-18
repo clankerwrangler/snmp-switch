@@ -55,12 +55,14 @@ async def test_timefilter_single_traversal_and_deletion(engine):
     assert Projection(e.state,["1.3.6"]).get(CURRENT+(3,100,10))[1].tagSet==rfc1905.noSuchInstance.tagSet
 
 
-async def test_management_wrap_and_counter_wrap(engine):
+async def test_management_wrap_and_counter_wrap(engine, monkeypatch):
     e=engine;p=next(iter(e.state.cfg.ports))
-    e.state.boot_start=time.monotonic()-(2**32+50)/100
+    now=100000000.0
+    monkeypatch.setattr("switchlab.mib.time.monotonic",lambda:now)
+    e.state.boot_start=now-(2**32+50)/100
     e.state.counters[p]["in_octets"]=2**32+12
     m=Projection(e.state,["1.3.6"])
-    assert int(m.get("1.3.6.1.2.1.1.3.0")[1])<100
+    assert int(m.get("1.3.6.1.2.1.1.3.0")[1])==50
     assert m.get(CURRENT+(3,1,1))[1].tagSet==rfc1905.noSuchInstance.tagSet
     assert int(m.get("1.3.6.1.2.1.2.2.1.10.101")[1])==12
     assert int(m.get("1.3.6.1.2.1.31.1.1.1.6.101")[1])==2**32+12

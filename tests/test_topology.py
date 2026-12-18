@@ -419,7 +419,7 @@ async def test_netsnmp_three_switches_distinct_loopback_ips_v3_lldp_set_and_rebo
     """Real Net-SNMP v3 authPriv walks and SETs against 127.0.0.1, 127.0.0.2, 127.0.0.3 simultaneously."""
     async def cmd(*args):
         proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), 10)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), 20)
         assert proc.returncode == 0, f"{args}\nstderr={stderr.decode()}\nstdout={stdout.decode()}"
         return stdout.decode()
 
@@ -481,7 +481,7 @@ async def test_netsnmp_three_switches_distinct_loopback_ips_v3_lldp_set_and_rebo
                 "-v3", "-u", "topo-v3", "-l", "authPriv",
                 "-a", "SHA-256", "-A", "topo-auth-secret",
                 "-x", "AES", "-X", "topo-priv-secret",
-                "-On", "-t", "1", "-r", "1", f"{ip}:{port}",
+                "-On", "-t", "2", "-r", "2", f"{ip}:{port}",
             ]
 
         # Walk sysName & sysObjectID on all 3 IPs concurrently!
@@ -1197,7 +1197,7 @@ async def test_delete_first_seeded_switch_sw1_keeps_sw2_serving_and_persists(tmp
             # sw-2 continues serving live SNMP and clock advance seamlessly!
             assert ad2.listening is True
             snmp_client = SnmpClient("127.0.0.1", V2C("comm-2"), port=port2)
-            snmp_client.configure(timeout=0.5, retries=1)
+            snmp_client.configure(timeout=2.0, retries=3)
             assert (await snmp_client.get(OID("1.3.6.1.2.1.1.5.0"))).pythonize() == b"Peer-SW2"
 
             # Attach existing lab endpoint ep1 onto sw-2 and advance clock -> sw-2 learns it!

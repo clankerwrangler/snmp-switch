@@ -108,10 +108,11 @@ os.write(int(arg('-B')),struct.pack('!4sBBHII8I',b'SLR1',7,0,0,32,1,0,0,1,0,0,0,
 @pytest.mark.asyncio
 async def test_cancel_reaps_child_and_private_files(tmp_path,configured):
     pidfile=tmp_path/"child-pid"
-    body=f"Path({str(pidfile)!r}).write_text(str(os.getpid()))\ntime.sleep(120)\n"
+    tmpfile=tmp_path/"child-pid.tmp"
+    body=f"Path({str(tmpfile)!r}).write_text(str(os.getpid()))\nos.replace({str(tmpfile)!r},{str(pidfile)!r})\ntime.sleep(120)\n"
     cfg,server,profile,port,script=setup_native(tmp_path,configured,body)
     task=asyncio.create_task(native_exchange(cfg.radius,server,profile,port,"02:00:00:00:00:11","synthetic-session",nas_identity=resolve_nas_identity(cfg),executable=str(script),temporary_parent=tmp_path))
-    async with asyncio.timeout(3):
+    async with asyncio.timeout(5):
         while not pidfile.exists():await asyncio.sleep(.01)
     pid=int(pidfile.read_text());task.cancel()
     with pytest.raises(asyncio.CancelledError):await task

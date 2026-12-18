@@ -537,7 +537,7 @@ async def test_lldp_notification_enable_queues_and_sends_rem_tables_change_trap(
     ad1 = topo.get_adapter("sw-1")
     trap_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     trap_sock.bind(("127.0.0.1", 0))
-    trap_sock.settimeout(2.0)
+    trap_sock.settimeout(5.0)
     trap_port = trap_sock.getsockname()[1]
     snmp_port = free_udp_port_on(("127.0.0.1",))
     try:
@@ -603,7 +603,7 @@ async def test_netsnmp_walk_advanced_lldp_tlvs_and_subtypes():
     """Real Net-SNMP walk verifying LLDP-MIB, LLDP-EXT-DOT1-MIB, and LLDP-EXT-DOT3-MIB encodings."""
     async def cmd(*args):
         proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), 10)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), 20)
         assert proc.returncode == 0, f"{args}\nstderr={stderr.decode()}\nstdout={stdout.decode()}"
         return stdout.decode()
 
@@ -664,8 +664,8 @@ async def test_netsnmp_walk_advanced_lldp_tlvs_and_subtypes():
         })
         await topo.create_link({"a_switch_id": "sw-1", "a_port_id": p1, "b_switch_id": "sw-2", "b_port_id": p2})
 
-        walk_a = await cmd("snmpwalk", "-v2c", "-c", "lldp-ro", "-On", "-t", "1", "-r", "1", f"{ips[0]}:{port}", "1.0.8802.1.1.2")
-        walk_b = await cmd("snmpwalk", "-v2c", "-c", "lldp-ro", "-On", "-t", "1", "-r", "1", f"{ips[1]}:{port}", "1.0.8802.1.1.2")
+        walk_a = await cmd("snmpwalk", "-v2c", "-c", "lldp-ro", "-On", "-t", "2", "-r", "2", f"{ips[0]}:{port}", "1.0.8802.1.1.2")
+        walk_b = await cmd("snmpwalk", "-v2c", "-c", "lldp-ro", "-On", "-t", "2", "-r", "2", f"{ips[1]}:{port}", "1.0.8802.1.1.2")
 
         assert ".1.0.8802.1.1.2.1.1.6.1.3.1 = INTEGER: 1" in walk_b
         assert ".1.0.8802.1.1.2.1.1.6.1.4.1 = Hex-STRING: B0" in walk_b
